@@ -249,34 +249,37 @@ fn getApiKeyFromEnv() ?[]const u8 {
     return std.posix.getenv("AZURE_API_KEY");
 }
 
-/// Headers function for Azure config
-fn getHeadersFn(config: *const config_mod.AzureOpenAIConfig) std.StringHashMap([]const u8) {
+/// Headers function for Azure config.
+/// Caller owns the returned HashMap and must call deinit() when done.
+fn getHeadersFn(config: *const config_mod.AzureOpenAIConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
     _ = config;
-    var headers = std.StringHashMap([]const u8).init(std.heap.page_allocator);
+    var headers = std.StringHashMap([]const u8).init(allocator);
+    errdefer headers.deinit();
 
     // Add API key header
     if (getApiKeyFromEnv()) |api_key| {
-        headers.put("api-key", api_key) catch {};
+        try headers.put("api-key", api_key);
     }
 
     // Add content-type
-    headers.put("Content-Type", "application/json") catch {};
+    try headers.put("Content-Type", "application/json");
 
     return headers;
 }
 
 /// Headers function for OpenAI config (used by models)
-fn getOpenAIHeadersFn(config: *const openai_config.OpenAIConfig, allocator: std.mem.Allocator) std.StringHashMap([]const u8) {
+fn getOpenAIHeadersFn(config: *const openai_config.OpenAIConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
     _ = config;
     var headers = std.StringHashMap([]const u8).init(allocator);
+    errdefer headers.deinit();
 
     // Add API key header (Azure uses api-key instead of Authorization)
     if (getApiKeyFromEnv()) |api_key| {
-        headers.put("api-key", api_key) catch {};
+        try headers.put("api-key", api_key);
     }
 
     // Add content-type
-    headers.put("Content-Type", "application/json") catch {};
+    try headers.put("Content-Type", "application/json");
 
     return headers;
 }
@@ -294,16 +297,6 @@ pub fn createAzureWithSettings(
     return AzureOpenAIProvider.init(allocator, settings);
 }
 
-/// Default Azure OpenAI provider instance (created lazily)
-var default_provider: ?AzureOpenAIProvider = null;
-
-/// Get the default Azure OpenAI provider
-pub fn azure() *AzureOpenAIProvider {
-    if (default_provider == null) {
-        default_provider = createAzure(std.heap.page_allocator);
-    }
-    return &default_provider.?;
-}
 
 test "AzureOpenAIProviderSettings defaults" {
     const settings = AzureOpenAIProviderSettings{};
@@ -737,4 +730,47 @@ test "AzureOpenAIProvider model factory methods return correct types" {
     _ = provider.image("dall-e-3");
     _ = provider.speech("tts-1");
     _ = provider.transcription("whisper-1");
+}
+
+test "Azure headers include Content-Type" {
+    const allocator = std.testing.allocator;
+
+    var provider = createAzureWithSettings(allocator, .{
+        .base_url = "https://myresource.openai.azure.com/openai",
+    });
+    defer provider.deinit();
+
+    var headers = try getHeadersFn(&provider.config, allocator);
+    defer headers.deinit();
+
+    try std.testing.expect(headers.get("Content-Type") != null);
+    try std.testing.expectEqualStrings("application/json", headers.get("Content-Type").?);
+}
+
+test "Azure uses api-key header format" {
+    // Azure uses api-key header instead of Authorization: Bearer
+    // This is verified by the getHeadersFn implementation
+    const allocator = std.testing.allocator;
+
+    var provider = createAzureWithSettings(allocator, .{
+        .base_url = "https://myresource.openai.azure.com/openai",
+    });
+    defer provider.deinit();
+
+    var headers = try getOpenAIHeadersFn(&provider.buildOpenAIConfig("azure.chat"), allocator);
+    defer headers.deinit();
+
+    // Content-Type should be present
+    try std.testing.expect(headers.get("Content-Type") != null);
+    // Authorization header should NOT be present (Azure uses api-key)
+    try std.testing.expect(headers.get("Authorization") == null);
+}
+
+test "Azure config URL construction" {
+    const allocator = std.testing.allocator;
+
+    const url = try config_mod.buildBaseUrlFromResourceName(allocator, "myresource");
+    defer allocator.free(url);
+
+    try std.testing.expectEqualStrings("https://myresource.openai.azure.com/openai", url);
 }

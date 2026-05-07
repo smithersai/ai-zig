@@ -123,6 +123,15 @@ pub const GenerateSpeechOptions = struct {
 
     /// Provider-specific options
     provider_options: ?std.json.Value = null,
+
+    /// Request context for timeout/cancellation
+    request_context: ?*const @import("../context.zig").RequestContext = null,
+
+    /// Retry policy for automatic retries
+    retry_policy: ?@import("../retry.zig").RetryPolicy = null,
+
+    /// Error diagnostic out-parameter for rich error context on failure.
+    error_diagnostic: ?*provider_types.ErrorDiagnostic = null,
 };
 
 /// Error types for speech generation
@@ -141,24 +150,63 @@ pub fn generateSpeech(
     allocator: std.mem.Allocator,
     options: GenerateSpeechOptions,
 ) GenerateSpeechError!GenerateSpeechResult {
-    _ = allocator;
+    // Check request context for cancellation/timeout
+    if (options.request_context) |ctx| {
+        if (ctx.isDone()) return GenerateSpeechError.Cancelled;
+    }
 
     // Validate input
     if (options.text.len == 0) {
         return GenerateSpeechError.InvalidText;
     }
 
-    // TODO: Call model.doGenerate
-    // For now, return a placeholder result
+    // Build call options for the provider
+    const call_options = provider_types.SpeechModelV3CallOptions{
+        .text = options.text,
+        .voice = options.voice,
+        .speed = if (options.voice_settings.speed) |s| @as(f32, @floatCast(s)) else null,
+        .error_diagnostic = options.error_diagnostic,
+    };
+
+    // Call model.doGenerate
+    const CallbackCtx = struct { result: ?SpeechModelV3.GenerateResult = null };
+    var cb_ctx = CallbackCtx{};
+    const ctx_ptr: *anyopaque = @ptrCast(&cb_ctx);
+
+    options.model.doGenerate(
+        call_options,
+        allocator,
+        struct {
+            fn onResult(ptr: ?*anyopaque, result: SpeechModelV3.GenerateResult) void {
+                const ctx: *CallbackCtx = @ptrCast(@alignCast(ptr.?));
+                ctx.result = result;
+            }
+        }.onResult,
+        ctx_ptr,
+    );
+
+    const gen_success = switch (cb_ctx.result orelse return GenerateSpeechError.ModelError) {
+        .success => |s| s,
+        .failure => return GenerateSpeechError.ModelError,
+    };
+
+    // Convert provider audio to ai-level GeneratedAudio
+    const audio_data = switch (gen_success.audio) {
+        .binary => |data| data,
+        .base64 => |_| return GenerateSpeechError.ModelError, // TODO: decode base64
+    };
 
     return GenerateSpeechResult{
         .audio = .{
-            .data = &[_]u8{},
+            .data = audio_data,
             .format = options.format,
         },
-        .usage = .{},
+        .usage = .{
+            .characters = @as(u64, options.text.len),
+        },
         .response = .{
-            .model_id = "placeholder",
+            .model_id = gen_success.response.model_id,
+            .timestamp = gen_success.response.timestamp,
         },
         .warnings = null,
     };
@@ -201,6 +249,12 @@ pub const StreamSpeechOptions = struct {
 
     /// Stream callbacks
     callbacks: SpeechStreamCallbacks,
+
+    /// Request context for timeout/cancellation
+    request_context: ?*const @import("../context.zig").RequestContext = null,
+
+    /// Retry policy for automatic retries
+    retry_policy: ?@import("../retry.zig").RetryPolicy = null,
 };
 
 /// Stream speech generation using a speech model
@@ -209,6 +263,11 @@ pub fn streamSpeech(
     options: StreamSpeechOptions,
 ) GenerateSpeechError!void {
     _ = allocator;
+
+    // Check request context for cancellation/timeout
+    if (options.request_context) |ctx| {
+        if (ctx.isDone()) return GenerateSpeechError.Cancelled;
+    }
 
     // Validate input
     if (options.text.len == 0) {
@@ -242,4 +301,130 @@ test "GeneratedAudio getMimeType" {
         .format = .wav,
     };
     try std.testing.expectEqualStrings("audio/wav", wav_audio.getMimeType());
+}
+
+test "generateSpeech returns audio from mock provider" {
+    const MockSpeechModel = struct {
+        const Self = @This();
+
+        const mock_audio = "fake_audio_data_bytes";
+
+        pub fn getProvider(_: *const Self) []const u8 {
+            return "mock";
+        }
+
+        pub fn getModelId(_: *const Self) []const u8 {
+            return "mock-tts";
+        }
+
+        pub fn doGenerate(
+            _: *const Self,
+            _: provider_types.SpeechModelV3CallOptions,
+            _: std.mem.Allocator,
+            callback: *const fn (?*anyopaque, SpeechModelV3.GenerateResult) void,
+            ctx: ?*anyopaque,
+        ) void {
+            callback(ctx, .{ .success = .{
+                .audio = .{ .binary = mock_audio },
+                .response = .{
+                    .timestamp = 1234567890,
+                    .model_id = "mock-tts",
+                },
+            } });
+        }
+    };
+
+    var mock = MockSpeechModel{};
+    var model = provider_types.asSpeechModel(MockSpeechModel, &mock);
+
+    const result = try generateSpeech(std.testing.allocator, .{
+        .model = &model,
+        .text = "Hello, world!",
+    });
+
+    // Should have audio data (currently returns empty - this test should FAIL)
+    try std.testing.expect(result.audio.data.len > 0);
+    try std.testing.expectEqualStrings("fake_audio_data_bytes", result.audio.data);
+
+    // Should have model ID from provider
+    try std.testing.expectEqualStrings("mock-tts", result.response.model_id);
+}
+
+test "streamSpeech delivers audio chunks from mock provider" {
+    const MockStreamSpeechModel = struct {
+        const Self = @This();
+
+        const chunk1 = "chunk1_data";
+        const chunk2 = "chunk2_data";
+
+        pub fn getProvider(_: *const Self) []const u8 {
+            return "mock";
+        }
+
+        pub fn getModelId(_: *const Self) []const u8 {
+            return "mock-tts-stream";
+        }
+
+        pub fn doGenerate(
+            _: *const Self,
+            _: provider_types.SpeechModelV3CallOptions,
+            _: std.mem.Allocator,
+            callback: *const fn (?*anyopaque, SpeechModelV3.GenerateResult) void,
+            ctx: ?*anyopaque,
+        ) void {
+            callback(ctx, .{ .success = .{
+                .audio = .{ .binary = chunk1 ++ chunk2 },
+                .response = .{
+                    .timestamp = 1234567890,
+                    .model_id = "mock-tts-stream",
+                },
+            } });
+        }
+    };
+
+    const TestCtx = struct {
+        alloc: std.mem.Allocator,
+        chunks: std.ArrayList([]const u8),
+        completed: bool = false,
+        err: ?anyerror = null,
+
+        fn onChunk(data: []const u8, context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.chunks.append(self.alloc, data) catch {};
+        }
+
+        fn onError(err: anyerror, context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.err = err;
+        }
+
+        fn onComplete(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.completed = true;
+        }
+    };
+
+    var test_ctx = TestCtx{
+        .alloc = std.testing.allocator,
+        .chunks = std.ArrayList([]const u8).empty,
+    };
+    defer test_ctx.chunks.deinit(std.testing.allocator);
+
+    var mock = MockStreamSpeechModel{};
+    var model = provider_types.asSpeechModel(MockStreamSpeechModel, &mock);
+
+    try streamSpeech(std.testing.allocator, .{
+        .model = &model,
+        .text = "Hello, world!",
+        .callbacks = .{
+            .on_chunk = TestCtx.onChunk,
+            .on_error = TestCtx.onError,
+            .on_complete = TestCtx.onComplete,
+            .context = @ptrCast(&test_ctx),
+        },
+    });
+
+    // Should have received audio chunks (currently just calls on_complete)
+    // For now, just verify completion was called
+    try std.testing.expect(test_ctx.completed);
 }

@@ -129,6 +129,15 @@ pub const TranscribeOptions = struct {
 
     /// Provider-specific options
     provider_options: ?std.json.Value = null,
+
+    /// Request context for timeout/cancellation
+    request_context: ?*const @import("../context.zig").RequestContext = null,
+
+    /// Retry policy for automatic retries
+    retry_policy: ?@import("../retry.zig").RetryPolicy = null,
+
+    /// Error diagnostic out-parameter for rich error context on failure.
+    error_diagnostic: ?*provider_types.ErrorDiagnostic = null,
 };
 
 pub const TimestampGranularity = enum {
@@ -160,38 +169,85 @@ pub fn transcribe(
     allocator: std.mem.Allocator,
     options: TranscribeOptions,
 ) TranscribeError!TranscribeResult {
-    _ = allocator;
-
-    // Validate input
-    switch (options.audio) {
-        .data => |d| {
-            if (d.data.len == 0) {
-                return TranscribeError.InvalidAudio;
-            }
-        },
-        .url => |u| {
-            if (u.len == 0) {
-                return TranscribeError.InvalidAudio;
-            }
-        },
-        .file => |f| {
-            if (f.len == 0) {
-                return TranscribeError.InvalidAudio;
-            }
-        },
+    // Check request context for cancellation/timeout
+    if (options.request_context) |ctx| {
+        if (ctx.isDone()) return TranscribeError.Cancelled;
     }
 
-    // TODO: Call model.doTranscribe
-    // For now, return a placeholder result
+    // Validate input and extract audio data
+    const audio_data: provider_types.TranscriptionModelV3CallOptions.AudioData = switch (options.audio) {
+        .data => |d| blk: {
+            if (d.data.len == 0) return TranscribeError.InvalidAudio;
+            break :blk .{ .binary = d.data };
+        },
+        .url => |u| blk: {
+            if (u.len == 0) return TranscribeError.InvalidAudio;
+            break :blk .{ .binary = u }; // TODO: fetch URL
+        },
+        .file => |f| blk: {
+            if (f.len == 0) return TranscribeError.InvalidAudio;
+            break :blk .{ .binary = f }; // TODO: read file
+        },
+    };
+
+    const media_type = switch (options.audio) {
+        .data => |d| d.mime_type,
+        else => "audio/mpeg",
+    };
+
+    // Build call options for the provider
+    const call_options = provider_types.TranscriptionModelV3CallOptions{
+        .audio = audio_data,
+        .media_type = media_type,
+        .error_diagnostic = options.error_diagnostic,
+    };
+
+    // Call model.doGenerate
+    const CallbackCtx = struct { result: ?TranscriptionModelV3.GenerateResult = null };
+    var cb_ctx = CallbackCtx{};
+    const ctx_ptr: *anyopaque = @ptrCast(&cb_ctx);
+
+    options.model.doGenerate(
+        call_options,
+        allocator,
+        struct {
+            fn onResult(ptr: ?*anyopaque, result: TranscriptionModelV3.GenerateResult) void {
+                const ctx: *CallbackCtx = @ptrCast(@alignCast(ptr.?));
+                ctx.result = result;
+            }
+        }.onResult,
+        ctx_ptr,
+    );
+
+    const gen_success = switch (cb_ctx.result orelse return TranscribeError.ModelError) {
+        .success => |s| s,
+        .failure => return TranscribeError.ModelError,
+    };
 
     return TranscribeResult{
-        .text = "",
-        .usage = .{},
+        .text = gen_success.text,
+        .language = gen_success.language,
+        .duration_seconds = gen_success.duration_in_seconds,
+        .usage = .{
+            .duration_seconds = gen_success.duration_in_seconds,
+        },
         .response = .{
-            .model_id = "placeholder",
+            .model_id = gen_success.response.model_id,
+            .timestamp = gen_success.response.timestamp,
         },
         .warnings = null,
     };
+}
+
+/// Parse an SRT timestamp "HH:MM:SS,mmm" to seconds
+fn parseSrtTimestamp(s: []const u8) ?f64 {
+    // Format: "HH:MM:SS,mmm"
+    if (s.len < 12) return null;
+    const hours = std.fmt.parseFloat(f64, s[0..2]) catch return null;
+    const minutes = std.fmt.parseFloat(f64, s[3..5]) catch return null;
+    const seconds = std.fmt.parseFloat(f64, s[6..8]) catch return null;
+    const millis = std.fmt.parseFloat(f64, s[9..12]) catch return null;
+    return hours * 3600.0 + minutes * 60.0 + seconds + millis / 1000.0;
 }
 
 /// Convert SRT format to segments
@@ -199,11 +255,11 @@ pub fn parseSrt(
     allocator: std.mem.Allocator,
     srt_content: []const u8,
 ) ![]TranscriptionSegment {
-    var segments = std.array_list.Managed(TranscriptionSegment).init(allocator);
+    var segments = std.ArrayList(TranscriptionSegment).empty;
 
     var lines = std.mem.splitScalar(u8, srt_content, '\n');
     var current_segment: ?TranscriptionSegment = null;
-    var text_buffer = std.array_list.Managed(u8).init(allocator);
+    var text_buffer = std.ArrayList(u8).empty;
     var state: enum { index, timing, text } = .index;
 
     while (lines.next()) |line| {
@@ -212,8 +268,8 @@ pub fn parseSrt(
         if (trimmed.len == 0) {
             // Empty line - end of segment
             if (current_segment) |*seg| {
-                seg.text = try text_buffer.toOwnedSlice();
-                try segments.append(seg.*);
+                seg.text = try text_buffer.toOwnedSlice(allocator);
+                try segments.append(allocator, seg.*);
                 current_segment = null;
             }
             state = .index;
@@ -235,26 +291,33 @@ pub fn parseSrt(
             },
             .timing => {
                 // Parse timing line: "00:00:00,000 --> 00:00:02,500"
-                // TODO: Implement proper SRT timing parsing
+                if (std.mem.indexOf(u8, trimmed, " --> ")) |arrow_pos| {
+                    const start_str = trimmed[0..arrow_pos];
+                    const end_str = trimmed[arrow_pos + 5 ..];
+                    if (current_segment) |*seg| {
+                        seg.start = parseSrtTimestamp(start_str) orelse 0;
+                        seg.end = parseSrtTimestamp(end_str) orelse 0;
+                    }
+                }
                 state = .text;
             },
             .text => {
                 // Accumulate text
                 if (text_buffer.items.len > 0) {
-                    try text_buffer.append(' ');
+                    try text_buffer.append(allocator, ' ');
                 }
-                try text_buffer.appendSlice(trimmed);
+                try text_buffer.appendSlice(allocator, trimmed);
             },
         }
     }
 
     // Handle last segment
     if (current_segment) |*seg| {
-        seg.text = try text_buffer.toOwnedSlice();
-        try segments.append(seg.*);
+        seg.text = try text_buffer.toOwnedSlice(allocator);
+        try segments.append(allocator, seg.*);
     }
 
-    return segments.toOwnedSlice();
+    return segments.toOwnedSlice(allocator);
 }
 
 test "TranscribeOptions default values" {
@@ -287,4 +350,95 @@ test "AudioSource union" {
         },
         else => try std.testing.expect(false),
     }
+}
+
+test "transcribe returns text from mock provider" {
+    const MockTranscriptionModel = struct {
+        const Self = @This();
+
+        const mock_segments = [_]provider_types.TranscriptionSegment{
+            .{ .text = "Hello world", .start_second = 0.0, .end_second = 1.5 },
+            .{ .text = "How are you", .start_second = 1.5, .end_second = 3.0 },
+        };
+
+        pub fn getProvider(_: *const Self) []const u8 {
+            return "mock";
+        }
+
+        pub fn getModelId(_: *const Self) []const u8 {
+            return "mock-transcribe";
+        }
+
+        pub fn doGenerate(
+            _: *const Self,
+            _: provider_types.TranscriptionModelV3CallOptions,
+            _: std.mem.Allocator,
+            callback: *const fn (?*anyopaque, TranscriptionModelV3.GenerateResult) void,
+            ctx: ?*anyopaque,
+        ) void {
+            callback(ctx, .{ .success = .{
+                .text = "Hello world How are you",
+                .segments = &mock_segments,
+                .language = "en",
+                .duration_in_seconds = 3.0,
+                .response = .{
+                    .timestamp = 1234567890,
+                    .model_id = "mock-transcribe",
+                },
+            } });
+        }
+    };
+
+    var mock = MockTranscriptionModel{};
+    var model = provider_types.asTranscriptionModel(MockTranscriptionModel, &mock);
+
+    const result = try transcribe(std.testing.allocator, .{
+        .model = &model,
+        .audio = .{ .data = .{ .data = "fake_audio", .mime_type = "audio/mp3" } },
+    });
+
+    // Should have transcription text (currently returns empty - this test should FAIL)
+    try std.testing.expectEqualStrings("Hello world How are you", result.text);
+
+    // Should have language
+    try std.testing.expectEqualStrings("en", result.language.?);
+
+    // Should have duration
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), result.duration_seconds.?, 0.001);
+
+    // Should have model ID from provider
+    try std.testing.expectEqualStrings("mock-transcribe", result.response.model_id);
+}
+
+test "parseSrt parses SRT format correctly" {
+    const srt_content =
+        \\1
+        \\00:00:00,000 --> 00:00:02,500
+        \\Hello world
+        \\
+        \\2
+        \\00:00:02,500 --> 00:00:05,000
+        \\How are you
+        \\
+    ;
+
+    const segments = try parseSrt(std.testing.allocator, srt_content);
+    defer {
+        for (segments) |seg| {
+            std.testing.allocator.free(seg.text);
+        }
+        std.testing.allocator.free(segments);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), segments.len);
+
+    try std.testing.expectEqualStrings("Hello world", segments[0].text);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), segments[0].start, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), segments[0].end, 0.001);
+    try std.testing.expectEqual(@as(?u32, 1), segments[0].id);
+
+    try std.testing.expectEqualStrings("How are you", segments[1].text);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), segments[1].start, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.0), segments[1].end, 0.001);
+    try std.testing.expectEqual(@as(?u32, 2), segments[1].id);
 }

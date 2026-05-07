@@ -5,6 +5,7 @@ const provider_utils = @import("provider-utils");
 
 const config_mod = @import("google-config.zig");
 const options_mod = @import("google-generative-ai-options.zig");
+const response_types = @import("google-generative-ai-response.zig");
 
 /// Google Generative AI Embedding Model
 pub const GoogleGenerativeAIEmbeddingModel = struct {
@@ -183,7 +184,11 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
                 // Add provider options
                 if (provider_options) |opts| {
                     if (opts.output_dimensionality) |dim| {
-                        req.put("outputDimensionality", .{ .integer = @intCast(dim) }) catch |err| {
+                        const dim_val = provider_utils.safeCast(i64, dim) catch |err| {
+                            callback(callback_context, .{ .failure = err });
+                            return;
+                        };
+                        req.put("outputDimensionality", .{ .integer = dim_val }) catch |err| {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
@@ -208,41 +213,145 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
         }
 
         // Get headers
-        const headers = if (self.config.headers_fn) |headers_fn|
-            headers_fn(&self.config)
+        var headers = if (self.config.headers_fn) |headers_fn|
+            headers_fn(&self.config, request_allocator) catch |err| {
+                callback(callback_context, .{ .failure = err });
+                return;
+            }
         else
             std.StringHashMap([]const u8).init(request_allocator);
 
-        // TODO: Make HTTP request with url and headers
-        _ = url;
-        _ = headers;
-
-        // For now, return placeholder result
-        // Actual implementation would make HTTP request and parse response
-        const embeddings = result_allocator.alloc([]f32, values.len) catch |err| {
-            callback(null, err, callback_context);
+        headers.put("Content-Type", "application/json") catch |err| {
+            callback(callback_context, .{ .failure = err });
             return;
         };
-        for (embeddings, 0..) |*emb, i| {
-            _ = i;
-            emb.* = result_allocator.alloc(f32, 768) catch |err| {
+
+        // Serialize request body
+        var body_buffer = std.ArrayList(u8).empty;
+        std.json.stringify(.{ .object = body }, .{}, body_buffer.writer(request_allocator)) catch |err| {
+            callback(callback_context, .{ .failure = err });
+            return;
+        };
+
+        // Get HTTP client
+        const http_client = self.config.http_client orelse {
+            callback(callback_context, .{ .failure = error.NoHttpClient });
+            return;
+        };
+
+        // Convert headers to slice
+        var header_list = std.ArrayList(provider_utils.HttpHeader).empty;
+        var header_iter = headers.iterator();
+        while (header_iter.next()) |entry| {
+            header_list.append(request_allocator, .{
+                .name = entry.key_ptr.*,
+                .value = entry.value_ptr.*,
+            }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
-            @memset(emb.*, 0.0);
         }
 
-        // Convert embeddings to proper format
-        var embed_list = std.ArrayList(embedding.EmbeddingModelV3Embedding).init(result_allocator);
-        for (embeddings) |emb| {
-            embed_list.append(.{ .embedding = .{ .float = emb } }) catch |err| {
-                callback(callback_context, .{ .failure = err });
+        // Create context for callback
+        const ResponseContext = struct {
+            response_body: ?[]const u8 = null,
+            response_error: ?provider_utils.HttpError = null,
+        };
+        var response_ctx = ResponseContext{};
+
+        // Make HTTP request
+        http_client.request(
+            .{
+                .method = .POST,
+                .url = url,
+                .headers = header_list.items,
+                .body = body_buffer.items,
+            },
+            request_allocator,
+            struct {
+                fn onResponse(ctx: ?*anyopaque, response: provider_utils.HttpResponse) void {
+                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
+                    rctx.response_body = response.body;
+                }
+            }.onResponse,
+            struct {
+                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
+                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
+                    rctx.response_error = err;
+                }
+            }.onError,
+            &response_ctx,
+        );
+
+        // Check for errors
+        if (response_ctx.response_error) |http_err| {
+            if (call_options.error_diagnostic) |diag| {
+                diag.provider = self.config.provider;
+                diag.kind = .network;
+                diag.setMessage(http_err.message);
+                if (http_err.status_code) |code| {
+                    diag.status_code = code;
+                    diag.classifyStatus();
+                }
+            }
+            callback(callback_context, .{ .failure = error.HttpRequestFailed });
+            return;
+        }
+
+        const response_body = response_ctx.response_body orelse {
+            callback(callback_context, .{ .failure = error.NoResponse });
+            return;
+        };
+
+        // Parse response and extract embeddings
+        var embed_list = std.ArrayList(embedding.EmbeddingModelV3Embedding).empty;
+
+        if (values.len == 1) {
+            // Parse single embedding response
+            const parsed = response_types.GoogleEmbedContentResponse.fromJson(request_allocator, response_body) catch {
+                callback(callback_context, .{ .failure = error.InvalidResponse });
                 return;
             };
+            const response = parsed.value;
+
+            if (response.embedding) |emb| {
+                if (emb.values) |emb_values| {
+                    const values_copy = result_allocator.dupe(f32, emb_values) catch {
+                        callback(callback_context, .{ .failure = error.OutOfMemory });
+                        return;
+                    };
+                    embed_list.append(result_allocator, .{ .embedding = .{ .float = values_copy } }) catch |err| {
+                        callback(callback_context, .{ .failure = err });
+                        return;
+                    };
+                }
+            }
+        } else {
+            // Parse batch embedding response
+            const parsed = response_types.GoogleBatchEmbedContentsResponse.fromJson(request_allocator, response_body) catch {
+                callback(callback_context, .{ .failure = error.InvalidResponse });
+                return;
+            };
+            const response = parsed.value;
+
+            if (response.embeddings) |embeddings| {
+                for (embeddings) |emb| {
+                    if (emb.values) |emb_values| {
+                        const values_copy = result_allocator.dupe(f32, emb_values) catch |err| {
+                            callback(callback_context, .{ .failure = err });
+                            return;
+                        };
+                        embed_list.append(result_allocator, .{ .embedding = .{ .float = values_copy } }) catch |err| {
+                            callback(callback_context, .{ .failure = err });
+                            return;
+                        };
+                    }
+                }
+            }
         }
 
         const result = embedding.EmbeddingModelV3.EmbedSuccess{
-            .embeddings = embed_list.toOwnedSlice() catch &[_]embedding.EmbeddingModelV3Embedding{},
+            .embeddings = embed_list.toOwnedSlice(result_allocator) catch &[_]embedding.EmbeddingModelV3Embedding{},
             .usage = null,
             .warnings = &[_]shared.SharedV3Warning{},
         };

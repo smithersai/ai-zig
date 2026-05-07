@@ -1,4 +1,5 @@
 const std = @import("std");
+const provider_utils = @import("provider-utils");
 const provider_v3 = @import("provider").provider;
 
 const config_mod = @import("mistral-config.zig");
@@ -17,7 +18,7 @@ pub const MistralProviderSettings = struct {
     headers: ?std.StringHashMap([]const u8) = null,
 
     /// HTTP client
-    http_client: ?*anyopaque = null,
+    http_client: ?provider_utils.HttpClient = null,
 
     /// ID generator function
     generate_id: ?*const fn () []const u8 = null,
@@ -160,22 +161,24 @@ fn getApiKeyFromEnv() ?[]const u8 {
     return std.posix.getenv("MISTRAL_API_KEY");
 }
 
-/// Headers function for config
-fn getHeadersFn(config: *const config_mod.MistralConfig) std.StringHashMap([]const u8) {
+/// Headers function for config.
+/// Caller owns the returned HashMap and must call deinit() when done.
+fn getHeadersFn(config: *const config_mod.MistralConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
     _ = config;
-    var headers = std.StringHashMap([]const u8).init(std.heap.page_allocator);
+    var headers = std.StringHashMap([]const u8).init(allocator);
+    errdefer headers.deinit();
 
     // Add content-type
-    headers.put("Content-Type", "application/json") catch {};
+    try headers.put("Content-Type", "application/json");
 
     // Add authorization
     if (getApiKeyFromEnv()) |api_key| {
-        const auth_header = std.fmt.allocPrint(
-            std.heap.page_allocator,
+        const auth_header = try std.fmt.allocPrint(
+            allocator,
             "Bearer {s}",
             .{api_key},
-        ) catch return headers;
-        headers.put("Authorization", auth_header) catch {};
+        );
+        try headers.put("Authorization", auth_header);
     }
 
     return headers;
@@ -194,16 +197,6 @@ pub fn createMistralWithSettings(
     return MistralProvider.init(allocator, settings);
 }
 
-/// Default Mistral provider instance (created lazily)
-var default_provider: ?MistralProvider = null;
-
-/// Get the default Mistral provider
-pub fn mistral() *MistralProvider {
-    if (default_provider == null) {
-        default_provider = createMistral(std.heap.page_allocator);
-    }
-    return &default_provider.?;
-}
 
 test "MistralProvider basic" {
     const allocator = std.testing.allocator;

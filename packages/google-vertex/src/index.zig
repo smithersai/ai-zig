@@ -13,7 +13,6 @@ pub const GoogleVertexProvider = provider.GoogleVertexProvider;
 pub const GoogleVertexProviderSettings = provider.GoogleVertexProviderSettings;
 pub const createVertex = provider.createVertex;
 pub const createVertexWithSettings = provider.createVertexWithSettings;
-pub const vertex = provider.vertex;
 
 // Configuration
 pub const config = @import("google-vertex-config.zig");
@@ -47,6 +46,11 @@ pub const ImageEditConfig = options.ImageEditConfig;
 pub const PersonGeneration = options.PersonGeneration;
 pub const SafetySetting = options.SafetySetting;
 pub const SampleImageSize = options.SampleImageSize;
+
+// Response types
+pub const response = @import("google-vertex-response.zig");
+pub const VertexPredictEmbeddingResponse = response.VertexPredictEmbeddingResponse;
+pub const VertexPredictImageResponse = response.VertexPredictImageResponse;
 
 test {
     // Run all module tests

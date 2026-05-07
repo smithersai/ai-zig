@@ -53,7 +53,7 @@ pub const OpenAIImageModel = struct {
         context: ?*anyopaque,
     ) void {
         const max_images = options_mod.modelMaxImagesPerCall(self.model_id);
-        callback(context, @intCast(max_images));
+        callback(context, provider_utils.safeCast(u32, max_images) catch null);
     }
 
     /// Generate images
@@ -118,7 +118,7 @@ pub const OpenAIImageModel = struct {
         const url = try self.config.buildUrl(request_allocator, "/images/generations", self.model_id);
 
         // Get headers
-        var headers = self.config.getHeaders(request_allocator);
+        var headers = try self.config.getHeaders(request_allocator);
         if (call_options.headers) |user_headers| {
             var iter = user_headers.iterator();
             while (iter.next()) |entry| {
@@ -133,21 +133,49 @@ pub const OpenAIImageModel = struct {
         const body = try serializeRequest(request_allocator, request);
 
         // Make the request
-        var response_data: ?[]const u8 = null;
-        var response_headers: ?std.StringHashMap([]const u8) = null;
+        const HttpCallCtx = struct {
+            response: ?provider_utils.HttpResponse = null,
+            http_error: ?provider_utils.HttpError = null,
+        };
+        var call_ctx = HttpCallCtx{};
 
-        http_client.post(url, headers, body, request_allocator, struct {
-            fn onResponse(ctx: *anyopaque, resp_headers: std.StringHashMap([]const u8), resp_body: []const u8) void {
-                const data = @as(*struct { body: *?[]const u8, headers: *?std.StringHashMap([]const u8) }, @ptrCast(@alignCast(ctx)));
-                data.body.* = resp_body;
-                data.headers.* = resp_headers;
+        try http_client.post(url, headers, body, request_allocator,
+            struct {
+                fn onResponse(ctx: ?*anyopaque, resp: provider_utils.HttpResponse) void {
+                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
+                    c.response = resp;
+                }
+            }.onResponse,
+            struct {
+                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
+                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
+                    c.http_error = err;
+                }
+            }.onError,
+            @as(?*anyopaque, @ptrCast(&call_ctx)),
+        );
+
+        if (call_ctx.http_error) |http_err| {
+            if (call_options.error_diagnostic) |diag| {
+                diag.provider = self.config.provider;
+                diag.kind = .network;
+                diag.setMessage(http_err.message);
+                if (http_err.status_code) |code| {
+                    diag.status_code = code;
+                    diag.classifyStatus();
+                }
             }
-            fn onError(_: *anyopaque, _: anyerror) void {}
-        }.onResponse, struct {
-            fn onError(_: *anyopaque, _: anyerror) void {}
-        }.onError, &.{ .body = &response_data, .headers = &response_headers });
-
-        const response_body = response_data orelse return error.NoResponse;
+            return error.ApiCallError;
+        }
+        const http_response = call_ctx.response orelse return error.NoResponse;
+        if (!http_response.isSuccess()) {
+            if (call_options.error_diagnostic) |diag| {
+                diag.provider = self.config.provider;
+                diag.populateFromResponse(http_response.status_code, http_response.body);
+            }
+            return error.ApiCallError;
+        }
+        const response_body = http_response.body;
 
         // Parse response
         const parsed = std.json.parseFromSlice(api.OpenAIImageResponse, request_allocator, response_body, .{}) catch {
@@ -181,7 +209,7 @@ pub const OpenAIImageModel = struct {
             .response = .{
                 .timestamp = timestamp,
                 .model_id = try result_allocator.dupe(u8, self.model_id),
-                .headers = response_headers,
+                .headers = null,
             },
         };
     }
@@ -263,7 +291,7 @@ test "OpenAIImageModel basic" {
         .provider = "openai.image",
         .base_url = "https://api.openai.com/v1",
         .headers_fn = struct {
-            fn getHeaders(_: *const config_mod.OpenAIConfig, alloc: std.mem.Allocator) std.StringHashMap([]const u8) {
+            fn getHeaders(_: *const config_mod.OpenAIConfig, alloc: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
                 return std.StringHashMap([]const u8).init(alloc);
             }
         }.getHeaders,

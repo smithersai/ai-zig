@@ -65,6 +65,7 @@ pub fn build(b: *std.Build) void {
     });
     google_vertex_mod.addImport("provider", provider_mod);
     google_vertex_mod.addImport("provider-utils", provider_utils_mod);
+    google_vertex_mod.addImport("google", google_mod);
 
     // Azure provider
     const azure_mod = b.addModule("azure", .{
@@ -329,8 +330,44 @@ pub fn build(b: *std.Build) void {
         .{ .path = "packages/groq/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod }, .{ .name = "openai-compatible", .mod = openai_compatible_mod } } },
         .{ .path = "packages/elevenlabs/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
         .{ .path = "packages/deepgram/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
+        .{ .path = "packages/hume/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
         .{ .path = "packages/replicate/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
+        .{ .path = "packages/fal/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
+        .{ .path = "packages/luma/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
+        .{ .path = "packages/lmnt/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
+        .{ .path = "packages/assemblyai/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
+        .{ .path = "packages/gladia/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
+        .{ .path = "packages/revai/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
+        .{ .path = "packages/black-forest-labs/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
         .{ .path = "packages/azure/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod }, .{ .name = "openai", .mod = openai_mod } } },
+        // Integration tests
+        .{ .path = "tests/integration/provider_test.zig", .imports = &.{
+            .{ .name = "provider", .mod = provider_mod },
+            .{ .name = "provider-utils", .mod = provider_utils_mod },
+            .{ .name = "ai", .mod = ai_mod },
+            .{ .name = "openai", .mod = openai_mod },
+            .{ .name = "anthropic", .mod = anthropic_mod },
+            .{ .name = "google", .mod = google_mod },
+            .{ .name = "azure", .mod = azure_mod },
+            .{ .name = "mistral", .mod = mistral_mod },
+            .{ .name = "cohere", .mod = cohere_mod },
+            .{ .name = "groq", .mod = groq_mod },
+            .{ .name = "xai", .mod = xai_mod },
+            .{ .name = "perplexity", .mod = perplexity_mod },
+            .{ .name = "togetherai", .mod = togetherai_mod },
+            .{ .name = "fireworks", .mod = fireworks_mod },
+            .{ .name = "cerebras", .mod = cerebras_mod },
+            .{ .name = "huggingface", .mod = huggingface_mod },
+            .{ .name = "replicate", .mod = replicate_mod },
+            .{ .name = "elevenlabs", .mod = elevenlabs_mod },
+            .{ .name = "deepgram", .mod = deepgram_mod },
+        } },
+        .{ .path = "tests/integration/similarity_test.zig", .imports = &.{
+            .{ .name = "ai", .mod = ai_mod },
+        } },
+        .{ .path = "tests/integration/tool_test.zig", .imports = &.{
+            .{ .name = "ai", .mod = ai_mod },
+        } },
     };
 
     for (test_configs) |config| {
@@ -347,6 +384,25 @@ pub fn build(b: *std.Build) void {
         }
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+
+    // Live provider integration tests (requires API keys)
+    const test_live_step = b.step("test-live", "Run live provider integration tests (requires API keys)");
+    const live_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/integration/live_provider_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
+    });
+    live_tests.root_module.addImport("ai", ai_mod);
+    live_tests.root_module.addImport("provider", provider_mod);
+    live_tests.root_module.addImport("provider-utils", provider_utils_mod);
+    live_tests.root_module.addImport("openai", openai_mod);
+    live_tests.root_module.addImport("azure", azure_mod);
+    live_tests.root_module.addImport("xai", xai_mod);
+    // TODO: Add anthropic, google, google-vertex once their vtable serialization bugs are fixed
+    test_live_step.dependOn(&b.addRunArtifact(live_tests).step);
 
     // Example executable
     const example = b.addExecutable(.{

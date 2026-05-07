@@ -1,4 +1,6 @@
 const std = @import("std");
+const provider_utils = @import("provider-utils");
+const HttpClient = provider_utils.HttpClient;
 
 /// Groq API configuration
 pub const GroqConfig = struct {
@@ -9,10 +11,10 @@ pub const GroqConfig = struct {
     base_url: []const u8 = "https://api.groq.com/openai/v1",
 
     /// Function to get headers
-    headers_fn: ?*const fn (*const GroqConfig, std.mem.Allocator) std.StringHashMap([]const u8) = null,
+    headers_fn: ?*const fn (*const GroqConfig, std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) = null,
 
     /// HTTP client (optional)
-    http_client: ?*anyopaque = null,
+    http_client: ?HttpClient = null,
 
     /// ID generator function
     generate_id: ?*const fn () []const u8 = null,
@@ -60,7 +62,7 @@ test "GroqConfig default values" {
 
 test "GroqConfig custom values" {
     const test_headers_fn = struct {
-        fn getHeaders(_: *const GroqConfig, alloc: std.mem.Allocator) std.StringHashMap([]const u8) {
+        fn getHeaders(_: *const GroqConfig, alloc: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
             return std.StringHashMap([]const u8).init(alloc);
         }
     }.getHeaders;

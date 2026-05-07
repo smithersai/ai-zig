@@ -12,6 +12,7 @@ pub const StreamingArena = arena.StreamingArena;
 pub const http = struct {
     pub const client = @import("http/client.zig");
     pub const std_client = @import("http/std-client.zig");
+    pub const mock_client = @import("http/mock-client.zig");
 };
 
 pub const HttpClient = http.client.HttpClient;
@@ -23,6 +24,10 @@ pub const HttpHeader = http.client.HttpClient.Header;
 pub const HttpStreamCallbacks = http.client.HttpClient.StreamCallbacks;
 pub const RequestBuilder = http.client.RequestBuilder;
 pub const createStdHttpClient = http.std_client.createStdHttpClient;
+
+// Mock HTTP client for testing
+pub const MockHttpClient = http.mock_client.MockHttpClient;
+pub const createMockHttpClient = http.mock_client.createMockHttpClient;
 
 // Streaming
 pub const streaming = struct {
@@ -92,6 +97,20 @@ pub const generateId = generate_id.generateId;
 pub const generatePrefixedId = generate_id.generatePrefixedId;
 pub const generateUuidLike = generate_id.generateUuidLike;
 pub const hasPrefix = generate_id.hasPrefix;
+
+// Security utilities (re-exported from provider)
+pub const security = @import("provider").security;
+pub const redactApiKey = security.redactApiKey;
+pub const containsApiKey = security.containsApiKey;
+
+// Safe casting
+pub const safe_cast = @import("safe-cast.zig");
+pub const safeCast = safe_cast.safeCast;
+
+// URL validation
+pub const url_validation = @import("url-validation.zig");
+pub const validateUrl = url_validation.validateUrl;
+pub const normalizeUrl = url_validation.normalizeUrl;
 
 // API key and settings loading
 pub const load_api_key = @import("load-api-key.zig");

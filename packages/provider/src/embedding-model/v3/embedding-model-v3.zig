@@ -2,6 +2,7 @@ const std = @import("std");
 const shared = @import("../../shared/v3/index.zig");
 const json_value = @import("../../json-value/index.zig");
 const EmbeddingModelV3Embedding = @import("embedding-model-v3-embedding.zig").EmbeddingModelV3Embedding;
+const ErrorDiagnostic = @import("../../errors/diagnostic.zig").ErrorDiagnostic;
 
 /// Call options for embedding generation
 pub const EmbeddingModelCallOptions = struct {
@@ -13,14 +14,23 @@ pub const EmbeddingModelCallOptions = struct {
 
     /// Additional HTTP headers to be sent with the request.
     headers: ?shared.SharedV3Headers = null,
+
+    /// Error diagnostic out-parameter for rich error context on failure.
+    error_diagnostic: ?*ErrorDiagnostic = null,
 };
 
 /// Specification for an embedding model that implements version 3.
 /// It is specific to text embeddings.
+///
+/// ## Lifetime Requirements
+/// This is a type-erased interface using vtable dispatch. The caller must ensure:
+/// - `impl` must outlive every use of this `EmbeddingModelV3` value.
+/// - `vtable` should point to a `const` with static lifetime (typically a file-level `const`).
+/// - Do not store an `EmbeddingModelV3` beyond the lifetime of the concrete model it wraps.
 pub const EmbeddingModelV3 = struct {
-    /// VTable for dynamic dispatch
+    /// VTable for dynamic dispatch (must have static lifetime)
     vtable: *const VTable,
-    /// Implementation pointer
+    /// Type-erased implementation pointer (must outlive this struct)
     impl: *anyopaque,
 
     pub const specification_version = "v3";

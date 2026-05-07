@@ -1,6 +1,7 @@
 const std = @import("std");
 const lm = @import("../../provider/src/language-model/v3/index.zig");
 const shared = @import("../../provider/src/shared/v3/index.zig");
+const provider_utils = @import("provider-utils");
 
 const config_mod = @import("deepseek-config.zig");
 const options_mod = @import("deepseek-options.zig");
@@ -141,10 +142,10 @@ pub const DeepSeekChatLanguageModel = struct {
                     var message = std.json.ObjectMap.init(allocator);
                     try message.put("role", .{ .string = "user" });
 
-                    var text_parts = std.ArrayList([]const u8).init(allocator);
+                    var text_parts = std.ArrayList([]const u8).empty;
                     for (msg.content.user) |part| {
                         switch (part) {
-                            .text => |t| try text_parts.append(t.text),
+                            .text => |t| try text_parts.append(allocator, t.text),
                             else => {},
                         }
                     }
@@ -157,12 +158,12 @@ pub const DeepSeekChatLanguageModel = struct {
                     var message = std.json.ObjectMap.init(allocator);
                     try message.put("role", .{ .string = "assistant" });
 
-                    var text_content = std.ArrayList([]const u8).init(allocator);
+                    var text_content = std.ArrayList([]const u8).empty;
                     var tool_calls = std.json.Array.init(allocator);
 
                     for (msg.content.assistant) |part| {
                         switch (part) {
-                            .text => |t| try text_content.append(t.text),
+                            .text => |t| try text_content.append(allocator, t.text),
                             .tool_call => |tc| {
                                 var tool_call = std.json.ObjectMap.init(allocator);
                                 try tool_call.put("id", .{ .string = tc.tool_call_id });
@@ -214,7 +215,7 @@ pub const DeepSeekChatLanguageModel = struct {
         try body.put("messages", .{ .array = messages });
 
         if (call_options.max_output_tokens) |max_tokens| {
-            try body.put("max_tokens", .{ .integer = @intCast(max_tokens) });
+            try body.put("max_tokens", .{ .integer = try provider_utils.safeCast(i64, max_tokens) });
         }
         if (call_options.temperature) |temp| {
             try body.put("temperature", .{ .float = temp });
@@ -266,7 +267,6 @@ pub const DeepSeekChatLanguageModel = struct {
         ctx: ?*anyopaque,
     ) void {
         _ = self;
-        _ = allocator;
         callback(ctx, .{ .success = std.StringHashMap([]const []const u8).init(allocator) });
     }
 

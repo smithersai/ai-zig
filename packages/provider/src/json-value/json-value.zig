@@ -29,18 +29,40 @@ pub const JsonValue = union(enum) {
             .float => |f| .{ .float = f },
             .string => |s| .{ .string = try allocator.dupe(u8, s) },
             .array => |arr| blk: {
-                var result = try allocator.alloc(JsonValue, arr.items.len);
+                const result = try allocator.alloc(JsonValue, arr.items.len);
+                var initialized: usize = 0;
+                errdefer {
+                    for (result[0..initialized]) |*item| {
+                        item.deinit(allocator);
+                    }
+                    allocator.free(result);
+                }
                 for (arr.items, 0..) |item, i| {
                     result[i] = try fromStdJson(allocator, item);
+                    initialized = i + 1;
                 }
                 break :blk .{ .array = result };
             },
             .object => |obj| blk: {
                 var result = JsonObject.init(allocator);
+                errdefer {
+                    var it = result.iterator();
+                    while (it.next()) |entry| {
+                        allocator.free(entry.key_ptr.*);
+                        var v = entry.value_ptr.*;
+                        v.deinit(allocator);
+                    }
+                    result.deinit();
+                }
                 var iter = obj.iterator();
                 while (iter.next()) |entry| {
                     const key = try allocator.dupe(u8, entry.key_ptr.*);
+                    errdefer allocator.free(key);
                     const val = try fromStdJson(allocator, entry.value_ptr.*);
+                    errdefer {
+                        var v = val;
+                        v.deinit(allocator);
+                    }
                     try result.put(key, val);
                 }
                 break :blk .{ .object = result };
@@ -88,10 +110,32 @@ pub const JsonValue = union(enum) {
 
     /// Stringify the JSON value.
     pub fn stringify(self: Self, allocator: std.mem.Allocator) ![]const u8 {
-        var list = std.array_list.Managed(u8).init(allocator);
-        errdefer list.deinit();
-        try self.stringifyTo(list.writer());
-        return list.toOwnedSlice();
+        var list = std.ArrayList(u8).empty;
+        errdefer list.deinit(allocator);
+        try self.stringifyTo(list.writer(allocator));
+        return list.toOwnedSlice(allocator);
+    }
+
+    /// Write a JSON-escaped string (with surrounding quotes) to a writer.
+    fn writeJsonString(writer: anytype, s: []const u8) !void {
+        try writer.writeByte('"');
+        for (s) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
+        }
+        try writer.writeByte('"');
     }
 
     /// Write the JSON value to a writer.
@@ -101,26 +145,7 @@ pub const JsonValue = union(enum) {
             .bool => |b| try writer.writeAll(if (b) "true" else "false"),
             .integer => |i| try writer.print("{d}", .{i}),
             .float => |f| try writer.print("{d}", .{f}),
-            .string => |s| {
-                try writer.writeByte('"');
-                for (s) |c| {
-                    switch (c) {
-                        '"' => try writer.writeAll("\\\""),
-                        '\\' => try writer.writeAll("\\\\"),
-                        '\n' => try writer.writeAll("\\n"),
-                        '\r' => try writer.writeAll("\\r"),
-                        '\t' => try writer.writeAll("\\t"),
-                        else => {
-                            if (c < 0x20) {
-                                try writer.print("\\u{x:0>4}", .{c});
-                            } else {
-                                try writer.writeByte(c);
-                            }
-                        },
-                    }
-                }
-                try writer.writeByte('"');
-            },
+            .string => |s| try writeJsonString(writer, s),
             .array => |arr| {
                 try writer.writeByte('[');
                 for (arr, 0..) |item, i| {
@@ -136,10 +161,7 @@ pub const JsonValue = union(enum) {
                 while (iter.next()) |entry| {
                     if (!first) try writer.writeByte(',');
                     first = false;
-                    // Write key
-                    try writer.writeByte('"');
-                    try writer.writeAll(entry.key_ptr.*);
-                    try writer.writeByte('"');
+                    try writeJsonString(writer, entry.key_ptr.*);
                     try writer.writeByte(':');
                     try entry.value_ptr.stringifyTo(writer);
                 }
@@ -251,18 +273,40 @@ pub const JsonValue = union(enum) {
             .float => |f| .{ .float = f },
             .string => |s| .{ .string = try allocator.dupe(u8, s) },
             .array => |arr| blk: {
-                var result = try allocator.alloc(JsonValue, arr.len);
+                const result = try allocator.alloc(JsonValue, arr.len);
+                var initialized: usize = 0;
+                errdefer {
+                    for (result[0..initialized]) |*item| {
+                        item.deinit(allocator);
+                    }
+                    allocator.free(result);
+                }
                 for (arr, 0..) |item, i| {
                     result[i] = try item.clone(allocator);
+                    initialized = i + 1;
                 }
                 break :blk .{ .array = result };
             },
             .object => |obj| blk: {
                 var result = JsonObject.init(allocator);
+                errdefer {
+                    var it = result.iterator();
+                    while (it.next()) |entry| {
+                        allocator.free(entry.key_ptr.*);
+                        var v = entry.value_ptr.*;
+                        v.deinit(allocator);
+                    }
+                    result.deinit();
+                }
                 var iter = obj.iterator();
                 while (iter.next()) |entry| {
                     const key = try allocator.dupe(u8, entry.key_ptr.*);
+                    errdefer allocator.free(key);
                     const val = try entry.value_ptr.clone(allocator);
+                    errdefer {
+                        var v = val;
+                        v.deinit(allocator);
+                    }
                     try result.put(key, val);
                 }
                 break :blk .{ .object = result };
@@ -311,6 +355,24 @@ test "JsonValue parse and stringify" {
 
     const tags = value.get("tags").?.asArray().?;
     try std.testing.expectEqual(@as(usize, 2), tags.len);
+}
+
+test "JsonValue stringifyTo escapes object keys" {
+    const allocator = std.testing.allocator;
+    var obj = JsonObject.init(allocator);
+    defer obj.deinit();
+
+    try obj.put("normal", .{ .integer = 1 });
+    try obj.put("has\"quote", .{ .integer = 2 });
+    try obj.put("has\\backslash", .{ .integer = 3 });
+
+    const value = JsonValue{ .object = obj };
+    const result = try value.stringify(allocator);
+    defer allocator.free(result);
+
+    // Keys with special chars must be escaped
+    try std.testing.expect(std.mem.indexOf(u8, result, "has\\\"quote") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "has\\\\backslash") != null);
 }
 
 test "JsonValue null and primitives" {

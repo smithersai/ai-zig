@@ -1,6 +1,7 @@
 const std = @import("std");
 const lm = @import("provider").language_model;
 const shared = @import("provider").shared;
+const provider_utils = @import("provider-utils");
 
 const config_mod = @import("cohere-config.zig");
 const options_mod = @import("cohere-options.zig");
@@ -68,12 +69,15 @@ pub const CohereChatLanguageModel = struct {
         // Get headers
         var headers = std.StringHashMap([]const u8).init(request_allocator);
         if (self.config.headers_fn) |headers_fn| {
-            headers = headers_fn(&self.config);
+            headers = headers_fn(&self.config, request_allocator) catch |err| {
+                callback(null, err, callback_context);
+                return;
+            };
         }
 
         // Serialize request body
-        var body_buffer = std.array_list.Managed(u8).init(request_allocator);
-        std.json.stringify(request_body, .{}, body_buffer.writer()) catch |err| {
+        var body_buffer = std.ArrayList(u8).empty;
+        std.json.stringify(request_body, .{}, body_buffer.writer(request_allocator)) catch |err| {
             callback(null, err, callback_context);
             return;
         };
@@ -179,10 +183,10 @@ pub const CohereChatLanguageModel = struct {
                     var message = std.json.ObjectMap.init(allocator);
                     try message.put("role", .{ .string = "user" });
 
-                    var text_parts = std.array_list.Managed([]const u8).init(allocator);
+                    var text_parts = std.ArrayList([]const u8).empty;
                     for (msg.content.user) |part| {
                         switch (part) {
-                            .text => |t| try text_parts.append(t.text),
+                            .text => |t| try text_parts.append(allocator, t.text),
                             else => {},
                         }
                     }
@@ -195,12 +199,12 @@ pub const CohereChatLanguageModel = struct {
                     var message = std.json.ObjectMap.init(allocator);
                     try message.put("role", .{ .string = "assistant" });
 
-                    var text_content = std.array_list.Managed([]const u8).init(allocator);
+                    var text_content = std.ArrayList([]const u8).empty;
                     var tool_calls = std.json.Array.init(allocator);
 
                     for (msg.content.assistant) |part| {
                         switch (part) {
-                            .text => |t| try text_content.append(t.text),
+                            .text => |t| try text_content.append(allocator, t.text),
                             .tool_call => |tc| {
                                 var tool_call = std.json.ObjectMap.init(allocator);
                                 try tool_call.put("id", .{ .string = tc.tool_call_id });
@@ -253,7 +257,7 @@ pub const CohereChatLanguageModel = struct {
 
         // Add inference config
         if (call_options.max_output_tokens) |max_tokens| {
-            try body.put("max_tokens", .{ .integer = @intCast(max_tokens) });
+            try body.put("max_tokens", .{ .integer = try provider_utils.safeCast(i64, max_tokens) });
         }
         if (call_options.temperature) |temp| {
             try body.put("temperature", .{ .float = temp });
@@ -262,10 +266,10 @@ pub const CohereChatLanguageModel = struct {
             try body.put("p", .{ .float = top_p });
         }
         if (call_options.top_k) |top_k| {
-            try body.put("k", .{ .integer = @intCast(top_k) });
+            try body.put("k", .{ .integer = try provider_utils.safeCast(i64, top_k) });
         }
         if (call_options.seed) |seed| {
-            try body.put("seed", .{ .integer = @intCast(seed) });
+            try body.put("seed", .{ .integer = try provider_utils.safeCast(i64, seed) });
         }
 
         // Add stop sequences

@@ -141,6 +141,15 @@ pub const GenerateImageOptions = struct {
 
     /// Provider-specific options
     provider_options: ?std.json.Value = null,
+
+    /// Request context for timeout/cancellation
+    request_context: ?*const @import("../context.zig").RequestContext = null,
+
+    /// Retry policy for automatic retries
+    retry_policy: ?@import("../retry.zig").RetryPolicy = null,
+
+    /// Error diagnostic out-parameter for rich error context on failure.
+    error_diagnostic: ?*provider_types.ErrorDiagnostic = null,
 };
 
 /// Error types for image generation
@@ -159,21 +168,68 @@ pub fn generateImage(
     allocator: std.mem.Allocator,
     options: GenerateImageOptions,
 ) GenerateImageError!GenerateImageResult {
-    _ = allocator;
+    // Check request context for cancellation/timeout
+    if (options.request_context) |ctx| {
+        if (ctx.isDone()) return GenerateImageError.Cancelled;
+    }
 
     // Validate input
     if (options.prompt.len == 0) {
         return GenerateImageError.InvalidPrompt;
     }
 
-    // TODO: Call model.doGenerate
-    // For now, return a placeholder result
+    // Build call options for the provider
+    const call_options = provider_types.ImageModelV3CallOptions{
+        .prompt = options.prompt,
+        .n = options.n,
+        .seed = if (options.seed) |s| @as(i64, @intCast(s)) else null,
+        .error_diagnostic = options.error_diagnostic,
+    };
+
+    // Call model.doGenerate
+    const CallbackCtx = struct { result: ?ImageModelV3.GenerateResult = null };
+    var cb_ctx = CallbackCtx{};
+    const ctx_ptr: *anyopaque = @ptrCast(&cb_ctx);
+
+    options.model.doGenerate(
+        call_options,
+        allocator,
+        struct {
+            fn onResult(ptr: ?*anyopaque, result: ImageModelV3.GenerateResult) void {
+                const ctx: *CallbackCtx = @ptrCast(@alignCast(ptr.?));
+                ctx.result = result;
+            }
+        }.onResult,
+        ctx_ptr,
+    );
+
+    const gen_success = switch (cb_ctx.result orelse return GenerateImageError.ModelError) {
+        .success => |s| s,
+        .failure => return GenerateImageError.ModelError,
+    };
+
+    // Convert provider images to ai-level GeneratedImage
+    const image_data = switch (gen_success.images) {
+        .base64 => |base64_images| base64_images,
+        .binary => |_| return GenerateImageError.ModelError, // TODO: handle binary
+    };
+
+    const images = allocator.alloc(GeneratedImage, image_data.len) catch return GenerateImageError.OutOfMemory;
+    for (image_data, 0..) |b64, i| {
+        images[i] = .{
+            .base64 = b64,
+            .mime_type = "image/png",
+        };
+    }
 
     return GenerateImageResult{
-        .images = &[_]GeneratedImage{},
-        .usage = .{ .images = 0 },
+        .images = images,
+        .usage = .{
+            .images = @as(u32, @intCast(image_data.len)),
+        },
         .response = .{
-            .model_id = "placeholder",
+            .model_id = gen_success.response.model_id,
+            .timestamp = gen_success.response.timestamp,
         },
         .warnings = null,
     };
@@ -209,4 +265,165 @@ test "getPresetDimensions" {
     const wide = getPresetDimensions(.wide);
     try std.testing.expectEqual(@as(u32, 1792), wide.width);
     try std.testing.expectEqual(@as(u32, 1024), wide.height);
+}
+
+test "generateImage returns image from mock provider" {
+    const MockImageModel = struct {
+        const Self = @This();
+
+        const mock_base64 = [_][]const u8{"aW1hZ2VfZGF0YQ=="}; // "image_data" in base64
+
+        pub fn getProvider(_: *const Self) []const u8 {
+            return "mock";
+        }
+
+        pub fn getModelId(_: *const Self) []const u8 {
+            return "mock-image";
+        }
+
+        pub fn getMaxImagesPerCall(
+            _: *const Self,
+            callback: *const fn (?*anyopaque, ?u32) void,
+            ctx: ?*anyopaque,
+        ) void {
+            callback(ctx, 4);
+        }
+
+        pub fn doGenerate(
+            _: *const Self,
+            _: provider_types.ImageModelV3CallOptions,
+            _: std.mem.Allocator,
+            callback: *const fn (?*anyopaque, ImageModelV3.GenerateResult) void,
+            ctx: ?*anyopaque,
+        ) void {
+            callback(ctx, .{ .success = .{
+                .images = .{ .base64 = &mock_base64 },
+                .response = .{
+                    .timestamp = 1234567890,
+                    .model_id = "mock-image",
+                },
+            } });
+        }
+    };
+
+    var mock = MockImageModel{};
+    var model = provider_types.asImageModel(MockImageModel, &mock);
+
+    const result = try generateImage(std.testing.allocator, .{
+        .model = &model,
+        .prompt = "A beautiful sunset",
+    });
+    defer std.testing.allocator.free(result.images);
+
+    // Should have 1 image
+    try std.testing.expectEqual(@as(usize, 1), result.images.len);
+
+    // Should have base64 data
+    try std.testing.expect(result.images[0].base64 != null);
+    try std.testing.expectEqualStrings("aW1hZ2VfZGF0YQ==", result.images[0].base64.?);
+
+    // Should have model ID from provider
+    try std.testing.expectEqualStrings("mock-image", result.response.model_id);
+}
+
+test "GeneratedImage.getData decodes base64" {
+    const image = GeneratedImage{
+        .base64 = "SGVsbG8gV29ybGQ=", // "Hello World"
+    };
+
+    const data = try image.getData(std.testing.allocator);
+    defer std.testing.allocator.free(data);
+
+    try std.testing.expectEqualStrings("Hello World", data);
+}
+
+test "GeneratedImage.getData returns error for no data" {
+    const image = GeneratedImage{};
+
+    const result = image.getData(std.testing.allocator);
+    try std.testing.expectError(error.NoImageData, result);
+}
+
+test "generateImage returns error on empty prompt" {
+    const MockImg = struct {
+        const Self = @This();
+
+        pub fn getProvider(_: *const Self) []const u8 {
+            return "mock";
+        }
+
+        pub fn getModelId(_: *const Self) []const u8 {
+            return "mock-img";
+        }
+
+        pub fn getMaxImagesPerCall(
+            _: *const Self,
+            callback: *const fn (?*anyopaque, ?u32) void,
+            ctx: ?*anyopaque,
+        ) void {
+            callback(ctx, 4);
+        }
+
+        pub fn doGenerate(
+            _: *const Self,
+            _: provider_types.ImageModelV3CallOptions,
+            _: std.mem.Allocator,
+            callback: *const fn (?*anyopaque, ImageModelV3.GenerateResult) void,
+            ctx: ?*anyopaque,
+        ) void {
+            callback(ctx, .{ .failure = error.ModelError });
+        }
+    };
+
+    var mock = MockImg{};
+    var model = provider_types.asImageModel(MockImg, &mock);
+
+    const result = generateImage(std.testing.allocator, .{
+        .model = &model,
+        .prompt = "",
+    });
+
+    try std.testing.expectError(GenerateImageError.InvalidPrompt, result);
+}
+
+test "generateImage returns error on model failure" {
+    const MockFailImg = struct {
+        const Self = @This();
+
+        pub fn getProvider(_: *const Self) []const u8 {
+            return "mock";
+        }
+
+        pub fn getModelId(_: *const Self) []const u8 {
+            return "mock-fail-img";
+        }
+
+        pub fn getMaxImagesPerCall(
+            _: *const Self,
+            callback: *const fn (?*anyopaque, ?u32) void,
+            ctx: ?*anyopaque,
+        ) void {
+            callback(ctx, 4);
+        }
+
+        pub fn doGenerate(
+            _: *const Self,
+            _: provider_types.ImageModelV3CallOptions,
+            _: std.mem.Allocator,
+            callback: *const fn (?*anyopaque, ImageModelV3.GenerateResult) void,
+            ctx: ?*anyopaque,
+        ) void {
+            callback(ctx, .{ .failure = error.ModelError });
+        }
+    };
+
+    var mock = MockFailImg{};
+    var model = provider_types.asImageModel(MockFailImg, &mock);
+
+    const result = generateImage(std.testing.allocator, .{
+        .model = &model,
+        .prompt = "Generate a cat image",
+    });
+
+    try std.testing.expectError(GenerateImageError.ModelError, result);
 }

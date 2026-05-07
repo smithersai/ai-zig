@@ -55,7 +55,7 @@ pub const AnthropicMessagesLanguageModel = struct {
         self: *const Self,
         call_options: lm.LanguageModelV3CallOptions,
         result_allocator: std.mem.Allocator,
-        callback: *const fn (?*anyopaque, GenerateResult) void,
+        callback: *const fn (?*anyopaque, lm.LanguageModelV3.GenerateResult) void,
         context: ?*anyopaque,
     ) void {
         // Use arena for request processing
@@ -77,20 +77,20 @@ pub const AnthropicMessagesLanguageModel = struct {
         result_allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
     ) !GenerateResultOk {
-        var all_warnings = std.array_list.Managed(shared.SharedV3Warning).init(request_allocator);
+        var all_warnings = std.ArrayList(shared.SharedV3Warning).empty;
         var all_betas = std.StringHashMap(void).init(request_allocator);
 
         // Check for unsupported features
         if (call_options.frequency_penalty != null) {
-            try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("frequencyPenalty", null));
+            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("frequencyPenalty", null));
         }
 
         if (call_options.presence_penalty != null) {
-            try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("presencePenalty", null));
+            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("presencePenalty", null));
         }
 
         if (call_options.seed != null) {
-            try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("seed", null));
+            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("seed", null));
         }
 
         // Clamp temperature
@@ -98,10 +98,10 @@ pub const AnthropicMessagesLanguageModel = struct {
         if (temperature) |t| {
             if (t > 1.0) {
                 temperature = 1.0;
-                try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("temperature", "Temperature exceeds anthropic maximum of 1.0, clamped to 1.0"));
+                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("temperature", "Temperature exceeds anthropic maximum of 1.0, clamped to 1.0"));
             } else if (t < 0.0) {
                 temperature = 0.0;
-                try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("temperature", "Temperature below anthropic minimum of 0, clamped to 0"));
+                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("temperature", "Temperature below anthropic minimum of 0, clamped to 0"));
             }
         }
 
@@ -116,7 +116,7 @@ pub const AnthropicMessagesLanguageModel = struct {
             .prompt = call_options.prompt,
             .send_reasoning = true,
         });
-        try all_warnings.appendSlice(convert_result.warnings);
+        try all_warnings.appendSlice(request_allocator, convert_result.warnings);
 
         // Merge betas from message conversion
         var beta_iter = convert_result.betas.iterator();
@@ -129,7 +129,7 @@ pub const AnthropicMessagesLanguageModel = struct {
             .tools = call_options.tools,
             .tool_choice = call_options.tool_choice,
         });
-        try all_warnings.appendSlice(tools_result.tool_warnings);
+        try all_warnings.appendSlice(request_allocator, tools_result.tool_warnings);
 
         // Merge betas from tools
         var tools_beta_iter = tools_result.betas.iterator();
@@ -156,21 +156,21 @@ pub const AnthropicMessagesLanguageModel = struct {
         const url = try self.config.buildUrl(request_allocator, "/messages", self.model_id);
 
         // Get headers
-        var headers = self.config.getHeaders(request_allocator);
+        var headers = try self.config.getHeaders(request_allocator);
 
         // Add beta header if needed
         if (all_betas.count() > 0) {
-            var beta_list = std.array_list.Managed(u8).init(request_allocator);
+            var beta_list = std.ArrayList(u8).empty;
             var iter = all_betas.iterator();
             var first = true;
             while (iter.next()) |entry| {
                 if (!first) {
-                    try beta_list.appendSlice(",");
+                    try beta_list.appendSlice(request_allocator, ",");
                 }
-                try beta_list.appendSlice(entry.key_ptr.*);
+                try beta_list.appendSlice(request_allocator, entry.key_ptr.*);
                 first = false;
             }
-            try headers.put("anthropic-beta", try beta_list.toOwnedSlice());
+            try headers.put("anthropic-beta", try beta_list.toOwnedSlice(request_allocator));
         }
 
         if (call_options.headers) |user_headers| {
@@ -187,21 +187,49 @@ pub const AnthropicMessagesLanguageModel = struct {
         const body = try serializeRequest(request_allocator, request);
 
         // Make the request
-        var response_data: ?[]const u8 = null;
-        var response_headers: ?std.StringHashMap([]const u8) = null;
+        const HttpCallCtx = struct {
+            response: ?provider_utils.HttpResponse = null,
+            http_error: ?provider_utils.HttpError = null,
+        };
+        var call_ctx = HttpCallCtx{};
 
-        http_client.post(url, headers, body, request_allocator, struct {
-            fn onResponse(ctx: *anyopaque, resp_headers: std.StringHashMap([]const u8), resp_body: []const u8) void {
-                const data = @as(*struct { body: *?[]const u8, headers: *?std.StringHashMap([]const u8) }, @ptrCast(@alignCast(ctx)));
-                data.body.* = resp_body;
-                data.headers.* = resp_headers;
+        try http_client.post(url, headers, body, request_allocator,
+            struct {
+                fn onResponse(ctx: ?*anyopaque, resp: provider_utils.HttpResponse) void {
+                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
+                    c.response = resp;
+                }
+            }.onResponse,
+            struct {
+                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
+                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
+                    c.http_error = err;
+                }
+            }.onError,
+            @as(?*anyopaque, @ptrCast(&call_ctx)),
+        );
+
+        if (call_ctx.http_error) |http_err| {
+            if (call_options.error_diagnostic) |diag| {
+                diag.provider = self.config.provider;
+                diag.kind = .network;
+                diag.setMessage(http_err.message);
+                if (http_err.status_code) |code| {
+                    diag.status_code = code;
+                    diag.classifyStatus();
+                }
             }
-            fn onError(_: *anyopaque, _: anyerror) void {}
-        }.onResponse, struct {
-            fn onError(_: *anyopaque, _: anyerror) void {}
-        }.onError, &.{ .body = &response_data, .headers = &response_headers });
-
-        const response_body = response_data orelse return error.NoResponse;
+            return error.ApiCallError;
+        }
+        const http_response = call_ctx.response orelse return error.NoResponse;
+        if (!http_response.isSuccess()) {
+            if (call_options.error_diagnostic) |diag| {
+                diag.provider = self.config.provider;
+                diag.populateFromResponse(http_response.status_code, http_response.body);
+            }
+            return error.ApiCallError;
+        }
+        const response_body = http_response.body;
 
         // Parse response
         const parsed = std.json.parseFromSlice(api.AnthropicMessagesResponse, request_allocator, response_body, .{}) catch {
@@ -210,34 +238,34 @@ pub const AnthropicMessagesLanguageModel = struct {
         const response = parsed.value;
 
         // Extract content
-        var content = std.array_list.Managed(lm.LanguageModelV3Content).init(result_allocator);
+        var content = std.ArrayList(lm.LanguageModelV3Content).empty;
 
         for (response.content) |block| {
             switch (block) {
                 .text => |text| {
                     const text_copy = try result_allocator.dupe(u8, text.text);
-                    try content.append(.{
+                    try content.append(result_allocator, .{
                         .text = .{
                             .text = text_copy,
                         },
                     });
                 },
                 .thinking => |thinking| {
-                    try content.append(.{
+                    try content.append(result_allocator, .{
                         .reasoning = .{
                             .text = try result_allocator.dupe(u8, thinking.thinking),
                         },
                     });
                 },
                 .redacted_thinking => |_| {
-                    try content.append(.{
+                    try content.append(result_allocator, .{
                         .reasoning = .{
                             .text = "",
                         },
                     });
                 },
                 .tool_use => |tc| {
-                    try content.append(.{
+                    try content.append(result_allocator, .{
                         .tool_call = .{
                             .tool_call_id = try result_allocator.dupe(u8, tc.id),
                             .tool_name = try result_allocator.dupe(u8, tc.name),
@@ -246,7 +274,7 @@ pub const AnthropicMessagesLanguageModel = struct {
                     });
                 },
                 .server_tool_use => |tc| {
-                    try content.append(.{
+                    try content.append(result_allocator, .{
                         .tool_call = .{
                             .tool_call_id = try result_allocator.dupe(u8, tc.id),
                             .tool_name = try result_allocator.dupe(u8, tc.name),
@@ -271,7 +299,7 @@ pub const AnthropicMessagesLanguageModel = struct {
         }
 
         return .{
-            .content = try content.toOwnedSlice(),
+            .content = try content.toOwnedSlice(result_allocator),
             .finish_reason = finish_reason,
             .usage = usage,
             .warnings = result_warnings,
@@ -304,17 +332,17 @@ pub const AnthropicMessagesLanguageModel = struct {
         call_options: lm.LanguageModelV3CallOptions,
         callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) !void {
-        var all_warnings = std.array_list.Managed(shared.SharedV3Warning).init(request_allocator);
+        var all_warnings = std.ArrayList(shared.SharedV3Warning).empty;
 
         // Check for unsupported features (same as doGenerate)
         if (call_options.frequency_penalty != null) {
-            try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("frequencyPenalty", null));
+            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("frequencyPenalty", null));
         }
         if (call_options.presence_penalty != null) {
-            try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("presencePenalty", null));
+            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("presencePenalty", null));
         }
         if (call_options.seed != null) {
-            try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("seed", null));
+            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("seed", null));
         }
 
         // Clamp temperature
@@ -333,14 +361,14 @@ pub const AnthropicMessagesLanguageModel = struct {
             .prompt = call_options.prompt,
             .send_reasoning = true,
         });
-        try all_warnings.appendSlice(convert_result.warnings);
+        try all_warnings.appendSlice(request_allocator, convert_result.warnings);
 
         // Prepare tools
         const tools_result = try prepare_tools.prepareTools(request_allocator, .{
             .tools = call_options.tools,
             .tool_choice = call_options.tool_choice,
         });
-        try all_warnings.appendSlice(tools_result.tool_warnings);
+        try all_warnings.appendSlice(request_allocator, tools_result.tool_warnings);
 
         // Emit stream start
         const warnings_copy = try result_allocator.alloc(shared.SharedV3Warning, all_warnings.items.len);
@@ -368,7 +396,7 @@ pub const AnthropicMessagesLanguageModel = struct {
         const url = try self.config.buildUrl(request_allocator, "/messages", self.model_id);
 
         // Get headers
-        var headers = self.config.getHeaders(request_allocator);
+        var headers = try self.config.getHeaders(request_allocator);
         if (call_options.headers) |user_headers| {
             var iter = user_headers.iterator();
             while (iter.next()) |entry| {
@@ -527,7 +555,13 @@ const StreamState = struct {
             } else if (std.mem.startsWith(u8, line, "data: ")) {
                 const json_data = line[6..];
 
-                const parsed = std.json.parseFromSlice(api.AnthropicMessagesChunk, self.result_allocator, json_data, .{}) catch continue;
+                const parsed = std.json.parseFromSlice(api.AnthropicMessagesChunk, self.result_allocator, json_data, .{}) catch |err| {
+                    // Report JSON parse error to caller but continue processing subsequent chunks
+                    self.callbacks.on_part(self.callbacks.ctx, .{
+                        .@"error" = .{ .err = err, .message = "Failed to parse SSE chunk JSON" },
+                    });
+                    continue;
+                };
                 const chunk = parsed.value;
 
                 try self.processAnthropicChunk(chunk, event_type);
@@ -555,7 +589,7 @@ const StreamState = struct {
                     .text => {
                         try self.content_blocks.put(index, .{
                             .block_type = .text,
-                            .input = std.array_list.Managed(u8).init(self.result_allocator),
+                            .input = std.ArrayList(u8).empty,
                         });
                         self.callbacks.on_part(self.callbacks.ctx, .{
                             .text_start = .{ .id = try std.fmt.allocPrint(self.result_allocator, "{d}", .{index}) },
@@ -564,7 +598,7 @@ const StreamState = struct {
                     .thinking => {
                         try self.content_blocks.put(index, .{
                             .block_type = .thinking,
-                            .input = std.array_list.Managed(u8).init(self.result_allocator),
+                            .input = std.ArrayList(u8).empty,
                         });
                         self.callbacks.on_part(self.callbacks.ctx, .{
                             .reasoning_start = .{ .id = try std.fmt.allocPrint(self.result_allocator, "{d}", .{index}) },
@@ -575,7 +609,7 @@ const StreamState = struct {
                             .block_type = .tool_use,
                             .tool_call_id = tu.id,
                             .tool_name = tu.name,
-                            .input = std.array_list.Managed(u8).init(self.result_allocator),
+                            .input = std.ArrayList(u8).empty,
                         });
                         self.callbacks.on_part(self.callbacks.ctx, .{
                             .tool_input_start = .{
@@ -700,9 +734,10 @@ const StreamState = struct {
 
 /// Serialize request to JSON
 fn serializeRequest(allocator: std.mem.Allocator, request: api.AnthropicMessagesRequest) ![]const u8 {
-    var buffer = std.array_list.Managed(u8).init(allocator);
-    try std.json.stringify(request, .{}, buffer.writer());
-    return buffer.toOwnedSlice();
+    var out: std.io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try std.json.Stringify.value(request, .{}, &out.writer);
+    return out.toOwnedSlice();
 }
 
 test "AnthropicMessagesLanguageModel basic" {
@@ -712,7 +747,7 @@ test "AnthropicMessagesLanguageModel basic" {
         .provider = "anthropic.messages",
         .base_url = "https://api.anthropic.com/v1",
         .headers_fn = struct {
-            fn getHeaders(_: *const config_mod.AnthropicConfig, alloc: std.mem.Allocator) std.StringHashMap([]const u8) {
+            fn getHeaders(_: *const config_mod.AnthropicConfig, alloc: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
                 return std.StringHashMap([]const u8).init(alloc);
             }
         }.getHeaders,
@@ -721,4 +756,49 @@ test "AnthropicMessagesLanguageModel basic" {
     const model = AnthropicMessagesLanguageModel.init(allocator, "claude-sonnet-4-5", config);
     try std.testing.expectEqualStrings("anthropic.messages", model.getProvider());
     try std.testing.expectEqualStrings("claude-sonnet-4-5", model.getModelId());
+}
+
+test "Anthropic API version constant" {
+    try std.testing.expectEqualStrings("2024-06-01", config_mod.anthropic_version);
+}
+
+test "Anthropic stop reason mapping" {
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.stop, map_stop.mapAnthropicStopReason("end_turn", false));
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.stop, map_stop.mapAnthropicStopReason("pause_turn", false));
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.tool_calls, map_stop.mapAnthropicStopReason("tool_use", false));
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.stop, map_stop.mapAnthropicStopReason("tool_use", true));
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.length, map_stop.mapAnthropicStopReason("max_tokens", false));
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.content_filter, map_stop.mapAnthropicStopReason("refusal", false));
+}
+
+test "Anthropic usage conversion" {
+    const usage = api.AnthropicMessagesResponse.Usage{
+        .input_tokens = 100,
+        .output_tokens = 50,
+        .cache_creation_input_tokens = 10,
+        .cache_read_input_tokens = 5,
+    };
+
+    const converted = api.convertAnthropicMessagesUsage(usage);
+    try std.testing.expectEqual(@as(u64, 100), converted.input_tokens.total.?);
+    try std.testing.expectEqual(@as(u64, 50), converted.output_tokens.total.?);
+}
+
+test "Anthropic config buildUrl" {
+    const allocator = std.testing.allocator;
+
+    const config = config_mod.AnthropicConfig{
+        .provider = "anthropic.messages",
+        .base_url = "https://api.anthropic.com/v1",
+        .headers_fn = struct {
+            fn getHeaders(_: *const config_mod.AnthropicConfig, alloc: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+                return std.StringHashMap([]const u8).init(alloc);
+            }
+        }.getHeaders,
+    };
+
+    const url = try config.buildUrl(allocator, "/messages", "claude-sonnet-4-5");
+    defer allocator.free(url);
+
+    try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages", url);
 }

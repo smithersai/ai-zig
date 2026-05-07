@@ -1,4 +1,6 @@
 const std = @import("std");
+const provider_utils = @import("provider-utils");
+const HttpClient = provider_utils.HttpClient;
 
 /// Configuration for Google Vertex AI API
 pub const GoogleVertexConfig = struct {
@@ -8,11 +10,12 @@ pub const GoogleVertexConfig = struct {
     /// Base URL for API calls
     base_url: []const u8,
 
-    /// Function to get headers
-    headers_fn: ?*const fn (*const GoogleVertexConfig) std.StringHashMap([]const u8) = null,
+    /// Function to get headers.
+    /// Caller owns the returned HashMap and must call deinit() when done.
+    headers_fn: ?*const fn (*const GoogleVertexConfig, std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) = null,
 
     /// Custom HTTP client
-    http_client: ?*anyopaque = null,
+    http_client: ?HttpClient = null,
 
     /// ID generator function
     generate_id: ?*const fn () []const u8 = null,

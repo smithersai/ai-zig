@@ -1,6 +1,7 @@
 const std = @import("std");
 const ai_sdk_error = @import("ai-sdk-error.zig");
 const json_value = @import("../json-value/index.zig");
+const security = @import("../security.zig");
 
 pub const AiSdkError = ai_sdk_error.AiSdkError;
 pub const AiSdkErrorInfo = ai_sdk_error.AiSdkErrorInfo;
@@ -99,9 +100,9 @@ pub const ApiCallError = struct {
 
     /// Format for display
     pub fn format(self: Self, allocator: std.mem.Allocator) ![]const u8 {
-        var list = std.array_list.Managed(u8).init(allocator);
-        errdefer list.deinit();
-        const writer = list.writer();
+        var list = std.ArrayList(u8).empty;
+        errdefer list.deinit(allocator);
+        const writer = list.writer(allocator);
 
         try writer.print("API call failed: {s}\n", .{self.info.message});
         try writer.print("URL: {s}\n", .{self.url()});
@@ -111,9 +112,11 @@ pub const ApiCallError = struct {
         }
 
         if (self.responseBody()) |body| {
-            const max_len = @min(body.len, 500);
-            try writer.print("Response: {s}", .{body[0..max_len]});
-            if (body.len > 500) {
+            const redacted = try security.redactApiKey(body, allocator);
+            defer if (redacted.ptr != body.ptr) allocator.free(redacted);
+            const max_len = @min(redacted.len, 500);
+            try writer.print("Response: {s}", .{redacted[0..max_len]});
+            if (redacted.len > 500) {
                 try writer.writeAll("...");
             }
             try writer.writeByte('\n');
@@ -121,7 +124,7 @@ pub const ApiCallError = struct {
 
         try writer.print("Retryable: {}\n", .{self.isRetryable()});
 
-        return list.toOwnedSlice();
+        return list.toOwnedSlice(allocator);
     }
 };
 
@@ -158,4 +161,24 @@ test "ApiCallError custom retryable override" {
     });
 
     try std.testing.expect(err.isRetryable());
+}
+
+test "format redacts API keys in response body" {
+    const allocator = std.testing.allocator;
+    const err = ApiCallError.init(.{
+        .message = "Auth failed",
+        .url = "https://api.example.com/v1/chat",
+        .status_code = 401,
+        .response_body = "Invalid key: sk-secret123abc",
+    });
+
+    const formatted = try err.format(allocator);
+    defer allocator.free(formatted);
+
+    // Should contain the error info
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "Auth failed") != null);
+    // Should NOT contain the raw API key
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "sk-secret123abc") == null);
+    // Should contain redaction marker
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "[REDACTED]") != null);
 }

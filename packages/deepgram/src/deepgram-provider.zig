@@ -1,11 +1,12 @@
 const std = @import("std");
+const provider_utils = @import("provider-utils");
 const provider_v3 = @import("provider").provider;
 
 pub const DeepgramProviderSettings = struct {
     base_url: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
     headers: ?std.StringHashMap([]const u8) = null,
-    http_client: ?*anyopaque = null,
+    http_client: ?provider_utils.HttpClient = null,
 };
 
 /// Deepgram Transcription Model IDs
@@ -80,8 +81,8 @@ pub const DeepgramTranscriptionModel = struct {
         self: *const Self,
         options: TranscriptionOptions,
     ) ![]const u8 {
-        var params = std.array_list.Managed(u8).init(self.allocator);
-        var writer = params.writer();
+        var params = std.ArrayList(u8).empty;
+        var writer = params.writer(self.allocator);
 
         try writer.print("model={s}", .{self.model_id});
 
@@ -163,7 +164,7 @@ pub const DeepgramTranscriptionModel = struct {
             try writer.print("&intents={}", .{i});
         }
 
-        return params.toOwnedSlice();
+        return params.toOwnedSlice(self.allocator);
     }
 };
 
@@ -242,10 +243,10 @@ pub const DeepgramSpeechModel = struct {
             try obj.put("container", std.json.Value{ .string = c });
         }
         if (options.sample_rate) |sr| {
-            try obj.put("sample_rate", std.json.Value{ .integer = @intCast(sr) });
+            try obj.put("sample_rate", std.json.Value{ .integer = try provider_utils.safeCast(i64, sr) });
         }
         if (options.bit_rate) |br| {
-            try obj.put("bit_rate", std.json.Value{ .integer = @intCast(br) });
+            try obj.put("bit_rate", std.json.Value{ .integer = try provider_utils.safeCast(i64, br) });
         }
 
         return std.json.Value{ .object = obj };
@@ -346,6 +347,21 @@ fn getApiKeyFromEnv() ?[]const u8 {
     return std.posix.getenv("DEEPGRAM_API_KEY");
 }
 
+/// Get headers for API requests. Caller owns the returned HashMap.
+pub fn getHeaders(allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+    var headers = std.StringHashMap([]const u8).init(allocator);
+    errdefer headers.deinit();
+
+    try headers.put("Content-Type", "application/json");
+
+    if (getApiKeyFromEnv()) |api_key| {
+        const auth_header = try std.fmt.allocPrint(allocator, "Token {s}", .{api_key});
+        try headers.put("Authorization", auth_header);
+    }
+
+    return headers;
+}
+
 pub fn createDeepgram(allocator: std.mem.Allocator) DeepgramProvider {
     return DeepgramProvider.init(allocator, .{});
 }
@@ -355,15 +371,6 @@ pub fn createDeepgramWithSettings(
     settings: DeepgramProviderSettings,
 ) DeepgramProvider {
     return DeepgramProvider.init(allocator, settings);
-}
-
-var default_provider: ?DeepgramProvider = null;
-
-pub fn deepgram() *DeepgramProvider {
-    if (default_provider == null) {
-        default_provider = createDeepgram(std.heap.page_allocator);
-    }
-    return &default_provider.?;
 }
 
 // ============================================================================

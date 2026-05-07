@@ -78,11 +78,11 @@ pub const OpenAIChatLanguageModel = struct {
         result_allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
     ) !GenerateResultOk {
-        var all_warnings = std.array_list.Managed(shared.SharedV3Warning).init(request_allocator);
+        var all_warnings = std.ArrayList(shared.SharedV3Warning).empty;
 
         // Check for unsupported features
         if (call_options.top_k != null) {
-            try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("topK", null));
+            try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("topK", null));
         }
 
         // Determine system message mode
@@ -94,14 +94,14 @@ pub const OpenAIChatLanguageModel = struct {
             .prompt = call_options.prompt,
             .system_message_mode = system_mode,
         });
-        try all_warnings.appendSlice(convert_result.warnings);
+        try all_warnings.appendSlice(request_allocator,convert_result.warnings);
 
         // Prepare tools
         const tools_result = try prepare_tools.prepareChatTools(request_allocator, .{
             .tools = call_options.tools,
             .tool_choice = call_options.tool_choice,
         });
-        try all_warnings.appendSlice(tools_result.tool_warnings);
+        try all_warnings.appendSlice(request_allocator,tools_result.tool_warnings);
 
         // Build request body
         var request = api.OpenAIChatRequest{
@@ -123,19 +123,19 @@ pub const OpenAIChatLanguageModel = struct {
         if (is_reasoning) {
             if (request.temperature != null) {
                 request.temperature = null;
-                try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("temperature", "temperature is not supported for reasoning models"));
+                try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("temperature", "temperature is not supported for reasoning models"));
             }
             if (request.top_p != null) {
                 request.top_p = null;
-                try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("topP", "topP is not supported for reasoning models"));
+                try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("topP", "topP is not supported for reasoning models"));
             }
             if (request.frequency_penalty != null) {
                 request.frequency_penalty = null;
-                try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("frequencyPenalty", "frequencyPenalty is not supported for reasoning models"));
+                try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("frequencyPenalty", "frequencyPenalty is not supported for reasoning models"));
             }
             if (request.presence_penalty != null) {
                 request.presence_penalty = null;
-                try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("presencePenalty", "presencePenalty is not supported for reasoning models"));
+                try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("presencePenalty", "presencePenalty is not supported for reasoning models"));
             }
             // Use max_completion_tokens for reasoning models
             if (request.max_tokens) |mt| {
@@ -148,7 +148,7 @@ pub const OpenAIChatLanguageModel = struct {
         const url = try self.config.buildUrl(request_allocator, "/chat/completions", self.model_id);
 
         // Get headers
-        var headers = self.config.getHeaders(request_allocator);
+        var headers = try self.config.getHeaders(request_allocator);
         if (call_options.headers) |user_headers| {
             var iter = user_headers.iterator();
             while (iter.next()) |entry| {
@@ -163,21 +163,49 @@ pub const OpenAIChatLanguageModel = struct {
         const body = try serializeRequest(request_allocator, request);
 
         // Make the request
-        var response_data: ?[]const u8 = null;
-        var response_headers: ?std.StringHashMap([]const u8) = null;
+        const HttpCallCtx = struct {
+            response: ?provider_utils.HttpResponse = null,
+            http_error: ?provider_utils.HttpError = null,
+        };
+        var call_ctx = HttpCallCtx{};
 
-        http_client.post(url, headers, body, request_allocator, struct {
-            fn onResponse(ctx: *anyopaque, resp_headers: std.StringHashMap([]const u8), resp_body: []const u8) void {
-                const data = @as(*struct { body: *?[]const u8, headers: *?std.StringHashMap([]const u8) }, @ptrCast(@alignCast(ctx)));
-                data.body.* = resp_body;
-                data.headers.* = resp_headers;
+        try http_client.post(url, headers, body, request_allocator,
+            struct {
+                fn onResponse(ctx: ?*anyopaque, resp: provider_utils.HttpResponse) void {
+                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
+                    c.response = resp;
+                }
+            }.onResponse,
+            struct {
+                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
+                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
+                    c.http_error = err;
+                }
+            }.onError,
+            @as(?*anyopaque, @ptrCast(&call_ctx)),
+        );
+
+        if (call_ctx.http_error) |http_err| {
+            if (call_options.error_diagnostic) |diag| {
+                diag.provider = self.config.provider;
+                diag.kind = .network;
+                diag.setMessage(http_err.message);
+                if (http_err.status_code) |code| {
+                    diag.status_code = code;
+                    diag.classifyStatus();
+                }
             }
-            fn onError(_: *anyopaque, _: anyerror) void {}
-        }.onResponse, struct {
-            fn onError(_: *anyopaque, _: anyerror) void {}
-        }.onError, &.{ .body = &response_data, .headers = &response_headers });
-
-        const response_body = response_data orelse return error.NoResponse;
+            return error.ApiCallError;
+        }
+        const http_response = call_ctx.response orelse return error.NoResponse;
+        if (!http_response.isSuccess()) {
+            if (call_options.error_diagnostic) |diag| {
+                diag.provider = self.config.provider;
+                diag.populateFromResponse(http_response.status_code, http_response.body);
+            }
+            return error.ApiCallError;
+        }
+        const response_body = http_response.body;
 
         // Parse response
         const parsed = std.json.parseFromSlice(api.OpenAIChatResponse, request_allocator, response_body, .{}) catch {
@@ -186,7 +214,7 @@ pub const OpenAIChatLanguageModel = struct {
         const response = parsed.value;
 
         // Extract content
-        var content = std.array_list.Managed(lm.LanguageModelV3Content).init(result_allocator);
+        var content = std.ArrayList(lm.LanguageModelV3Content).empty;
 
         if (response.choices.len > 0) {
             const choice = response.choices[0];
@@ -195,7 +223,7 @@ pub const OpenAIChatLanguageModel = struct {
             if (choice.message.content) |text| {
                 if (text.len > 0) {
                     const text_copy = try result_allocator.dupe(u8, text);
-                    try content.append(.{
+                    try content.append(result_allocator, .{
                         .text = .{
                             .text = text_copy,
                         },
@@ -206,7 +234,7 @@ pub const OpenAIChatLanguageModel = struct {
             // Add tool calls
             if (choice.message.tool_calls) |tool_calls| {
                 for (tool_calls) |tc| {
-                    try content.append(.{
+                    try content.append(result_allocator, .{
                         .tool_call = .{
                             .tool_call_id = try result_allocator.dupe(u8, tc.id orelse ""),
                             .tool_name = try result_allocator.dupe(u8, tc.function.name),
@@ -219,7 +247,7 @@ pub const OpenAIChatLanguageModel = struct {
             // Add annotations/sources
             if (choice.message.annotations) |annotations| {
                 for (annotations) |ann| {
-                    try content.append(.{
+                    try content.append(result_allocator, .{
                         .source = .{
                             .source_type = .url,
                             .id = try provider_utils.generateId(result_allocator),
@@ -251,7 +279,7 @@ pub const OpenAIChatLanguageModel = struct {
         }
 
         return .{
-            .content = try content.toOwnedSlice(),
+            .content = try content.toOwnedSlice(result_allocator),
             .finish_reason = finish_reason,
             .usage = usage,
             .warnings = result_warnings,
@@ -265,7 +293,7 @@ pub const OpenAIChatLanguageModel = struct {
         self: *const Self,
         call_options: lm.LanguageModelV3CallOptions,
         result_allocator: std.mem.Allocator,
-        callbacks: provider_utils.StreamCallbacks(lm.LanguageModelV3StreamPart),
+        callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) void {
         // Use arena for request processing
         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -273,7 +301,7 @@ pub const OpenAIChatLanguageModel = struct {
         const request_allocator = arena.allocator();
 
         self.doStreamInternal(request_allocator, result_allocator, call_options, callbacks) catch |err| {
-            callbacks.on_error(err, callbacks.context);
+            callbacks.on_error(callbacks.ctx, err);
         };
     }
 
@@ -282,13 +310,13 @@ pub const OpenAIChatLanguageModel = struct {
         request_allocator: std.mem.Allocator,
         result_allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
-        callbacks: provider_utils.StreamCallbacks(lm.LanguageModelV3StreamPart),
+        callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) !void {
-        var all_warnings = std.array_list.Managed(shared.SharedV3Warning).init(request_allocator);
+        var all_warnings = std.ArrayList(shared.SharedV3Warning).empty;
 
         // Check for unsupported features
         if (call_options.top_k != null) {
-            try all_warnings.append(shared.SharedV3Warning.unsupportedFeature("topK", null));
+            try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("topK", null));
         }
 
         // Determine system message mode
@@ -300,14 +328,14 @@ pub const OpenAIChatLanguageModel = struct {
             .prompt = call_options.prompt,
             .system_message_mode = system_mode,
         });
-        try all_warnings.appendSlice(convert_result.warnings);
+        try all_warnings.appendSlice(request_allocator,convert_result.warnings);
 
         // Prepare tools
         const tools_result = try prepare_tools.prepareChatTools(request_allocator, .{
             .tools = call_options.tools,
             .tool_choice = call_options.tool_choice,
         });
-        try all_warnings.appendSlice(tools_result.tool_warnings);
+        try all_warnings.appendSlice(request_allocator,tools_result.tool_warnings);
 
         // Build request body with streaming enabled
         var request = api.OpenAIChatRequest{
@@ -351,13 +379,13 @@ pub const OpenAIChatLanguageModel = struct {
         for (all_warnings.items, 0..) |w, i| {
             warnings_copy[i] = w;
         }
-        callbacks.on_part(.{ .stream_start = .{ .warnings = warnings_copy } }, callbacks.context);
+        callbacks.on_part(callbacks.ctx, .{ .stream_start = .{ .warnings = warnings_copy } });
 
         // Build URL
         const url = try self.config.buildUrl(request_allocator, "/chat/completions", self.model_id);
 
         // Get headers
-        var headers = self.config.getHeaders(request_allocator);
+        var headers = try self.config.getHeaders(request_allocator);
         if (call_options.headers) |user_headers| {
             var iter = user_headers.iterator();
             while (iter.next()) |entry| {
@@ -375,7 +403,7 @@ pub const OpenAIChatLanguageModel = struct {
         var stream_state = StreamState{
             .callbacks = callbacks,
             .result_allocator = result_allocator,
-            .tool_calls = std.array_list.Managed(ToolCallState).init(request_allocator),
+            .tool_calls = std.ArrayList(ToolCallState).empty,
             .is_text_active = false,
             .finish_reason = .unknown,
         };
@@ -385,7 +413,7 @@ pub const OpenAIChatLanguageModel = struct {
             fn onChunk(ctx: *anyopaque, chunk: []const u8) void {
                 const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
                 state.processChunk(chunk) catch |err| {
-                    state.callbacks.on_error(err, state.callbacks.context);
+                    state.callbacks.on_error(state.callbacks.ctx, err);
                 };
             }
             fn onComplete(ctx: *anyopaque) void {
@@ -394,7 +422,7 @@ pub const OpenAIChatLanguageModel = struct {
             }
             fn onError(ctx: *anyopaque, err: anyerror) void {
                 const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.callbacks.on_error(err, state.callbacks.context);
+                state.callbacks.on_error(state.callbacks.ctx, err);
             }
         }.onChunk, struct {
             fn onComplete(ctx: *anyopaque) void {
@@ -404,7 +432,7 @@ pub const OpenAIChatLanguageModel = struct {
         }.onComplete, struct {
             fn onError(ctx: *anyopaque, err: anyerror) void {
                 const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.callbacks.on_error(err, state.callbacks.context);
+                state.callbacks.on_error(state.callbacks.ctx, err);
             }
         }.onError, &stream_state);
     }
@@ -511,15 +539,15 @@ pub const GenerateResultOk = struct {
 const ToolCallState = struct {
     id: []const u8,
     name: []const u8,
-    arguments: std.array_list.Managed(u8),
+    arguments: std.ArrayList(u8),
     has_finished: bool,
 };
 
 /// State for stream processing
 const StreamState = struct {
-    callbacks: provider_utils.StreamCallbacks(lm.LanguageModelV3StreamPart),
+    callbacks: lm.LanguageModelV3.StreamCallbacks,
     result_allocator: std.mem.Allocator,
-    tool_calls: std.array_list.Managed(ToolCallState),
+    tool_calls: std.ArrayList(ToolCallState),
     is_text_active: bool,
     finish_reason: lm.LanguageModelV3FinishReason,
     usage: ?lm.LanguageModelV3Usage = null,
@@ -534,19 +562,21 @@ const StreamState = struct {
                     continue;
                 }
 
-                const parsed = std.json.parseFromSlice(api.OpenAIChatChunk, self.result_allocator, json_data, .{}) catch continue;
+                const parsed = std.json.parseFromSlice(api.OpenAIChatChunk, self.result_allocator, json_data, .{}) catch |err| {
+                    // Report JSON parse error to caller but continue processing subsequent chunks
+                    self.callbacks.on_part(self.callbacks.ctx, .{
+                        .@"error" = .{ .err = err, .message = "Failed to parse SSE chunk JSON" },
+                    });
+                    continue;
+                };
                 const chunk = parsed.value;
 
                 // Handle error chunks
                 if (chunk.@"error") |err| {
                     self.finish_reason = .@"error";
-                    self.callbacks.on_part(.{
-                        .@"error" = .{
-                            .error_value = .{
-                                .message = err.message,
-                            },
-                        },
-                    }, self.callbacks.context);
+                    self.callbacks.on_part(self.callbacks.ctx, .{
+                        .@"error" = .{ .err = error.ApiError, .message = err.message },
+                    });
                     continue;
                 }
 
@@ -570,18 +600,18 @@ const StreamState = struct {
                 // Handle text content
                 if (delta.content) |content| {
                     if (!self.is_text_active) {
-                        self.callbacks.on_part(.{
+                        self.callbacks.on_part(self.callbacks.ctx, .{
                             .text_start = .{ .id = "0" },
-                        }, self.callbacks.context);
+                        });
                         self.is_text_active = true;
                     }
 
-                    self.callbacks.on_part(.{
+                    self.callbacks.on_part(self.callbacks.ctx, .{
                         .text_delta = .{
                             .id = "0",
                             .delta = content,
                         },
-                    }, self.callbacks.context);
+                    });
                 }
 
                 // Handle tool calls
@@ -594,14 +624,14 @@ const StreamState = struct {
                 // Handle annotations
                 if (delta.annotations) |annotations| {
                     for (annotations) |ann| {
-                        self.callbacks.on_part(.{
+                        self.callbacks.on_part(self.callbacks.ctx, .{
                             .source = .{
                                 .source_type = .url,
                                 .id = try provider_utils.generateId(self.result_allocator),
                                 .url = ann.url_citation.url,
                                 .title = ann.url_citation.title,
                             },
-                        }, self.callbacks.context);
+                        });
                     }
                 }
             }
@@ -613,10 +643,10 @@ const StreamState = struct {
 
         // Ensure we have enough tool call slots
         while (self.tool_calls.items.len <= index) {
-            try self.tool_calls.append(.{
+            try self.tool_calls.append(self.result_allocator, .{
                 .id = "",
                 .name = "",
-                .arguments = std.array_list.Managed(u8).init(self.result_allocator),
+                .arguments = std.ArrayList(u8).empty,
                 .has_finished = false,
             });
         }
@@ -633,43 +663,43 @@ const StreamState = struct {
                 tool_call.name = try self.result_allocator.dupe(u8, name);
 
                 // Emit tool input start
-                self.callbacks.on_part(.{
+                self.callbacks.on_part(self.callbacks.ctx, .{
                     .tool_input_start = .{
                         .id = tool_call.id,
                         .tool_name = tool_call.name,
                     },
-                }, self.callbacks.context);
+                });
             }
 
             if (func.arguments) |args| {
-                try tool_call.arguments.appendSlice(args);
+                try tool_call.arguments.appendSlice(self.result_allocator, args);
 
                 // Emit tool input delta
-                self.callbacks.on_part(.{
+                self.callbacks.on_part(self.callbacks.ctx, .{
                     .tool_input_delta = .{
                         .id = tool_call.id,
                         .delta = args,
                     },
-                }, self.callbacks.context);
+                });
 
                 // Check if complete (valid JSON)
                 if (!tool_call.has_finished) {
-                    if (isValidJson(tool_call.arguments.items)) {
+                    if (isValidJson(self.result_allocator, tool_call.arguments.items)) {
                         tool_call.has_finished = true;
 
                         // Emit tool input end
-                        self.callbacks.on_part(.{
+                        self.callbacks.on_part(self.callbacks.ctx, .{
                             .tool_input_end = .{ .id = tool_call.id },
-                        }, self.callbacks.context);
+                        });
 
                         // Emit tool call
-                        self.callbacks.on_part(.{
+                        self.callbacks.on_part(self.callbacks.ctx, .{
                             .tool_call = .{
                                 .tool_call_id = tool_call.id,
                                 .tool_name = tool_call.name,
                                 .input = json_value.JsonValue.parse(self.result_allocator, tool_call.arguments.items) catch .{ .object = json_value.JsonObject.init(self.result_allocator) },
                             },
-                        }, self.callbacks.context);
+                        });
                     }
                 }
             }
@@ -679,27 +709,28 @@ const StreamState = struct {
     fn finish(self: *StreamState) void {
         // End text if active
         if (self.is_text_active) {
-            self.callbacks.on_part(.{
+            self.callbacks.on_part(self.callbacks.ctx, .{
                 .text_end = .{ .id = "0" },
-            }, self.callbacks.context);
+            });
         }
 
         // Emit finish
-        self.callbacks.on_part(.{
+        self.callbacks.on_part(self.callbacks.ctx, .{
             .finish = .{
                 .finish_reason = self.finish_reason,
                 .usage = self.usage orelse lm.LanguageModelV3Usage.init(),
             },
-        }, self.callbacks.context);
+        });
 
         // Call complete callback
-        self.callbacks.on_complete(self.callbacks.context);
+        self.callbacks.on_complete(self.callbacks.ctx, null);
     }
 };
 
 /// Check if a string is valid JSON
-fn isValidJson(data: []const u8) bool {
-    _ = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, data, .{}) catch return false;
+fn isValidJson(allocator: std.mem.Allocator, data: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch return false;
+    defer parsed.deinit();
     return true;
 }
 
@@ -710,7 +741,7 @@ fn serializeRequest(allocator: std.mem.Allocator, request: api.OpenAIChatRequest
     try obj.put("model", .{ .string = request.model });
 
     // Serialize messages array
-    var messages_list = std.array_list.Managed(json_value.JsonValue).init(allocator);
+    var messages_list = std.ArrayList(json_value.JsonValue).empty;
     for (request.messages) |msg| {
         var msg_obj = json_value.JsonObject.init(allocator);
         try msg_obj.put("role", .{ .string = msg.role });
@@ -718,7 +749,7 @@ fn serializeRequest(allocator: std.mem.Allocator, request: api.OpenAIChatRequest
             switch (content) {
                 .text => |t| try msg_obj.put("content", .{ .string = t }),
                 .parts => |parts| {
-                    var parts_list = std.array_list.Managed(json_value.JsonValue).init(allocator);
+                    var parts_list = std.ArrayList(json_value.JsonValue).empty;
                     for (parts) |part| {
                         var part_obj = json_value.JsonObject.init(allocator);
                         switch (part) {
@@ -734,16 +765,16 @@ fn serializeRequest(allocator: std.mem.Allocator, request: api.OpenAIChatRequest
                                 try part_obj.put("image_url", .{ .object = img_obj });
                             },
                         }
-                        try parts_list.append(.{ .object = part_obj });
+                        try parts_list.append(allocator, .{ .object = part_obj });
                     }
-                    try msg_obj.put("content", .{ .array = try parts_list.toOwnedSlice() });
+                    try msg_obj.put("content", .{ .array = try parts_list.toOwnedSlice(allocator) });
                 },
             }
         }
         if (msg.name) |n| try msg_obj.put("name", .{ .string = n });
         if (msg.tool_call_id) |tid| try msg_obj.put("tool_call_id", .{ .string = tid });
         if (msg.tool_calls) |tcs| {
-            var tcs_list = std.array_list.Managed(json_value.JsonValue).init(allocator);
+            var tcs_list = std.ArrayList(json_value.JsonValue).empty;
             for (tcs) |tc| {
                 var tc_obj = json_value.JsonObject.init(allocator);
                 if (tc.id) |id| try tc_obj.put("id", .{ .string = id });
@@ -752,31 +783,31 @@ fn serializeRequest(allocator: std.mem.Allocator, request: api.OpenAIChatRequest
                 try fn_obj.put("name", .{ .string = tc.function.name });
                 if (tc.function.arguments) |args| try fn_obj.put("arguments", .{ .string = args });
                 try tc_obj.put("function", .{ .object = fn_obj });
-                try tcs_list.append(.{ .object = tc_obj });
+                try tcs_list.append(allocator, .{ .object = tc_obj });
             }
-            try msg_obj.put("tool_calls", .{ .array = try tcs_list.toOwnedSlice() });
+            try msg_obj.put("tool_calls", .{ .array = try tcs_list.toOwnedSlice(allocator) });
         }
-        try messages_list.append(.{ .object = msg_obj });
+        try messages_list.append(allocator, .{ .object = msg_obj });
     }
-    try obj.put("messages", .{ .array = try messages_list.toOwnedSlice() });
+    try obj.put("messages", .{ .array = try messages_list.toOwnedSlice(allocator) });
 
     // Add optional fields
-    if (request.max_tokens) |mt| try obj.put("max_tokens", .{ .integer = @intCast(mt) });
-    if (request.max_completion_tokens) |mct| try obj.put("max_completion_tokens", .{ .integer = @intCast(mct) });
+    if (request.max_tokens) |mt| try obj.put("max_tokens", .{ .integer = try provider_utils.safeCast(i64, mt) });
+    if (request.max_completion_tokens) |mct| try obj.put("max_completion_tokens", .{ .integer = try provider_utils.safeCast(i64, mct) });
     if (request.temperature) |t| try obj.put("temperature", .{ .float = t });
     if (request.top_p) |tp| try obj.put("top_p", .{ .float = tp });
     if (request.frequency_penalty) |fp| try obj.put("frequency_penalty", .{ .float = fp });
     if (request.presence_penalty) |pp| try obj.put("presence_penalty", .{ .float = pp });
-    if (request.seed) |s| try obj.put("seed", .{ .integer = @intCast(s) });
+    if (request.seed) |s| try obj.put("seed", .{ .integer = try provider_utils.safeCast(i64, s) });
 
     if (request.stop) |stops| {
-        var stop_list = std.array_list.Managed(json_value.JsonValue).init(allocator);
-        for (stops) |s| try stop_list.append(.{ .string = s });
-        try obj.put("stop", .{ .array = try stop_list.toOwnedSlice() });
+        var stop_list = std.ArrayList(json_value.JsonValue).empty;
+        for (stops) |s| try stop_list.append(allocator, .{ .string = s });
+        try obj.put("stop", .{ .array = try stop_list.toOwnedSlice(allocator) });
     }
 
     if (request.tools) |tools| {
-        var tools_list = std.array_list.Managed(json_value.JsonValue).init(allocator);
+        var tools_list = std.ArrayList(json_value.JsonValue).empty;
         for (tools) |tool| {
             var tool_obj = json_value.JsonObject.init(allocator);
             try tool_obj.put("type", .{ .string = tool.type });
@@ -786,9 +817,9 @@ fn serializeRequest(allocator: std.mem.Allocator, request: api.OpenAIChatRequest
             if (tool.function.parameters) |p| try fn_obj.put("parameters", p);
             if (tool.function.strict) |st| try fn_obj.put("strict", .{ .bool = st });
             try tool_obj.put("function", .{ .object = fn_obj });
-            try tools_list.append(.{ .object = tool_obj });
+            try tools_list.append(allocator, .{ .object = tool_obj });
         }
-        try obj.put("tools", .{ .array = try tools_list.toOwnedSlice() });
+        try obj.put("tools", .{ .array = try tools_list.toOwnedSlice(allocator) });
     }
 
     if (request.tool_choice) |tc| {
@@ -841,7 +872,7 @@ fn serializeRequest(allocator: std.mem.Allocator, request: api.OpenAIChatRequest
     }
 
     if (request.logprobs) |lp| try obj.put("logprobs", .{ .bool = lp });
-    if (request.top_logprobs) |tlp| try obj.put("top_logprobs", .{ .integer = @intCast(tlp) });
+    if (request.top_logprobs) |tlp| try obj.put("top_logprobs", .{ .integer = try provider_utils.safeCast(i64, tlp) });
     if (request.user) |u| try obj.put("user", .{ .string = u });
     if (request.store) |st| try obj.put("store", .{ .bool = st });
     if (request.reasoning_effort) |re| try obj.put("reasoning_effort", .{ .string = re });
@@ -861,7 +892,7 @@ test "OpenAIChatLanguageModel basic" {
         .provider = "openai.chat",
         .base_url = "https://api.openai.com/v1",
         .headers_fn = struct {
-            fn getHeaders(_: *const config_mod.OpenAIConfig, alloc: std.mem.Allocator) std.StringHashMap([]const u8) {
+            fn getHeaders(_: *const config_mod.OpenAIConfig, alloc: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
                 return std.StringHashMap([]const u8).init(alloc);
             }
         }.getHeaders,
@@ -870,4 +901,357 @@ test "OpenAIChatLanguageModel basic" {
     const model = OpenAIChatLanguageModel.init(allocator, "gpt-4o", config);
     try std.testing.expectEqualStrings("openai.chat", model.getProvider());
     try std.testing.expectEqualStrings("gpt-4o", model.getModelId());
+}
+
+test "OpenAI response parsing - basic completion" {
+    const allocator = std.testing.allocator;
+    const response_json =
+        \\{"id":"chatcmpl-123","object":"chat.completion","created":1677652288,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"Hello! How can I help?"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":8,"total_tokens":18}}
+    ;
+
+    const parsed = std.json.parseFromSlice(api.OpenAIChatResponse, allocator, response_json, .{}) catch |err| {
+        std.debug.print("Parse error: {}\n", .{err});
+        return err;
+    };
+    defer parsed.deinit();
+    const response = parsed.value;
+
+    try std.testing.expectEqualStrings("chatcmpl-123", response.id);
+    try std.testing.expectEqualStrings("gpt-4o", response.model);
+    try std.testing.expectEqual(@as(usize, 1), response.choices.len);
+    try std.testing.expectEqualStrings("Hello! How can I help?", response.choices[0].message.content.?);
+    try std.testing.expectEqualStrings("stop", response.choices[0].finish_reason.?);
+    try std.testing.expectEqual(@as(u64, 10), response.usage.?.prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 8), response.usage.?.completion_tokens);
+}
+
+test "OpenAI response parsing - with tool calls" {
+    const allocator = std.testing.allocator;
+    const response_json =
+        \\{"id":"chatcmpl-456","object":"chat.completion","created":1677652288,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_123","type":"function","function":{"name":"get_weather","arguments":"{\"location\":\"NYC\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":15,"completion_tokens":20,"total_tokens":35}}
+    ;
+
+    const parsed = try std.json.parseFromSlice(api.OpenAIChatResponse, allocator, response_json, .{});
+    defer parsed.deinit();
+    const response = parsed.value;
+
+    try std.testing.expectEqual(@as(usize, 1), response.choices.len);
+    try std.testing.expect(response.choices[0].message.content == null);
+    try std.testing.expectEqual(@as(usize, 1), response.choices[0].message.tool_calls.?.len);
+
+    const tool_call = response.choices[0].message.tool_calls.?[0];
+    try std.testing.expectEqualStrings("call_123", tool_call.id.?);
+    try std.testing.expectEqualStrings("function", tool_call.type);
+    try std.testing.expectEqualStrings("get_weather", tool_call.function.name);
+    try std.testing.expectEqualStrings("{\"location\":\"NYC\"}", tool_call.function.arguments.?);
+}
+
+test "OpenAI finish reason mapping" {
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.stop, map_finish.mapOpenAIFinishReason("stop"));
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.length, map_finish.mapOpenAIFinishReason("length"));
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.tool_calls, map_finish.mapOpenAIFinishReason("tool_calls"));
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.content_filter, map_finish.mapOpenAIFinishReason("content_filter"));
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.other, map_finish.mapOpenAIFinishReason("unknown_reason"));
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.unknown, map_finish.mapOpenAIFinishReason(null));
+}
+
+test "OpenAI reasoning model detection" {
+    try std.testing.expect(options_mod.isReasoningModel("o1"));
+    try std.testing.expect(options_mod.isReasoningModel("o1-mini"));
+    try std.testing.expect(options_mod.isReasoningModel("o1-preview"));
+    try std.testing.expect(options_mod.isReasoningModel("o3"));
+    try std.testing.expect(options_mod.isReasoningModel("o3-mini"));
+    try std.testing.expect(!options_mod.isReasoningModel("gpt-4o"));
+    try std.testing.expect(!options_mod.isReasoningModel("gpt-4-turbo"));
+    try std.testing.expect(!options_mod.isReasoningModel("gpt-3.5-turbo"));
+}
+
+test "OpenAI request serialization - basic" {
+    // Use arena allocator since serializeRequest allocates many intermediate objects
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const request = api.OpenAIChatRequest{
+        .model = "gpt-4o",
+        .messages = &[_]api.OpenAIChatRequest.RequestMessage{
+            .{ .role = "user", .content = .{ .text = "Hello" } },
+        },
+        .max_tokens = 100,
+        .temperature = 0.7,
+        .stream = false,
+    };
+
+    const body = try serializeRequest(allocator, request);
+
+    // Parse back to verify structure
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("gpt-4o", obj.get("model").?.string);
+    try std.testing.expectEqual(@as(i64, 100), obj.get("max_tokens").?.integer);
+    try std.testing.expect(obj.get("messages") != null);
+}
+
+test "OpenAI usage conversion" {
+    const usage = api.OpenAIChatResponse.Usage{
+        .prompt_tokens = 100,
+        .completion_tokens = 50,
+        .total_tokens = 150,
+        .prompt_tokens_details = .{ .cached_tokens = 20 },
+        .completion_tokens_details = .{ .reasoning_tokens = 10 },
+    };
+
+    const converted = api.convertOpenAIChatUsage(usage);
+    try std.testing.expectEqual(@as(u64, 100), converted.input_tokens.total.?);
+    try std.testing.expectEqual(@as(u64, 50), converted.output_tokens.total.?);
+}
+
+test "OpenAI streaming chunk parsing" {
+    const allocator = std.testing.allocator;
+    const chunk_json =
+        \\{"id":"chatcmpl-123","object":"chat.completion.chunk","created":1677652288,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"},"finish_reason":null}]}
+    ;
+
+    const parsed = try std.json.parseFromSlice(api.OpenAIChatChunk, allocator, chunk_json, .{});
+    defer parsed.deinit();
+    const chunk = parsed.value;
+
+    try std.testing.expectEqualStrings("chatcmpl-123", chunk.id.?);
+    try std.testing.expectEqual(@as(usize, 1), chunk.choices.len);
+    try std.testing.expectEqualStrings("Hello", chunk.choices[0].delta.content.?);
+    try std.testing.expect(chunk.choices[0].finish_reason == null);
+}
+
+test "ErrorDiagnostic populated on HTTP 429 rate limit" {
+    const allocator = std.testing.allocator;
+    const ErrorDiagnostic = @import("provider").ErrorDiagnostic;
+
+    var mock = provider_utils.MockHttpClient.init(allocator);
+    defer mock.deinit();
+
+    mock.setResponse(.{
+        .status_code = 429,
+        .body = "{\"error\":{\"message\":\"Rate limit exceeded\",\"type\":\"rate_limit_error\"}}",
+    });
+
+    const config = config_mod.OpenAIConfig{
+        .provider = "openai.chat",
+        .base_url = "https://api.openai.com/v1",
+        .headers_fn = struct {
+            fn getHeaders(_: *const config_mod.OpenAIConfig, alloc: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+                return std.StringHashMap([]const u8).init(alloc);
+            }
+        }.getHeaders,
+        .http_client = mock.asInterface(),
+    };
+
+    var model = OpenAIChatLanguageModel.init(allocator, "gpt-4o", config);
+
+    const msg = try lm.userTextMessage(allocator, "Hello");
+    defer allocator.free(msg.content.user);
+
+    var diag: ErrorDiagnostic = .{};
+    var lm_model = model.asLanguageModel();
+
+    const CallbackCtx = struct { result: ?lm.LanguageModelV3.GenerateResult = null };
+    var cb_ctx = CallbackCtx{};
+
+    lm_model.doGenerate(
+        .{
+            .prompt = &.{msg},
+            .error_diagnostic = &diag,
+        },
+        allocator,
+        struct {
+            fn onResult(ctx: ?*anyopaque, result: lm.LanguageModelV3.GenerateResult) void {
+                const c: *CallbackCtx = @ptrCast(@alignCast(ctx.?));
+                c.result = result;
+            }
+        }.onResult,
+        @as(?*anyopaque, @ptrCast(&cb_ctx)),
+    );
+
+    // Should have failed
+    try std.testing.expect(cb_ctx.result != null);
+    switch (cb_ctx.result.?) {
+        .failure => {},
+        .success => try std.testing.expect(false),
+    }
+
+    // Diagnostic should be populated
+    try std.testing.expectEqual(@as(?u16, 429), diag.status_code);
+    try std.testing.expect(diag.kind == .rate_limit);
+    try std.testing.expect(diag.is_retryable);
+    try std.testing.expectEqualStrings("openai.chat", diag.provider.?);
+    try std.testing.expectEqualStrings("Rate limit exceeded", diag.message().?);
+    try std.testing.expect(diag.responseBody() != null);
+}
+
+test "ErrorDiagnostic populated on HTTP 401 authentication error" {
+    const allocator = std.testing.allocator;
+    const ErrorDiagnostic = @import("provider").ErrorDiagnostic;
+
+    var mock = provider_utils.MockHttpClient.init(allocator);
+    defer mock.deinit();
+
+    mock.setResponse(.{
+        .status_code = 401,
+        .body = "{\"error\":{\"message\":\"Invalid API key\",\"type\":\"authentication_error\"}}",
+    });
+
+    const config = config_mod.OpenAIConfig{
+        .provider = "openai.chat",
+        .base_url = "https://api.openai.com/v1",
+        .headers_fn = struct {
+            fn getHeaders(_: *const config_mod.OpenAIConfig, alloc: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+                return std.StringHashMap([]const u8).init(alloc);
+            }
+        }.getHeaders,
+        .http_client = mock.asInterface(),
+    };
+
+    var model = OpenAIChatLanguageModel.init(allocator, "gpt-4o", config);
+
+    const msg = try lm.userTextMessage(allocator, "Hello");
+    defer allocator.free(msg.content.user);
+
+    var diag: ErrorDiagnostic = .{};
+    var lm_model = model.asLanguageModel();
+
+    const CallbackCtx = struct { result: ?lm.LanguageModelV3.GenerateResult = null };
+    var cb_ctx = CallbackCtx{};
+
+    lm_model.doGenerate(
+        .{
+            .prompt = &.{msg},
+            .error_diagnostic = &diag,
+        },
+        allocator,
+        struct {
+            fn onResult(ctx: ?*anyopaque, result: lm.LanguageModelV3.GenerateResult) void {
+                const c: *CallbackCtx = @ptrCast(@alignCast(ctx.?));
+                c.result = result;
+            }
+        }.onResult,
+        @as(?*anyopaque, @ptrCast(&cb_ctx)),
+    );
+
+    // Diagnostic should indicate auth error
+    try std.testing.expectEqual(@as(?u16, 401), diag.status_code);
+    try std.testing.expect(diag.kind == .authentication);
+    try std.testing.expect(!diag.is_retryable);
+    try std.testing.expectEqualStrings("Invalid API key", diag.message().?);
+}
+
+test "ErrorDiagnostic populated on network error" {
+    const allocator = std.testing.allocator;
+    const ErrorDiagnostic = @import("provider").ErrorDiagnostic;
+
+    var mock = provider_utils.MockHttpClient.init(allocator);
+    defer mock.deinit();
+
+    mock.setError(.{
+        .kind = .connection_failed,
+        .message = "Connection refused",
+    });
+
+    const config = config_mod.OpenAIConfig{
+        .provider = "openai.chat",
+        .base_url = "https://api.openai.com/v1",
+        .headers_fn = struct {
+            fn getHeaders(_: *const config_mod.OpenAIConfig, alloc: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+                return std.StringHashMap([]const u8).init(alloc);
+            }
+        }.getHeaders,
+        .http_client = mock.asInterface(),
+    };
+
+    var model = OpenAIChatLanguageModel.init(allocator, "gpt-4o", config);
+
+    const msg = try lm.userTextMessage(allocator, "Hello");
+    defer allocator.free(msg.content.user);
+
+    var diag: ErrorDiagnostic = .{};
+    var lm_model = model.asLanguageModel();
+
+    const CallbackCtx = struct { result: ?lm.LanguageModelV3.GenerateResult = null };
+    var cb_ctx = CallbackCtx{};
+
+    lm_model.doGenerate(
+        .{
+            .prompt = &.{msg},
+            .error_diagnostic = &diag,
+        },
+        allocator,
+        struct {
+            fn onResult(ctx: ?*anyopaque, result: lm.LanguageModelV3.GenerateResult) void {
+                const c: *CallbackCtx = @ptrCast(@alignCast(ctx.?));
+                c.result = result;
+            }
+        }.onResult,
+        @as(?*anyopaque, @ptrCast(&cb_ctx)),
+    );
+
+    // Diagnostic should indicate network error
+    try std.testing.expect(diag.kind == .network);
+    try std.testing.expectEqualStrings("Connection refused", diag.message().?);
+    try std.testing.expectEqualStrings("openai.chat", diag.provider.?);
+}
+
+test "ErrorDiagnostic populated on HTTP 500 server error" {
+    const allocator = std.testing.allocator;
+    const ErrorDiagnostic = @import("provider").ErrorDiagnostic;
+
+    var mock = provider_utils.MockHttpClient.init(allocator);
+    defer mock.deinit();
+
+    mock.setResponse(.{
+        .status_code = 500,
+        .body = "Internal Server Error",
+    });
+
+    const config = config_mod.OpenAIConfig{
+        .provider = "openai.chat",
+        .base_url = "https://api.openai.com/v1",
+        .headers_fn = struct {
+            fn getHeaders(_: *const config_mod.OpenAIConfig, alloc: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+                return std.StringHashMap([]const u8).init(alloc);
+            }
+        }.getHeaders,
+        .http_client = mock.asInterface(),
+    };
+
+    var model = OpenAIChatLanguageModel.init(allocator, "gpt-4o", config);
+
+    const msg = try lm.userTextMessage(allocator, "Hello");
+    defer allocator.free(msg.content.user);
+
+    var diag: ErrorDiagnostic = .{};
+    var lm_model = model.asLanguageModel();
+
+    const CallbackCtx = struct { result: ?lm.LanguageModelV3.GenerateResult = null };
+    var cb_ctx = CallbackCtx{};
+
+    lm_model.doGenerate(
+        .{
+            .prompt = &.{msg},
+            .error_diagnostic = &diag,
+        },
+        allocator,
+        struct {
+            fn onResult(ctx: ?*anyopaque, result: lm.LanguageModelV3.GenerateResult) void {
+                const c: *CallbackCtx = @ptrCast(@alignCast(ctx.?));
+                c.result = result;
+            }
+        }.onResult,
+        @as(?*anyopaque, @ptrCast(&cb_ctx)),
+    );
+
+    // Diagnostic should indicate server error
+    try std.testing.expectEqual(@as(?u16, 500), diag.status_code);
+    try std.testing.expect(diag.kind == .server_error);
+    try std.testing.expect(diag.is_retryable);
+    // Non-JSON body falls back to status text
+    try std.testing.expectEqualStrings("Internal Server Error", diag.message().?);
 }

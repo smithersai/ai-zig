@@ -17,6 +17,7 @@ pub const InvalidResponseDataError = errors.InvalidResponseDataError;
 pub const NoSuchModelError = errors.NoSuchModelError;
 pub const TypeValidationError = errors.TypeValidationError;
 pub const UnsupportedFunctionalityError = errors.UnsupportedFunctionalityError;
+pub const ErrorDiagnostic = errors.ErrorDiagnostic;
 pub const getErrorMessage = errors.getErrorMessage;
 
 // Shared Types
@@ -76,6 +77,11 @@ pub const TranscriptionModelV3CallOptions = transcription_model.TranscriptionMod
 pub const TranscriptionSegment = transcription_model.TranscriptionSegment;
 pub const implementTranscriptionModel = transcription_model.implementTranscriptionModel;
 pub const asTranscriptionModel = transcription_model.asTranscriptionModel;
+
+// Security
+pub const security = @import("security.zig");
+pub const redactApiKey = security.redactApiKey;
+pub const containsApiKey = security.containsApiKey;
 
 // Provider
 pub const provider = @import("provider/v3/index.zig");

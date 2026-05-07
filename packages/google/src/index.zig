@@ -15,7 +15,6 @@ pub const GoogleGenerativeAIProvider = provider.GoogleGenerativeAIProvider;
 pub const GoogleGenerativeAIProviderSettings = provider.GoogleGenerativeAIProviderSettings;
 pub const createGoogleGenerativeAI = provider.createGoogleGenerativeAI;
 pub const createGoogleGenerativeAIWithSettings = provider.createGoogleGenerativeAIWithSettings;
-pub const google = provider.google;
 
 // Configuration
 pub const config = @import("google-config.zig");
@@ -84,6 +83,13 @@ pub const ProviderTool = prepare_tools.ProviderTool;
 // Stop reason mapping
 pub const map_finish = @import("map-google-generative-ai-finish-reason.zig");
 pub const mapGoogleGenerativeAIFinishReason = map_finish.mapGoogleGenerativeAIFinishReason;
+
+// Response types
+pub const response = @import("google-generative-ai-response.zig");
+pub const GoogleGenerateContentResponse = response.GoogleGenerateContentResponse;
+pub const GoogleEmbedContentResponse = response.GoogleEmbedContentResponse;
+pub const GoogleBatchEmbedContentsResponse = response.GoogleBatchEmbedContentsResponse;
+pub const GooglePredictResponse = response.GooglePredictResponse;
 
 test {
     // Run all module tests

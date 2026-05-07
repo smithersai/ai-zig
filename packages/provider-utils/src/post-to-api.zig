@@ -10,6 +10,8 @@ pub const PostJsonToApiOptions = struct {
     body: json_value.JsonValue,
     abort_signal: ?*std.Thread.ResetEvent = null,
     timeout_ms: ?u64 = null,
+    /// Maximum allowed response body size in bytes. null = no limit.
+    max_response_size: ?usize = null,
 };
 
 /// Options for posting raw data to an API
@@ -20,6 +22,8 @@ pub const PostToApiOptions = struct {
     body_values: ?json_value.JsonValue = null,
     abort_signal: ?*std.Thread.ResetEvent = null,
     timeout_ms: ?u64 = null,
+    /// Maximum allowed response body size in bytes. null = no limit.
+    max_response_size: ?usize = null,
 };
 
 /// Result of an API call
@@ -61,11 +65,11 @@ pub fn postJsonToApi(
     };
 
     // Build headers list
-    var headers_list = std.array_list.Managed(http_client.HttpClient.Header).init(allocator);
-    defer headers_list.deinit();
+    var headers_list = std.ArrayList(http_client.HttpClient.Header).empty;
+    defer headers_list.deinit(allocator);
 
     // Add Content-Type header
-    headers_list.append(.{
+    headers_list.append(allocator, .{
         .name = "Content-Type",
         .value = "application/json",
     }) catch {
@@ -82,7 +86,7 @@ pub fn postJsonToApi(
     // Add custom headers
     if (options.headers) |custom_headers| {
         for (custom_headers) |h| {
-            headers_list.append(h) catch {
+            headers_list.append(allocator, h) catch {
                 allocator.free(body);
                 callbacks.on_error(callbacks.ctx, .{
                     .info = errors.ApiCallError.init(.{
@@ -102,6 +106,7 @@ pub fn postJsonToApi(
         body_values: json_value.JsonValue,
         body_string: []const u8,
         allocator: std.mem.Allocator,
+        max_response_size: ?usize,
     };
 
     const ctx = allocator.create(CallbackContext) catch {
@@ -120,6 +125,7 @@ pub fn postJsonToApi(
         .body_values = options.body,
         .body_string = body,
         .allocator = allocator,
+        .max_response_size = options.max_response_size,
     };
 
     // Make the request
@@ -130,6 +136,7 @@ pub fn postJsonToApi(
             .headers = headers_list.items,
             .body = body,
             .timeout_ms = options.timeout_ms,
+            .max_response_size = options.max_response_size,
         },
         allocator,
         struct {
@@ -139,6 +146,21 @@ pub fn postJsonToApi(
                     c.allocator.free(c.body_string);
                     c.allocator.destroy(c);
                 }
+
+                // Check response size limit
+                if (c.max_response_size) |max_size| {
+                    if (response.body.len > max_size) {
+                        c.original_callbacks.on_error(c.original_callbacks.ctx, .{
+                            .info = errors.ApiCallError.init(.{
+                                .message = "Response body exceeds maximum allowed size",
+                                .url = c.url,
+                                .status_code = response.status_code,
+                            }),
+                        });
+                        return;
+                    }
+                }
+
                 if (response.isSuccess()) {
                     c.original_callbacks.on_success(c.original_callbacks.ctx, .{
                         .body = response.body,
@@ -186,13 +208,21 @@ pub fn postToApi(
     callbacks: ApiCallbacks,
 ) void {
     // Build headers list
-    var headers_list = std.array_list.Managed(http_client.HttpClient.Header).init(allocator);
-    defer headers_list.deinit();
+    var headers_list = std.ArrayList(http_client.HttpClient.Header).empty;
+    defer headers_list.deinit(allocator);
 
     // Add custom headers
     if (options.headers) |custom_headers| {
         for (custom_headers) |h| {
-            headers_list.append(h) catch continue;
+            headers_list.append(allocator, h) catch {
+                callbacks.on_error(callbacks.ctx, .{
+                    .info = errors.ApiCallError.init(.{
+                        .message = "Failed to append header to request",
+                        .url = options.url,
+                    }),
+                });
+                return;
+            };
         }
     }
 
@@ -201,6 +231,7 @@ pub fn postToApi(
         original_callbacks: ApiCallbacks,
         url: []const u8,
         allocator: std.mem.Allocator,
+        max_response_size: ?usize,
     };
 
     const ctx = allocator.create(CallbackContext) catch {
@@ -216,6 +247,7 @@ pub fn postToApi(
         .original_callbacks = callbacks,
         .url = options.url,
         .allocator = allocator,
+        .max_response_size = options.max_response_size,
     };
 
     // Make the request
@@ -226,12 +258,28 @@ pub fn postToApi(
             .headers = headers_list.items,
             .body = options.body,
             .timeout_ms = options.timeout_ms,
+            .max_response_size = options.max_response_size,
         },
         allocator,
         struct {
             fn onResponse(context: ?*anyopaque, response: http_client.HttpClient.Response) void {
                 const c: *CallbackContext = @ptrCast(@alignCast(context));
                 defer c.allocator.destroy(c);
+
+                // Check response size limit
+                if (c.max_response_size) |max_size| {
+                    if (response.body.len > max_size) {
+                        c.original_callbacks.on_error(c.original_callbacks.ctx, .{
+                            .info = errors.ApiCallError.init(.{
+                                .message = "Response body exceeds maximum allowed size",
+                                .url = c.url,
+                                .status_code = response.status_code,
+                            }),
+                        });
+                        return;
+                    }
+                }
+
                 if (response.isSuccess()) {
                     c.original_callbacks.on_success(c.original_callbacks.ctx, .{
                         .body = response.body,
@@ -296,11 +344,11 @@ pub fn postJsonToApiStreaming(
     };
 
     // Build headers list
-    var headers_list = std.array_list.Managed(http_client.HttpClient.Header).init(allocator);
-    defer headers_list.deinit();
+    var headers_list = std.ArrayList(http_client.HttpClient.Header).empty;
+    defer headers_list.deinit(allocator);
 
     // Add Content-Type header
-    headers_list.append(.{
+    headers_list.append(allocator, .{
         .name = "Content-Type",
         .value = "application/json",
     }) catch {
@@ -317,7 +365,7 @@ pub fn postJsonToApiStreaming(
     // Add custom headers
     if (options.headers) |custom_headers| {
         for (custom_headers) |h| {
-            headers_list.append(h) catch {
+            headers_list.append(allocator, h) catch {
                 allocator.free(body);
                 callbacks.on_error(callbacks.ctx, .{
                     .info = errors.ApiCallError.init(.{
@@ -413,4 +461,63 @@ pub fn postJsonToApiStreaming(
             .ctx = ctx,
         },
     );
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const mock_client_mod = @import("http/mock-client.zig");
+
+test "rejects response exceeding max size" {
+    const allocator = std.testing.allocator;
+
+    var mock = mock_client_mod.MockHttpClient.init(allocator);
+    defer mock.deinit();
+
+    // Create a response body larger than the limit
+    const large_body = "x" ** 1024; // 1KB body
+    mock.setResponse(.{
+        .status_code = 200,
+        .body = large_body,
+    });
+
+    var error_received = false;
+    var error_message: []const u8 = "";
+
+    const TestCtx = struct {
+        error_received: *bool,
+        error_message: *[]const u8,
+    };
+
+    var test_ctx = TestCtx{
+        .error_received = &error_received,
+        .error_message = &error_message,
+    };
+
+    postToApi(
+        mock.asInterface(),
+        .{
+            .url = "https://api.example.com/test",
+            .body = "{}",
+            .max_response_size = 512, // Limit to 512 bytes
+        },
+        allocator,
+        .{
+            .on_success = struct {
+                fn handler(_: ?*anyopaque, _: ApiResponse) void {}
+            }.handler,
+            .on_error = struct {
+                fn handler(ctx: ?*anyopaque, err: ApiError) void {
+                    const c: *TestCtx = @ptrCast(@alignCast(ctx));
+                    c.error_received.* = true;
+                    c.error_message.* = err.info.message();
+                }
+            }.handler,
+            .ctx = &test_ctx,
+        },
+    );
+
+    try std.testing.expect(error_received);
+    try std.testing.expect(std.mem.indexOf(u8, error_message, "exceeds maximum") != null);
 }

@@ -1,9 +1,28 @@
 const std = @import("std");
 
 /// HTTP client interface for making API requests.
-/// This interface allows for different HTTP client implementations to be used.
+/// This interface allows for different HTTP client implementations to be used,
+/// enabling dependency injection for testing (via MockHttpClient) or custom
+/// HTTP backends.
+///
+/// ## Implementing a Custom HttpClient
+///
+/// 1. Create a struct with your implementation state
+/// 2. Define a static vtable pointing to your implementation functions
+/// 3. Implement an `asInterface()` method that returns `HttpClient`
+///
+/// ## Memory Safety
+///
+/// The `impl` pointer is type-erased (`*anyopaque`). Implementations must:
+/// - Store a pointer to themselves in `impl` via `asInterface()`
+/// - Cast back using `@ptrCast(@alignCast(impl))` in vtable functions
+/// - Ensure the concrete struct outlives the returned interface
+///
+/// See `MockHttpClient` and `StdHttpClient` for reference implementations.
 pub const HttpClient = struct {
+    /// VTable for dynamic dispatch (must have static lifetime)
     vtable: *const VTable,
+    /// Type-erased implementation pointer (must outlive this struct)
     impl: *anyopaque,
 
     pub const VTable = struct {
@@ -36,6 +55,8 @@ pub const HttpClient = struct {
         headers: []const Header,
         body: ?[]const u8 = null,
         timeout_ms: ?u64 = null,
+        /// Maximum allowed response body size in bytes. null = no limit.
+        max_response_size: ?usize = null,
     };
 
     /// HTTP methods
@@ -115,6 +136,7 @@ pub const HttpClient = struct {
             aborted,
             dns_error,
             too_many_redirects,
+            response_too_large,
             unknown,
         };
 
@@ -175,23 +197,26 @@ pub const HttpClient = struct {
         }
     }
 
-    /// Convenience method for making a POST request
+    pub const max_header_count = 64;
+
+    /// Convenience method for making a POST request.
+    /// Converts a StringHashMap of headers to the slice format expected by request().
     pub fn post(
         self: HttpClient,
         url: []const u8,
         headers: std.StringHashMap([]const u8),
         body: []const u8,
         allocator: std.mem.Allocator,
-        on_response: anytype,
-        on_error: anytype,
-        ctx: anytype,
-    ) void {
+        on_response: *const fn (ctx: ?*anyopaque, response: Response) void,
+        on_error: *const fn (ctx: ?*anyopaque, err: HttpError) void,
+        ctx: ?*anyopaque,
+    ) !void {
         // Convert headers to slice
-        var header_list: [64]Header = undefined;
+        var header_list: [max_header_count]Header = undefined;
         var header_count: usize = 0;
         var iter = headers.iterator();
         while (iter.next()) |entry| {
-            if (header_count >= 64) break;
+            if (header_count >= max_header_count) return error.TooManyHeaders;
             header_list[header_count] = .{
                 .name = entry.key_ptr.*,
                 .value = entry.value_ptr.*,
@@ -199,30 +224,12 @@ pub const HttpClient = struct {
             header_count += 1;
         }
 
-        const req = Request{
+        self.request(.{
             .method = .POST,
             .url = url,
             .headers = header_list[0..header_count],
             .body = body,
-        };
-
-        // Call the underlying request method with adapted callbacks
-        self.request(req, allocator, struct {
-            fn onResponse(c: ?*anyopaque, response: Response) void {
-                _ = c;
-                _ = response;
-                // TODO: Adapt response format
-            }
-        }.onResponse, struct {
-            fn onError(c: ?*anyopaque, err: HttpError) void {
-                _ = c;
-                _ = err;
-            }
-        }.onError, null);
-
-        _ = on_response;
-        _ = on_error;
-        _ = ctx;
+        }, allocator, on_response, on_error, ctx);
     }
 };
 
@@ -496,4 +503,40 @@ test "Request with no headers" {
     try std.testing.expectEqual(@as(usize, 0), req.headers.len);
     try std.testing.expect(req.body == null);
     try std.testing.expect(req.timeout_ms == null);
+}
+
+test "returns error when header count exceeds limit" {
+    const allocator = std.testing.allocator;
+
+    // Build a StringHashMap with more than max_header_count entries
+    var headers = std.StringHashMap([]const u8).init(allocator);
+    defer headers.deinit();
+
+    var key_bufs: [HttpClient.max_header_count + 1][16]u8 = undefined;
+    for (0..HttpClient.max_header_count + 1) |i| {
+        const key = std.fmt.bufPrint(&key_bufs[i], "X-Header-{d}", .{i}) catch unreachable;
+        try headers.put(key, "value");
+    }
+
+    // Create a mock client via the mock module
+    const mock_client_mod = @import("mock-client.zig");
+    var mock = mock_client_mod.MockHttpClient.init(allocator);
+    defer mock.deinit();
+    const client = mock.asInterface();
+
+    const result = client.post(
+        "https://example.com",
+        headers,
+        "{}",
+        allocator,
+        struct {
+            fn onResponse(_: ?*anyopaque, _: HttpClient.Response) void {}
+        }.onResponse,
+        struct {
+            fn onError(_: ?*anyopaque, _: HttpClient.HttpError) void {}
+        }.onError,
+        @as(?*anyopaque, null),
+    );
+
+    try std.testing.expectError(error.TooManyHeaders, result);
 }

@@ -1,9 +1,11 @@
 const std = @import("std");
-const image = @import("../../provider/src/image-model/v3/index.zig");
-const shared = @import("../../provider/src/shared/v3/index.zig");
+const image = @import("provider").image_model;
+const shared = @import("provider").shared;
+const provider_utils = @import("provider-utils");
 
 const config_mod = @import("google-vertex-config.zig");
 const options_mod = @import("google-vertex-options.zig");
+const response_types = @import("google-vertex-response.zig");
 
 /// Google Vertex AI Image Model
 pub const GoogleVertexImageModel = struct {
@@ -63,11 +65,11 @@ pub const GoogleVertexImageModel = struct {
         defer arena.deinit();
         const request_allocator = arena.allocator();
 
-        var warnings = std.ArrayList(shared.SharedV3Warning).init(request_allocator);
+        var warnings = std.ArrayList(shared.SharedV3Warning).empty;
 
         // Check for size option (not supported)
         if (call_options.size != null) {
-            warnings.append(.{
+            warnings.append(request_allocator, .{
                 .type = .unsupported,
                 .message = "size option not supported, use aspectRatio instead",
             }) catch |err| {
@@ -111,7 +113,11 @@ pub const GoogleVertexImageModel = struct {
                         callback(callback_context, .{ .failure = err });
                         return;
                     };
-                    ref.put("referenceId", .{ .integer = @intCast(i + 1) }) catch |err| {
+                    const ref_id = provider_utils.safeCast(i64, i + 1) catch |err| {
+                        callback(callback_context, .{ .failure = err });
+                        return;
+                    };
+                    ref.put("referenceId", .{ .integer = ref_id }) catch |err| {
                         callback(callback_context, .{ .failure = err });
                         return;
                     };
@@ -143,7 +149,11 @@ pub const GoogleVertexImageModel = struct {
                 };
 
                 const files_len = if (call_options.files) |f| f.len else 0;
-                ref.put("referenceId", .{ .integer = @intCast(files_len + 1) }) catch |err| {
+                const mask_ref_id = provider_utils.safeCast(i64, files_len + 1) catch |err| {
+                    callback(callback_context, .{ .failure = err });
+                    return;
+                };
+                ref.put("referenceId", .{ .integer = mask_ref_id }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
@@ -225,7 +235,11 @@ pub const GoogleVertexImageModel = struct {
 
         // Build parameters
         var parameters = std.json.ObjectMap.init(request_allocator);
-        parameters.put("sampleCount", .{ .integer = @intCast(call_options.n orelse 1) }) catch |err| {
+        const sample_count = provider_utils.safeCast(i64, call_options.n orelse 1) catch |err| {
+            callback(callback_context, .{ .failure = err });
+            return;
+        };
+        parameters.put("sampleCount", .{ .integer = sample_count }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -238,7 +252,11 @@ pub const GoogleVertexImageModel = struct {
         }
 
         if (call_options.seed) |seed| {
-            parameters.put("seed", .{ .integer = @intCast(seed) }) catch |err| {
+            const seed_val = provider_utils.safeCast(i64, seed) catch |err| {
+                callback(callback_context, .{ .failure = err });
+                return;
+            };
+            parameters.put("seed", .{ .integer = seed_val }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -292,7 +310,11 @@ pub const GoogleVertexImageModel = struct {
                     }
                     if (edit.base_steps) |bs| {
                         var edit_config = std.json.ObjectMap.init(request_allocator);
-                        edit_config.put("baseSteps", .{ .integer = @intCast(bs) }) catch |err| {
+                        const bs_val = provider_utils.safeCast(i64, bs) catch |err| {
+                            callback(callback_context, .{ .failure = err });
+                            return;
+                        };
+                        edit_config.put("baseSteps", .{ .integer = bs_val }) catch |err| {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
@@ -311,28 +333,114 @@ pub const GoogleVertexImageModel = struct {
         };
 
         // Get headers
-        var headers = std.StringHashMap([]const u8).init(request_allocator);
-        if (self.config.headers_fn) |headers_fn| {
-            headers = headers_fn(&self.config);
-        }
+        var headers = if (self.config.headers_fn) |headers_fn|
+            headers_fn(&self.config, request_allocator) catch |err| {
+                callback(callback_context, .{ .failure = err });
+                return;
+            }
+        else
+            std.StringHashMap([]const u8).init(request_allocator);
 
-        _ = url;
-        _ = headers;
-
-        // For now, return placeholder result
-        const n = call_options.n orelse 1;
-        var images = result_allocator.alloc([]const u8, n) catch |err| {
+        headers.put("Content-Type", "application/json") catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
-        for (images, 0..) |*img, i| {
-            _ = i;
-            img.* = ""; // Placeholder base64 data
+
+        // Serialize request body
+        var body_buffer = std.ArrayList(u8).empty;
+        std.json.stringify(.{ .object = body }, .{}, body_buffer.writer(request_allocator)) catch |err| {
+            callback(callback_context, .{ .failure = err });
+            return;
+        };
+
+        // Get HTTP client
+        const http_client = self.config.http_client orelse {
+            callback(callback_context, .{ .failure = error.NoHttpClient });
+            return;
+        };
+
+        // Convert headers to slice
+        var header_list = std.ArrayList(provider_utils.HttpHeader).empty;
+        var header_iter = headers.iterator();
+        while (header_iter.next()) |entry| {
+            header_list.append(request_allocator, .{
+                .name = entry.key_ptr.*,
+                .value = entry.value_ptr.*,
+            }) catch |err| {
+                callback(callback_context, .{ .failure = err });
+                return;
+            };
+        }
+
+        // Create context for callback
+        const ResponseContext = struct {
+            response_body: ?[]const u8 = null,
+            response_error: ?provider_utils.HttpError = null,
+        };
+        var response_ctx = ResponseContext{};
+
+        // Make HTTP request
+        http_client.request(
+            .{
+                .method = .POST,
+                .url = url,
+                .headers = header_list.items,
+                .body = body_buffer.items,
+            },
+            request_allocator,
+            struct {
+                fn onResponse(ctx: ?*anyopaque, response: provider_utils.HttpResponse) void {
+                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
+                    rctx.response_body = response.body;
+                }
+            }.onResponse,
+            struct {
+                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
+                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
+                    rctx.response_error = err;
+                }
+            }.onError,
+            &response_ctx,
+        );
+
+        // Check for errors
+        if (response_ctx.response_error != null) {
+            callback(callback_context, .{ .failure = error.HttpRequestFailed });
+            return;
+        }
+
+        const response_body = response_ctx.response_body orelse {
+            callback(callback_context, .{ .failure = error.NoResponse });
+            return;
+        };
+
+        // Parse response
+        const parsed = response_types.VertexPredictImageResponse.fromJson(request_allocator, response_body) catch {
+            callback(callback_context, .{ .failure = error.InvalidResponse });
+            return;
+        };
+        const response = parsed.value;
+
+        // Extract images from response
+        var images_list = std.ArrayList([]const u8).empty;
+        if (response.predictions) |predictions| {
+            for (predictions) |pred| {
+                if (pred.bytesBase64Encoded) |b64| {
+                    const b64_copy = result_allocator.dupe(u8, b64) catch |err| {
+                        callback(callback_context, .{ .failure = err });
+                        return;
+                    };
+                    images_list.append(result_allocator, b64_copy) catch |err| {
+                        callback(callback_context, .{ .failure = err });
+                        return;
+                    };
+                }
+            }
         }
 
         const result = image.ImageModelV3.GenerateSuccess{
-            .images = .{ .base64 = images },
-            .warnings = warnings.toOwnedSlice() catch &[_]shared.SharedV3Warning{},
+            .images = .{ .base64 = images_list.toOwnedSlice(result_allocator) catch &[_][]const u8{} },
+            .warnings = warnings.toOwnedSlice(request_allocator) catch &[_]shared.SharedV3Warning{},
             .response = .{
                 .timestamp = std.time.milliTimestamp(),
                 .model_id = self.model_id,

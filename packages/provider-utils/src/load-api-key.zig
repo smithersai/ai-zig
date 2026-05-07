@@ -1,5 +1,6 @@
 const std = @import("std");
 const errors = @import("provider").errors;
+const url_validation = @import("url-validation.zig");
 
 /// Options for loading an API key
 pub const LoadApiKeyOptions = struct {
@@ -11,6 +12,9 @@ pub const LoadApiKeyOptions = struct {
     api_key_parameter_name: []const u8 = "apiKey",
     /// Description of the provider for error messages
     description: []const u8,
+    /// Allocator for env var lookup. Caller must free the returned key
+    /// if it was loaded from an environment variable.
+    allocator: std.mem.Allocator = std.heap.page_allocator,
 };
 
 /// Load an API key from the provided value or environment variable.
@@ -26,7 +30,7 @@ pub fn loadApiKey(options: LoadApiKeyOptions) ![]const u8 {
 
     // Try to load from environment variable
     const env_value = std.process.getEnvVarOwned(
-        std.heap.page_allocator,
+        options.allocator,
         options.environment_variable_name,
     ) catch |err| {
         switch (err) {
@@ -46,6 +50,7 @@ pub fn loadApiKey(options: LoadApiKeyOptions) ![]const u8 {
     };
 
     if (env_value.len == 0) {
+        options.allocator.free(env_value);
         std.log.err(
             "{s} API key is empty in the {s} environment variable.",
             .{ options.description, options.environment_variable_name },
@@ -68,10 +73,10 @@ pub fn hasApiKey(options: LoadApiKeyOptions) bool {
     }
 
     const env_value = std.process.getEnvVarOwned(
-        std.heap.page_allocator,
+        options.allocator,
         options.environment_variable_name,
     ) catch return false;
-    defer std.heap.page_allocator.free(env_value);
+    defer options.allocator.free(env_value);
 
     return env_value.len > 0;
 }
@@ -84,6 +89,8 @@ pub const LoadSettingOptions = struct {
     environment_variable_name: ?[]const u8 = null,
     /// Description for error messages
     description: ?[]const u8 = null,
+    /// Allocator for env var lookup
+    allocator: std.mem.Allocator = std.heap.page_allocator,
 };
 
 /// Load an optional setting from value or environment
@@ -96,12 +103,12 @@ pub fn loadOptionalSetting(options: LoadSettingOptions) ?[]const u8 {
     // Try to load from environment variable
     if (options.environment_variable_name) |env_name| {
         const env_value = std.process.getEnvVarOwned(
-            std.heap.page_allocator,
+            options.allocator,
             env_name,
         ) catch return null;
 
         if (env_value.len == 0) {
-            std.heap.page_allocator.free(env_value);
+            options.allocator.free(env_value);
             return null;
         }
 
@@ -160,6 +167,9 @@ pub fn loadOpenAIStyleConfig(
             .environment_variable_name = base_url_env,
         }),
     ) orelse default_base_url;
+
+    // Validate the base URL
+    try url_validation.validateUrl(loaded_base_url, false);
 
     return .{
         .api_key = loaded_key,
@@ -277,6 +287,18 @@ test "loadOptionalSetting prefers direct value over env" {
     try std.testing.expectEqualStrings("direct", result.?);
 }
 
+test "loadApiKey no memory leak on failure" {
+    // std.testing.allocator detects leaks automatically
+    const result = loadApiKey(.{
+        .api_key = null,
+        .environment_variable_name = "NONEXISTENT_LEAK_TEST_VAR",
+        .description = "Leak Test",
+        .allocator = std.testing.allocator,
+    });
+    try std.testing.expectError(error.LoadApiKeyError, result);
+    // If there's a leak, std.testing.allocator will report it
+}
+
 test "withoutTrailingSlash multiple slashes" {
     // Current implementation only removes one trailing slash
     try std.testing.expectEqualStrings(
@@ -297,4 +319,25 @@ test "withoutTrailingSlash single slash" {
         "",
         withoutTrailingSlash("/").?,
     );
+}
+
+test "loadOpenAIStyleConfig rejects invalid base URL" {
+    const result = loadOpenAIStyleConfig(
+        "test-api-key",
+        "ftp://invalid-scheme.example.com",
+        "TEST",
+        "https://default.example.com",
+    );
+    try std.testing.expectError(error.InvalidUrl, result);
+}
+
+test "loadOpenAIStyleConfig accepts valid https URL" {
+    const config = try loadOpenAIStyleConfig(
+        "test-api-key",
+        "https://custom.example.com/v1",
+        "TEST",
+        "https://default.example.com",
+    );
+    try std.testing.expectEqualStrings("https://custom.example.com/v1", config.base_url);
+    try std.testing.expectEqualStrings("test-api-key", config.api_key);
 }
