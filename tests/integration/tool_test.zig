@@ -11,20 +11,20 @@ test "Tool creation" {
     const allocator = arena.allocator();
 
     // Create a simple parameter schema
-    var params = std.json.ObjectMap.init(allocator);
+    var params = std.json.ObjectMap.empty;
 
-    try params.put("type", std.json.Value{ .string = "object" });
+    try params.put(allocator, "type", std.json.Value{ .string = "object" });
 
-    var properties = std.json.ObjectMap.init(allocator);
-    var location = std.json.ObjectMap.init(allocator);
-    try location.put("type", std.json.Value{ .string = "string" });
-    try location.put("description", std.json.Value{ .string = "The city and state" });
-    try properties.put("location", std.json.Value{ .object = location });
-    try params.put("properties", std.json.Value{ .object = properties });
+    var properties = std.json.ObjectMap.empty;
+    var location = std.json.ObjectMap.empty;
+    try location.put(allocator, "type", std.json.Value{ .string = "string" });
+    try location.put(allocator, "description", std.json.Value{ .string = "The city and state" });
+    try properties.put(allocator, "location", std.json.Value{ .object = location });
+    try params.put(allocator, "properties", std.json.Value{ .object = properties });
 
     var required = std.json.Array.init(allocator);
     try required.append(std.json.Value{ .string = "location" });
-    try params.put("required", std.json.Value{ .array = required });
+    try params.put(allocator, "required", std.json.Value{ .array = required });
 
     const tool = ai.Tool.create(.{
         .name = "get_weather",

@@ -63,36 +63,36 @@ pub const BlackForestLabsImageModel = struct {
         prompt: []const u8,
         options: ImageGenerationOptions,
     ) !std.json.Value {
-        var obj = std.json.ObjectMap.init(self.allocator);
+        var obj = std.json.ObjectMap.empty;
 
-        try obj.put("prompt", std.json.Value{ .string = prompt });
+        try obj.put(self.allocator, "prompt", std.json.Value{ .string = prompt });
 
         if (options.width) |w| {
-            try obj.put("width", std.json.Value{ .integer = try provider_utils.safeCast(i64, w) });
+            try obj.put(self.allocator, "width", std.json.Value{ .integer = try provider_utils.safeCast(i64, w) });
         }
         if (options.height) |h| {
-            try obj.put("height", std.json.Value{ .integer = try provider_utils.safeCast(i64, h) });
+            try obj.put(self.allocator, "height", std.json.Value{ .integer = try provider_utils.safeCast(i64, h) });
         }
         if (options.seed) |s| {
-            try obj.put("seed", std.json.Value{ .integer = try provider_utils.safeCast(i64, s) });
+            try obj.put(self.allocator, "seed", std.json.Value{ .integer = try provider_utils.safeCast(i64, s) });
         }
         if (options.steps) |st| {
-            try obj.put("steps", std.json.Value{ .integer = try provider_utils.safeCast(i64, st) });
+            try obj.put(self.allocator, "steps", std.json.Value{ .integer = try provider_utils.safeCast(i64, st) });
         }
         if (options.guidance) |g| {
-            try obj.put("guidance", std.json.Value{ .float = g });
+            try obj.put(self.allocator, "guidance", std.json.Value{ .float = g });
         }
         if (options.safety_tolerance) |st| {
-            try obj.put("safety_tolerance", std.json.Value{ .integer = try provider_utils.safeCast(i64, st) });
+            try obj.put(self.allocator, "safety_tolerance", std.json.Value{ .integer = try provider_utils.safeCast(i64, st) });
         }
         if (options.output_format) |of| {
-            try obj.put("output_format", std.json.Value{ .string = of });
+            try obj.put(self.allocator, "output_format", std.json.Value{ .string = of });
         }
         if (options.raw) |r| {
-            try obj.put("raw", std.json.Value{ .bool = r });
+            try obj.put(self.allocator, "raw", std.json.Value{ .bool = r });
         }
         if (options.aspect_ratio) |ar| {
-            try obj.put("aspect_ratio", std.json.Value{ .string = ar });
+            try obj.put(self.allocator, "aspect_ratio", std.json.Value{ .string = ar });
         }
 
         return std.json.Value{ .object = obj };
@@ -187,7 +187,7 @@ pub const BlackForestLabsProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("BFL_API_KEY");
+    return getenv("BFL_API_KEY");
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
@@ -510,3 +510,5 @@ test "BlackForestLabsProviderSettings defaults" {
     try std.testing.expect(settings.headers == null);
     try std.testing.expect(settings.http_client == null);
 }
+
+const getenv = @import("provider").getenv;

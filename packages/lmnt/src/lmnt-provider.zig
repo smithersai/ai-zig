@@ -53,25 +53,25 @@ pub const LmntSpeechModel = struct {
         text: []const u8,
         options: SpeechOptions,
     ) !std.json.Value {
-        var obj = std.json.ObjectMap.init(self.allocator);
+        var obj = std.json.ObjectMap.empty;
 
-        try obj.put("text", std.json.Value{ .string = text });
-        try obj.put("voice", std.json.Value{ .string = options.voice orelse "lily" });
+        try obj.put(self.allocator, "text", std.json.Value{ .string = text });
+        try obj.put(self.allocator, "voice", std.json.Value{ .string = options.voice orelse "lily" });
 
         if (options.speed) |s| {
-            try obj.put("speed", std.json.Value{ .float = s });
+            try obj.put(self.allocator, "speed", std.json.Value{ .float = s });
         }
         if (options.format) |f| {
-            try obj.put("format", std.json.Value{ .string = f });
+            try obj.put(self.allocator, "format", std.json.Value{ .string = f });
         }
         if (options.sample_rate) |sr| {
-            try obj.put("sample_rate", std.json.Value{ .integer = try provider_utils.safeCast(i64, sr) });
+            try obj.put(self.allocator, "sample_rate", std.json.Value{ .integer = try provider_utils.safeCast(i64, sr) });
         }
         if (options.length) |l| {
-            try obj.put("length", std.json.Value{ .float = l });
+            try obj.put(self.allocator, "length", std.json.Value{ .float = l });
         }
         if (options.return_durations) |rd| {
-            try obj.put("return_durations", std.json.Value{ .bool = rd });
+            try obj.put(self.allocator, "return_durations", std.json.Value{ .bool = rd });
         }
 
         return std.json.Value{ .object = obj };
@@ -163,7 +163,7 @@ pub const LmntProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("LMNT_API_KEY");
+    return getenv("LMNT_API_KEY");
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
@@ -419,3 +419,5 @@ test "SpeechOptions defaults are all null" {
     try std.testing.expect(opts.length == null);
     try std.testing.expect(opts.return_durations == null);
 }
+
+const getenv = @import("provider").getenv;

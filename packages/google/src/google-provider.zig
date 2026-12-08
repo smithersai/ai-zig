@@ -186,12 +186,12 @@ pub const GoogleGenerativeAIProvider = struct {
 
 /// Get base URL from environment
 fn getBaseUrlFromEnv() ?[]const u8 {
-    return std.posix.getenv("GOOGLE_GENERATIVE_AI_BASE_URL");
+    return getenv("GOOGLE_GENERATIVE_AI_BASE_URL");
 }
 
 /// Get API key from environment
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("GOOGLE_GENERATIVE_AI_API_KEY");
+    return getenv("GOOGLE_GENERATIVE_AI_API_KEY");
 }
 
 /// Headers function for config.
@@ -224,7 +224,6 @@ pub fn createGoogleGenerativeAIWithSettings(
 ) GoogleGenerativeAIProvider {
     return GoogleGenerativeAIProvider.init(allocator, settings);
 }
-
 
 test "GoogleGenerativeAIProvider basic" {
     const allocator = std.testing.allocator;
@@ -276,3 +275,5 @@ test "GoogleGenerativeAIProvider image model" {
     const model = provider.imageModel("imagen-4.0-generate-001");
     try std.testing.expectEqualStrings("imagen-4.0-generate-001", model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

@@ -106,7 +106,7 @@ pub const DeepInfraProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("DEEPINFRA_API_KEY");
+    return getenv("DEEPINFRA_API_KEY");
 }
 
 /// Caller owns the returned HashMap and must call deinit() when done.
@@ -138,7 +138,6 @@ pub fn createDeepInfraWithSettings(
 ) DeepInfraProvider {
     return DeepInfraProvider.init(allocator, settings);
 }
-
 
 // ============================================================================
 // Tests
@@ -466,3 +465,5 @@ test "DeepInfraProvider with empty model ID" {
     const model = provider.languageModel("");
     try std.testing.expectEqualStrings("", model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

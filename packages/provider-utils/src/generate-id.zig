@@ -1,5 +1,4 @@
 const std = @import("std");
-const safe_cast = @import("safe-cast.zig");
 
 /// Default alphabet for ID generation
 pub const default_alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -33,10 +32,7 @@ pub const IdGenerator = struct {
     pub fn init(config: IdGeneratorConfig) Self {
         // Get a random seed
         var seed: u64 = undefined;
-        std.posix.getrandom(std.mem.asBytes(&seed)) catch {
-            // Fallback to timestamp-based seed
-            seed = safe_cast.safeCast(u64, std.time.milliTimestamp()) catch 0;
-        };
+        std.Io.Threaded.global_single_threaded.io().random(std.mem.asBytes(&seed));
 
         return .{
             .config = config,

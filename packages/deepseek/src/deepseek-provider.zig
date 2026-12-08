@@ -120,7 +120,7 @@ pub const DeepSeekProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("DEEPSEEK_API_KEY");
+    return getenv("DEEPSEEK_API_KEY");
 }
 
 /// Caller owns the returned HashMap and must call deinit() when done.
@@ -154,7 +154,6 @@ pub fn createDeepSeekWithSettings(
     return DeepSeekProvider.init(allocator, settings);
 }
 
-
 test "DeepSeekProvider basic" {
     const allocator = std.testing.allocator;
 
@@ -173,3 +172,5 @@ test "DeepSeekProvider language model" {
     const model = provider.languageModel("deepseek-chat");
     try std.testing.expectEqualStrings("deepseek-chat", model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

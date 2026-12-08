@@ -130,12 +130,12 @@ pub const AnthropicProvider = struct {
 
 /// Get base URL from environment
 fn getBaseUrlFromEnv() ?[]const u8 {
-    return std.posix.getenv("ANTHROPIC_BASE_URL");
+    return getenv("ANTHROPIC_BASE_URL");
 }
 
 /// Get API key from environment
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("ANTHROPIC_API_KEY");
+    return getenv("ANTHROPIC_API_KEY");
 }
 
 /// Headers function for config
@@ -198,3 +198,5 @@ test "AnthropicProvider messages model" {
     const model = provider.messages("claude-sonnet-4-5");
     try std.testing.expectEqualStrings("claude-sonnet-4-5", model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

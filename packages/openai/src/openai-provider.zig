@@ -239,12 +239,12 @@ pub const OpenAIProvider = struct {
 
 /// Get base URL from environment
 fn getBaseUrlFromEnv() ?[]const u8 {
-    return std.posix.getenv("OPENAI_BASE_URL");
+    return getenv("OPENAI_BASE_URL");
 }
 
 /// Get API key from environment
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("OPENAI_API_KEY");
+    return getenv("OPENAI_API_KEY");
 }
 
 /// Headers function for config.
@@ -326,3 +326,5 @@ test "OpenAIProvider embedding model" {
     const model = provider.embeddingModel("text-embedding-3-small");
     try std.testing.expectEqualStrings("text-embedding-3-small", model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

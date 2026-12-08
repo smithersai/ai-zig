@@ -7,10 +7,8 @@ const std = @import("std");
 const ai = @import("ai");
 const openai = @import("openai");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     std.debug.print("Streaming Text Generation Example\n", .{});
     std.debug.print("==================================\n\n", .{});
@@ -94,7 +92,7 @@ pub fn main() !void {
     const simulated_text = "Code flows like water,\nBugs scatter in the moonlight,\nZig compiles at dawn.";
     for (simulated_text) |char| {
         std.debug.print("{c}", .{char});
-        std.Thread.sleep(20 * std.time.ns_per_ms); // 20ms delay per character
+        try init.io.sleep(.fromMilliseconds(20), .awake); // 20ms delay per character
     }
     std.debug.print("\n\n", .{});
 

@@ -213,7 +213,7 @@ pub fn streamObject(
     // For now, emit a placeholder finish event
     const finish_part = ObjectStreamPart{
         .finish = .{
-            .object = std.json.Value{ .object = std.json.ObjectMap.init(allocator) },
+            .object = std.json.Value{ .object = std.json.ObjectMap.empty },
             .usage = .{},
         },
     };
@@ -244,7 +244,7 @@ test "StreamObjectResult init and deinit" {
         .model = @constCast(&model),
         .prompt = "Generate a user",
         .schema = .{
-            .json_schema = std.json.Value{ .object = std.json.ObjectMap.init(allocator) },
+            .json_schema = std.json.Value{ .object = std.json.ObjectMap.empty },
         },
         .callbacks = callbacks,
     });

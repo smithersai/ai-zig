@@ -65,9 +65,9 @@ pub const SharedV3Warning = union(enum) {
 
     /// Get a human-readable description of the warning
     pub fn describe(self: SharedV3Warning, allocator: std.mem.Allocator) ![]const u8 {
-        var list = std.ArrayList(u8).empty;
-        errdefer list.deinit(allocator);
-        const writer = list.writer(allocator);
+        var list: std.Io.Writer.Allocating = .init(allocator);
+        defer list.deinit();
+        const writer = &list.writer;
 
         switch (self) {
             .unsupported => |w| {
@@ -87,7 +87,7 @@ pub const SharedV3Warning = union(enum) {
             },
         }
 
-        return list.toOwnedSlice(allocator);
+        return list.toOwnedSlice();
     }
 };
 

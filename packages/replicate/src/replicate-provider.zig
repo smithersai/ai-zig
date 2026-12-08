@@ -112,7 +112,7 @@ pub const ReplicateProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("REPLICATE_API_TOKEN");
+    return getenv("REPLICATE_API_TOKEN");
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
@@ -437,3 +437,5 @@ test "ReplicateImageModel - allocator is stored correctly" {
     // Verify allocator is the same instance
     try std.testing.expect(model.allocator.ptr == allocator.ptr);
 }
+
+const getenv = @import("provider").getenv;

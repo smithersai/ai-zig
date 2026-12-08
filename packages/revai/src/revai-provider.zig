@@ -54,85 +54,85 @@ pub const RevAITranscriptionModel = struct {
         media_url: []const u8,
         options: TranscriptionOptions,
     ) !std.json.Value {
-        var obj = std.json.ObjectMap.init(self.allocator);
+        var obj = std.json.ObjectMap.empty;
 
-        try obj.put("media_url", std.json.Value{ .string = media_url });
+        try obj.put(self.allocator, "media_url", std.json.Value{ .string = media_url });
 
         if (options.language) |l| {
-            try obj.put("language", std.json.Value{ .string = l });
+            try obj.put(self.allocator, "language", std.json.Value{ .string = l });
         }
         if (options.skip_diarization) |sd| {
-            try obj.put("skip_diarization", std.json.Value{ .bool = sd });
+            try obj.put(self.allocator, "skip_diarization", std.json.Value{ .bool = sd });
         }
         if (options.skip_punctuation) |sp| {
-            try obj.put("skip_punctuation", std.json.Value{ .bool = sp });
+            try obj.put(self.allocator, "skip_punctuation", std.json.Value{ .bool = sp });
         }
         if (options.remove_disfluencies) |rd| {
-            try obj.put("remove_disfluencies", std.json.Value{ .bool = rd });
+            try obj.put(self.allocator, "remove_disfluencies", std.json.Value{ .bool = rd });
         }
         if (options.filter_profanity) |fp| {
-            try obj.put("filter_profanity", std.json.Value{ .bool = fp });
+            try obj.put(self.allocator, "filter_profanity", std.json.Value{ .bool = fp });
         }
         if (options.speaker_channels_count) |scc| {
-            try obj.put("speaker_channels_count", std.json.Value{ .integer = try provider_utils.safeCast(i64, scc) });
+            try obj.put(self.allocator, "speaker_channels_count", std.json.Value{ .integer = try provider_utils.safeCast(i64, scc) });
         }
         if (options.custom_vocabularies) |cv| {
             var vocab_arr = std.json.Array.init(self.allocator);
             for (cv) |vocab| {
-                var vocab_obj = std.json.ObjectMap.init(self.allocator);
+                var vocab_obj = std.json.ObjectMap.empty;
                 var phrases_arr = std.json.Array.init(self.allocator);
                 for (vocab.phrases) |phrase| {
                     try phrases_arr.append(std.json.Value{ .string = phrase });
                 }
-                try vocab_obj.put("phrases", std.json.Value{ .array = phrases_arr });
+                try vocab_obj.put(self.allocator, "phrases", std.json.Value{ .array = phrases_arr });
                 try vocab_arr.append(std.json.Value{ .object = vocab_obj });
             }
-            try obj.put("custom_vocabularies", std.json.Value{ .array = vocab_arr });
+            try obj.put(self.allocator, "custom_vocabularies", std.json.Value{ .array = vocab_arr });
         }
         if (options.delete_after_seconds) |das| {
-            try obj.put("delete_after_seconds", std.json.Value{ .integer = try provider_utils.safeCast(i64, das) });
+            try obj.put(self.allocator, "delete_after_seconds", std.json.Value{ .integer = try provider_utils.safeCast(i64, das) });
         }
         if (options.metadata) |m| {
-            try obj.put("metadata", std.json.Value{ .string = m });
+            try obj.put(self.allocator, "metadata", std.json.Value{ .string = m });
         }
         if (options.callback_url) |cu| {
-            try obj.put("callback_url", std.json.Value{ .string = cu });
+            try obj.put(self.allocator, "callback_url", std.json.Value{ .string = cu });
         }
         if (options.verbatim) |v| {
-            try obj.put("verbatim", std.json.Value{ .bool = v });
+            try obj.put(self.allocator, "verbatim", std.json.Value{ .bool = v });
         }
         if (options.rush) |r| {
-            try obj.put("rush", std.json.Value{ .bool = r });
+            try obj.put(self.allocator, "rush", std.json.Value{ .bool = r });
         }
         if (options.segments) |s| {
-            try obj.put("segments", std.json.Value{ .bool = s });
+            try obj.put(self.allocator, "segments", std.json.Value{ .bool = s });
         }
         if (options.emotion) |e| {
-            try obj.put("emotion", std.json.Value{ .bool = e });
+            try obj.put(self.allocator, "emotion", std.json.Value{ .bool = e });
         }
         if (options.summarization) |sum| {
-            var sum_obj = std.json.ObjectMap.init(self.allocator);
-            if (sum.@"type") |t| {
-                try sum_obj.put("type", std.json.Value{ .string = t });
+            var sum_obj = std.json.ObjectMap.empty;
+            if (sum.type) |t| {
+                try sum_obj.put(self.allocator, "type", std.json.Value{ .string = t });
             }
             if (sum.model) |m| {
-                try sum_obj.put("model", std.json.Value{ .string = m });
+                try sum_obj.put(self.allocator, "model", std.json.Value{ .string = m });
             }
             if (sum.prompt) |p| {
-                try sum_obj.put("prompt", std.json.Value{ .string = p });
+                try sum_obj.put(self.allocator, "prompt", std.json.Value{ .string = p });
             }
-            try obj.put("summarization", std.json.Value{ .object = sum_obj });
+            try obj.put(self.allocator, "summarization", std.json.Value{ .object = sum_obj });
         }
         if (options.translation) |tr| {
-            var tr_obj = std.json.ObjectMap.init(self.allocator);
+            var tr_obj = std.json.ObjectMap.empty;
             if (tr.target_languages) |tl| {
                 var lang_arr = std.json.Array.init(self.allocator);
                 for (tl) |lang| {
                     try lang_arr.append(std.json.Value{ .string = lang });
                 }
-                try tr_obj.put("target_languages", std.json.Value{ .array = lang_arr });
+                try tr_obj.put(self.allocator, "target_languages", std.json.Value{ .array = lang_arr });
             }
-            try obj.put("translation", std.json.Value{ .object = tr_obj });
+            try obj.put(self.allocator, "translation", std.json.Value{ .object = tr_obj });
         }
 
         return std.json.Value{ .object = obj };
@@ -144,7 +144,7 @@ pub const CustomVocabulary = struct {
 };
 
 pub const SummarizationConfig = struct {
-    @"type": ?[]const u8 = null, // "bullets", "paragraph"
+    type: ?[]const u8 = null, // "bullets", "paragraph"
     model: ?[]const u8 = null,
     prompt: ?[]const u8 = null,
 };
@@ -248,7 +248,7 @@ pub const RevAIProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("REVAI_API_KEY");
+    return getenv("REVAI_API_KEY");
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
@@ -353,7 +353,7 @@ test "TranscriptionOptions default values" {
 
 test "SummarizationConfig default values" {
     const config = SummarizationConfig{};
-    try std.testing.expect(config.@"type" == null);
+    try std.testing.expect(config.type == null);
     try std.testing.expect(config.model == null);
     try std.testing.expect(config.prompt == null);
 }
@@ -375,7 +375,7 @@ test "RevAITranscriptionModel buildRequestBody with media_url only" {
 
     const options = TranscriptionOptions{};
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqualStrings("https://example.com/audio.mp3", body.object.get("media_url").?.string);
     try std.testing.expect(body.object.get("language") == null);
@@ -397,7 +397,7 @@ test "RevAITranscriptionModel buildRequestBody with language" {
         .language = "en",
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqualStrings("en", body.object.get("language").?.string);
 }
@@ -419,7 +419,7 @@ test "RevAITranscriptionModel buildRequestBody with processing options" {
         .filter_profanity = true,
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(false, body.object.get("skip_diarization").?.bool);
     try std.testing.expectEqual(false, body.object.get("skip_punctuation").?.bool);
@@ -441,7 +441,7 @@ test "RevAITranscriptionModel buildRequestBody with speaker_channels_count" {
         .speaker_channels_count = 2,
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(@as(i64, 2), body.object.get("speaker_channels_count").?.integer);
 }
@@ -469,10 +469,10 @@ test "RevAITranscriptionModel buildRequestBody with custom_vocabularies" {
         var cv_arr = body.object.get("custom_vocabularies").?.array;
         for (cv_arr.items) |*item| {
             item.object.get("phrases").?.array.deinit();
-            item.object.deinit();
+            item.object.deinit(allocator);
         }
         cv_arr.deinit();
-        body.object.deinit();
+        body.object.deinit(allocator);
     }
 
     const cv_arr = body.object.get("custom_vocabularies").?.array;
@@ -506,7 +506,7 @@ test "RevAITranscriptionModel buildRequestBody with metadata and callback" {
         .delete_after_seconds = 3600,
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqualStrings("job-123", body.object.get("metadata").?.string);
     try std.testing.expectEqualStrings("https://example.com/callback", body.object.get("callback_url").?.string);
@@ -530,7 +530,7 @@ test "RevAITranscriptionModel buildRequestBody with human transcription options"
         .emotion = true,
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(true, body.object.get("verbatim").?.bool);
     try std.testing.expectEqual(true, body.object.get("rush").?.bool);
@@ -550,15 +550,15 @@ test "RevAITranscriptionModel buildRequestBody with summarization" {
 
     const options = TranscriptionOptions{
         .summarization = .{
-            .@"type" = "bullets",
+            .type = "bullets",
             .model = "standard",
             .prompt = "Summarize the key points",
         },
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
     defer {
-        body.object.getPtr("summarization").?.object.deinit();
-        body.object.deinit();
+        body.object.getPtr("summarization").?.object.deinit(allocator);
+        body.object.deinit(allocator);
     }
 
     const sum_obj = body.object.get("summarization").?.object;
@@ -586,8 +586,8 @@ test "RevAITranscriptionModel buildRequestBody with translation" {
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
     defer {
         body.object.getPtr("translation").?.object.getPtr("target_languages").?.array.deinit();
-        body.object.getPtr("translation").?.object.deinit();
-        body.object.deinit();
+        body.object.getPtr("translation").?.object.deinit(allocator);
+        body.object.deinit(allocator);
     }
 
     const tr_obj = body.object.get("translation").?.object;
@@ -610,13 +610,13 @@ test "RevAITranscriptionModel buildRequestBody with partial summarization config
 
     const options = TranscriptionOptions{
         .summarization = .{
-            .@"type" = "paragraph",
+            .type = "paragraph",
         },
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
     defer {
-        body.object.getPtr("summarization").?.object.deinit();
-        body.object.deinit();
+        body.object.getPtr("summarization").?.object.deinit(allocator);
+        body.object.deinit(allocator);
     }
 
     const sum_obj = body.object.get("summarization").?.object;
@@ -636,3 +636,5 @@ test "RevAITranscriptionModel model with custom base_url" {
     try std.testing.expectEqualStrings("https://custom.rev.ai", model.base_url);
     try std.testing.expectEqualStrings("machine_v2", model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

@@ -148,7 +148,7 @@ pub const GroqProvider = struct {
 
 /// Get API key from environment
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("GROQ_API_KEY");
+    return getenv("GROQ_API_KEY");
 }
 
 /// Headers function for config
@@ -339,3 +339,5 @@ test "GroqProvider multiple models can be created from same provider" {
     try std.testing.expectEqualStrings("llama-3.1-8b-instant", model2.getModelId());
     try std.testing.expectEqualStrings("whisper-large-v3", model3.getModelId());
 }
+
+const getenv = @import("provider").getenv;

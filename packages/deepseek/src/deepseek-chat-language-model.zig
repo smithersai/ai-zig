@@ -124,23 +124,23 @@ pub const DeepSeekChatLanguageModel = struct {
         allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
     ) !std.json.Value {
-        var body = std.json.ObjectMap.init(allocator);
+        var body = std.json.ObjectMap.empty;
 
-        try body.put("model", .{ .string = self.model_id });
+        try body.put(allocator, "model", .{ .string = self.model_id });
 
         var messages = std.json.Array.init(allocator);
 
         for (call_options.prompt) |msg| {
             switch (msg.role) {
                 .system => {
-                    var message = std.json.ObjectMap.init(allocator);
-                    try message.put("role", .{ .string = "system" });
-                    try message.put("content", .{ .string = msg.content.system });
+                    var message = std.json.ObjectMap.empty;
+                    try message.put(allocator, "role", .{ .string = "system" });
+                    try message.put(allocator, "content", .{ .string = msg.content.system });
                     try messages.append(.{ .object = message });
                 },
                 .user => {
-                    var message = std.json.ObjectMap.init(allocator);
-                    try message.put("role", .{ .string = "user" });
+                    var message = std.json.ObjectMap.empty;
+                    try message.put(allocator, "role", .{ .string = "user" });
 
                     var text_parts = std.ArrayList([]const u8).empty;
                     for (msg.content.user) |part| {
@@ -150,13 +150,13 @@ pub const DeepSeekChatLanguageModel = struct {
                         }
                     }
                     const joined = try std.mem.join(allocator, "", text_parts.items);
-                    try message.put("content", .{ .string = joined });
+                    try message.put(allocator, "content", .{ .string = joined });
 
                     try messages.append(.{ .object = message });
                 },
                 .assistant => {
-                    var message = std.json.ObjectMap.init(allocator);
-                    try message.put("role", .{ .string = "assistant" });
+                    var message = std.json.ObjectMap.empty;
+                    try message.put(allocator, "role", .{ .string = "assistant" });
 
                     var text_content = std.ArrayList([]const u8).empty;
                     var tool_calls = std.json.Array.init(allocator);
@@ -165,14 +165,14 @@ pub const DeepSeekChatLanguageModel = struct {
                         switch (part) {
                             .text => |t| try text_content.append(allocator, t.text),
                             .tool_call => |tc| {
-                                var tool_call = std.json.ObjectMap.init(allocator);
-                                try tool_call.put("id", .{ .string = tc.tool_call_id });
-                                try tool_call.put("type", .{ .string = "function" });
+                                var tool_call = std.json.ObjectMap.empty;
+                                try tool_call.put(allocator, "id", .{ .string = tc.tool_call_id });
+                                try tool_call.put(allocator, "type", .{ .string = "function" });
 
-                                var func = std.json.ObjectMap.init(allocator);
-                                try func.put("name", .{ .string = tc.tool_name });
-                                try func.put("arguments", .{ .string = tc.input });
-                                try tool_call.put("function", .{ .object = func });
+                                var func = std.json.ObjectMap.empty;
+                                try func.put(allocator, "name", .{ .string = tc.tool_name });
+                                try func.put(allocator, "arguments", .{ .string = tc.input });
+                                try tool_call.put(allocator, "function", .{ .object = func });
 
                                 try tool_calls.append(.{ .object = tool_call });
                             },
@@ -182,19 +182,19 @@ pub const DeepSeekChatLanguageModel = struct {
 
                     if (text_content.items.len > 0) {
                         const joined = try std.mem.join(allocator, "", text_content.items);
-                        try message.put("content", .{ .string = joined });
+                        try message.put(allocator, "content", .{ .string = joined });
                     }
                     if (tool_calls.items.len > 0) {
-                        try message.put("tool_calls", .{ .array = tool_calls });
+                        try message.put(allocator, "tool_calls", .{ .array = tool_calls });
                     }
 
                     try messages.append(.{ .object = message });
                 },
                 .tool => {
                     for (msg.content.tool) |part| {
-                        var message = std.json.ObjectMap.init(allocator);
-                        try message.put("role", .{ .string = "tool" });
-                        try message.put("tool_call_id", .{ .string = part.tool_call_id });
+                        var message = std.json.ObjectMap.empty;
+                        try message.put(allocator, "role", .{ .string = "tool" });
+                        try message.put(allocator, "tool_call_id", .{ .string = part.tool_call_id });
 
                         const output_text = switch (part.output) {
                             .text => |t| t.value,
@@ -204,7 +204,7 @@ pub const DeepSeekChatLanguageModel = struct {
                             .execution_denied => |d| d.reason orelse "Execution denied",
                             .content => "Content output not yet supported",
                         };
-                        try message.put("content", .{ .string = output_text });
+                        try message.put(allocator, "content", .{ .string = output_text });
 
                         try messages.append(.{ .object = message });
                     }
@@ -212,16 +212,16 @@ pub const DeepSeekChatLanguageModel = struct {
             }
         }
 
-        try body.put("messages", .{ .array = messages });
+        try body.put(allocator, "messages", .{ .array = messages });
 
         if (call_options.max_output_tokens) |max_tokens| {
-            try body.put("max_tokens", .{ .integer = try provider_utils.safeCast(i64, max_tokens) });
+            try body.put(allocator, "max_tokens", .{ .integer = try provider_utils.safeCast(i64, max_tokens) });
         }
         if (call_options.temperature) |temp| {
-            try body.put("temperature", .{ .float = temp });
+            try body.put(allocator, "temperature", .{ .float = temp });
         }
         if (call_options.top_p) |top_p| {
-            try body.put("top_p", .{ .float = top_p });
+            try body.put(allocator, "top_p", .{ .float = top_p });
         }
 
         if (call_options.stop_sequences) |stops| {
@@ -229,7 +229,7 @@ pub const DeepSeekChatLanguageModel = struct {
             for (stops) |stop| {
                 try stops_array.append(.{ .string = stop });
             }
-            try body.put("stop", .{ .array = stops_array });
+            try body.put(allocator, "stop", .{ .array = stops_array });
         }
 
         if (call_options.tools) |tools| {
@@ -237,23 +237,23 @@ pub const DeepSeekChatLanguageModel = struct {
             for (tools) |tool| {
                 switch (tool) {
                     .function => |func| {
-                        var tool_obj = std.json.ObjectMap.init(allocator);
-                        try tool_obj.put("type", .{ .string = "function" });
+                        var tool_obj = std.json.ObjectMap.empty;
+                        try tool_obj.put(allocator, "type", .{ .string = "function" });
 
-                        var func_obj = std.json.ObjectMap.init(allocator);
-                        try func_obj.put("name", .{ .string = func.name });
+                        var func_obj = std.json.ObjectMap.empty;
+                        try func_obj.put(allocator, "name", .{ .string = func.name });
                         if (func.description) |desc| {
-                            try func_obj.put("description", .{ .string = desc });
+                            try func_obj.put(allocator, "description", .{ .string = desc });
                         }
-                        try func_obj.put("parameters", func.input_schema);
+                        try func_obj.put(allocator, "parameters", func.input_schema);
 
-                        try tool_obj.put("function", .{ .object = func_obj });
+                        try tool_obj.put(allocator, "function", .{ .object = func_obj });
                         try tools_array.append(.{ .object = tool_obj });
                     },
                     else => {},
                 }
             }
-            try body.put("tools", .{ .array = tools_array });
+            try body.put(allocator, "tools", .{ .array = tools_array });
         }
 
         return .{ .object = body };

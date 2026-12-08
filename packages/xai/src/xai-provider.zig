@@ -96,7 +96,7 @@ pub const XaiProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("XAI_API_KEY");
+    return getenv("XAI_API_KEY");
 }
 
 /// Caller owns the returned HashMap and must call deinit() when done.
@@ -128,7 +128,6 @@ pub fn createXaiWithSettings(
 ) XaiProvider {
     return XaiProvider.init(allocator, settings);
 }
-
 
 // ============================================================================
 // Unit Tests
@@ -490,3 +489,5 @@ test "XaiProvider vtable is correctly initialized" {
     try std.testing.expect(@intFromPtr(vtable.imageModel) != 0);
     // speechModel and transcriptionModel are optional
 }
+
+const getenv = @import("provider").getenv;

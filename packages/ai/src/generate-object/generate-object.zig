@@ -137,8 +137,8 @@ pub fn generateObject(
     }
 
     // Build system prompt with schema instructions
-    var system_parts = std.ArrayList(u8).empty;
-    const writer = system_parts.writer(arena_allocator);
+    var system_parts: std.Io.Writer.Allocating = .init(arena_allocator);
+    const writer = &system_parts.writer;
 
     if (options.system) |sys| {
         writer.writeAll(sys) catch return GenerateObjectError.OutOfMemory;
@@ -155,7 +155,7 @@ pub fn generateObject(
     var prompt_msgs = std.ArrayList(provider_types.LanguageModelV3Message).empty;
 
     // Add system message with schema instructions
-    prompt_msgs.append(arena_allocator, provider_types.language_model.systemMessage(system_parts.items)) catch return GenerateObjectError.OutOfMemory;
+    prompt_msgs.append(arena_allocator, provider_types.language_model.systemMessage(system_parts.written())) catch return GenerateObjectError.OutOfMemory;
 
     // Add user message
     if (options.prompt) |prompt| {
@@ -303,7 +303,7 @@ test "GenerateObjectOptions default values" {
         .model = @constCast(&model),
         .prompt = "Generate a user",
         .schema = .{
-            .json_schema = std.json.Value{ .object = std.json.ObjectMap.init(std.testing.allocator) },
+            .json_schema = std.json.Value{ .object = std.json.ObjectMap.empty },
         },
     };
     try std.testing.expect(options.mode == .auto);
@@ -376,7 +376,7 @@ test "generateObject returns valid JSON object from mock model" {
         .model = &model,
         .prompt = "Generate a person",
         .schema = .{
-            .json_schema = std.json.Value{ .object = std.json.ObjectMap.init(std.testing.allocator) },
+            .json_schema = std.json.Value{ .object = std.json.ObjectMap.empty },
         },
     });
     defer result.deinit();

@@ -7,10 +7,8 @@ const std = @import("std");
 const ai = @import("ai");
 const openai = @import("openai");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     std.debug.print("Tool Calling Example\n", .{});
     std.debug.print("====================\n\n", .{});
@@ -80,9 +78,9 @@ pub fn main() !void {
     std.debug.print("------------------------------\n", .{});
 
     // Simulate a tool call from the model
-    var input_obj = std.json.ObjectMap.init(allocator);
-    try input_obj.put("location", std.json.Value{ .string = "San Francisco, CA" });
-    try input_obj.put("unit", std.json.Value{ .string = "fahrenheit" });
+    var input_obj = std.json.ObjectMap.empty;
+    try input_obj.put(allocator, "location", std.json.Value{ .string = "San Francisco, CA" });
+    try input_obj.put(allocator, "unit", std.json.Value{ .string = "fahrenheit" });
     const input = std.json.Value{ .object = input_obj };
 
     std.debug.print("Simulating tool call: get_weather({{location: 'San Francisco, CA', unit: 'fahrenheit'}})\n", .{});
@@ -119,57 +117,57 @@ pub fn main() !void {
 
 /// Create the weather tool parameter schema
 fn createWeatherSchema(allocator: std.mem.Allocator) !std.json.Value {
-    var schema = std.json.ObjectMap.init(allocator);
+    var schema = std.json.ObjectMap.empty;
 
-    try schema.put("type", std.json.Value{ .string = "object" });
+    try schema.put(allocator, "type", std.json.Value{ .string = "object" });
 
-    var properties = std.json.ObjectMap.init(allocator);
+    var properties = std.json.ObjectMap.empty;
 
     // Location property
-    var location = std.json.ObjectMap.init(allocator);
-    try location.put("type", std.json.Value{ .string = "string" });
-    try location.put("description", std.json.Value{ .string = "The city and state, e.g. San Francisco, CA" });
-    try properties.put("location", std.json.Value{ .object = location });
+    var location = std.json.ObjectMap.empty;
+    try location.put(allocator, "type", std.json.Value{ .string = "string" });
+    try location.put(allocator, "description", std.json.Value{ .string = "The city and state, e.g. San Francisco, CA" });
+    try properties.put(allocator, "location", std.json.Value{ .object = location });
 
     // Unit property
-    var unit = std.json.ObjectMap.init(allocator);
-    try unit.put("type", std.json.Value{ .string = "string" });
-    try unit.put("description", std.json.Value{ .string = "Temperature unit: celsius or fahrenheit" });
+    var unit = std.json.ObjectMap.empty;
+    try unit.put(allocator, "type", std.json.Value{ .string = "string" });
+    try unit.put(allocator, "description", std.json.Value{ .string = "Temperature unit: celsius or fahrenheit" });
     var unit_enum = std.json.Array.init(allocator);
     try unit_enum.append(std.json.Value{ .string = "celsius" });
     try unit_enum.append(std.json.Value{ .string = "fahrenheit" });
-    try unit.put("enum", std.json.Value{ .array = unit_enum });
-    try properties.put("unit", std.json.Value{ .object = unit });
+    try unit.put(allocator, "enum", std.json.Value{ .array = unit_enum });
+    try properties.put(allocator, "unit", std.json.Value{ .object = unit });
 
-    try schema.put("properties", std.json.Value{ .object = properties });
+    try schema.put(allocator, "properties", std.json.Value{ .object = properties });
 
     // Required fields
     var required = std.json.Array.init(allocator);
     try required.append(std.json.Value{ .string = "location" });
-    try schema.put("required", std.json.Value{ .array = required });
+    try schema.put(allocator, "required", std.json.Value{ .array = required });
 
     return std.json.Value{ .object = schema };
 }
 
 /// Create the calculator tool parameter schema
 fn createCalculatorSchema(allocator: std.mem.Allocator) !std.json.Value {
-    var schema = std.json.ObjectMap.init(allocator);
+    var schema = std.json.ObjectMap.empty;
 
-    try schema.put("type", std.json.Value{ .string = "object" });
+    try schema.put(allocator, "type", std.json.Value{ .string = "object" });
 
-    var properties = std.json.ObjectMap.init(allocator);
+    var properties = std.json.ObjectMap.empty;
 
     // Expression property
-    var expression = std.json.ObjectMap.init(allocator);
-    try expression.put("type", std.json.Value{ .string = "string" });
-    try expression.put("description", std.json.Value{ .string = "The mathematical expression to evaluate, e.g. '2 + 2'" });
-    try properties.put("expression", std.json.Value{ .object = expression });
+    var expression = std.json.ObjectMap.empty;
+    try expression.put(allocator, "type", std.json.Value{ .string = "string" });
+    try expression.put(allocator, "description", std.json.Value{ .string = "The mathematical expression to evaluate, e.g. '2 + 2'" });
+    try properties.put(allocator, "expression", std.json.Value{ .object = expression });
 
-    try schema.put("properties", std.json.Value{ .object = properties });
+    try schema.put(allocator, "properties", std.json.Value{ .object = properties });
 
     var required = std.json.Array.init(allocator);
     try required.append(std.json.Value{ .string = "expression" });
-    try schema.put("required", std.json.Value{ .array = required });
+    try schema.put(allocator, "required", std.json.Value{ .array = required });
 
     return std.json.Value{ .object = schema };
 }
@@ -187,12 +185,12 @@ fn getWeather(input: std.json.Value, context: ai.ToolExecutionContext) anyerror!
     const unit_symbol: []const u8 = if (std.mem.eql(u8, unit, "celsius")) "C" else "F";
 
     // Create result
-    var result = std.json.ObjectMap.init(std.heap.page_allocator);
-    try result.put("location", std.json.Value{ .string = location });
-    try result.put("temperature", std.json.Value{ .integer = temp });
-    try result.put("unit", std.json.Value{ .string = unit_symbol });
-    try result.put("conditions", std.json.Value{ .string = "Sunny" });
-    try result.put("humidity", std.json.Value{ .integer = 65 });
+    var result = std.json.ObjectMap.empty;
+    try result.put(std.heap.page_allocator, "location", std.json.Value{ .string = location });
+    try result.put(std.heap.page_allocator, "temperature", std.json.Value{ .integer = temp });
+    try result.put(std.heap.page_allocator, "unit", std.json.Value{ .string = unit_symbol });
+    try result.put(std.heap.page_allocator, "conditions", std.json.Value{ .string = "Sunny" });
+    try result.put(std.heap.page_allocator, "humidity", std.json.Value{ .integer = 65 });
 
     return .{ .success = std.json.Value{ .object = result } };
 }
@@ -207,9 +205,9 @@ fn calculate(input: std.json.Value, context: ai.ToolExecutionContext) anyerror!a
     // This is just a placeholder that handles simple cases
     const result_value: f64 = 42.0; // Placeholder result
 
-    var result = std.json.ObjectMap.init(std.heap.page_allocator);
-    try result.put("expression", std.json.Value{ .string = expression });
-    try result.put("result", std.json.Value{ .float = result_value });
+    var result = std.json.ObjectMap.empty;
+    try result.put(std.heap.page_allocator, "expression", std.json.Value{ .string = expression });
+    try result.put(std.heap.page_allocator, "result", std.json.Value{ .float = result_value });
 
     return .{ .success = std.json.Value{ .object = result } };
 }

@@ -92,14 +92,14 @@ pub const GoogleVertexImageModel = struct {
         };
 
         // Build request body
-        var body = std.json.ObjectMap.init(request_allocator);
+        var body = std.json.ObjectMap.empty;
 
         if (is_edit_mode) {
             // Build edit request with reference images
             var instances = std.json.Array.init(request_allocator);
-            var instance = std.json.ObjectMap.init(request_allocator);
+            var instance = std.json.ObjectMap.empty;
 
-            instance.put("prompt", .{ .string = call_options.prompt }) catch |err| {
+            instance.put(request_allocator, "prompt", .{ .string = call_options.prompt }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -108,8 +108,8 @@ pub const GoogleVertexImageModel = struct {
             var reference_images = std.json.Array.init(request_allocator);
             if (call_options.files) |files| {
                 for (files, 0..) |file, i| {
-                    var ref = std.json.ObjectMap.init(request_allocator);
-                    ref.put("referenceType", .{ .string = "REFERENCE_TYPE_RAW" }) catch |err| {
+                    var ref = std.json.ObjectMap.empty;
+                    ref.put(request_allocator, "referenceType", .{ .string = "REFERENCE_TYPE_RAW" }) catch |err| {
                         callback(callback_context, .{ .failure = err });
                         return;
                     };
@@ -117,18 +117,18 @@ pub const GoogleVertexImageModel = struct {
                         callback(callback_context, .{ .failure = err });
                         return;
                     };
-                    ref.put("referenceId", .{ .integer = ref_id }) catch |err| {
+                    ref.put(request_allocator, "referenceId", .{ .integer = ref_id }) catch |err| {
                         callback(callback_context, .{ .failure = err });
                         return;
                     };
 
                     // Add reference image data
-                    var ref_image = std.json.ObjectMap.init(request_allocator);
-                    ref_image.put("bytesBase64Encoded", .{ .string = file.data }) catch |err| {
+                    var ref_image = std.json.ObjectMap.empty;
+                    ref_image.put(request_allocator, "bytesBase64Encoded", .{ .string = file.data }) catch |err| {
                         callback(callback_context, .{ .failure = err });
                         return;
                     };
-                    ref.put("referenceImage", .{ .object = ref_image }) catch |err| {
+                    ref.put(request_allocator, "referenceImage", .{ .object = ref_image }) catch |err| {
                         callback(callback_context, .{ .failure = err });
                         return;
                     };
@@ -142,8 +142,8 @@ pub const GoogleVertexImageModel = struct {
 
             // Add mask if provided
             if (call_options.mask) |mask| {
-                var ref = std.json.ObjectMap.init(request_allocator);
-                ref.put("referenceType", .{ .string = "REFERENCE_TYPE_MASK" }) catch |err| {
+                var ref = std.json.ObjectMap.empty;
+                ref.put(request_allocator, "referenceType", .{ .string = "REFERENCE_TYPE_MASK" }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
@@ -153,33 +153,33 @@ pub const GoogleVertexImageModel = struct {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
-                ref.put("referenceId", .{ .integer = mask_ref_id }) catch |err| {
+                ref.put(request_allocator, "referenceId", .{ .integer = mask_ref_id }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
 
-                var ref_image = std.json.ObjectMap.init(request_allocator);
-                ref_image.put("bytesBase64Encoded", .{ .string = mask.data }) catch |err| {
+                var ref_image = std.json.ObjectMap.empty;
+                ref_image.put(request_allocator, "bytesBase64Encoded", .{ .string = mask.data }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
-                ref.put("referenceImage", .{ .object = ref_image }) catch |err| {
+                ref.put(request_allocator, "referenceImage", .{ .object = ref_image }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
 
                 // Add mask config
-                var mask_config = std.json.ObjectMap.init(request_allocator);
+                var mask_config = std.json.ObjectMap.empty;
                 if (provider_options) |opts| {
                     if (opts.edit) |edit| {
                         if (edit.mask_mode) |mm| {
-                            mask_config.put("maskMode", .{ .string = mm.toString() }) catch |err| {
+                            mask_config.put(request_allocator, "maskMode", .{ .string = mm.toString() }) catch |err| {
                                 callback(callback_context, .{ .failure = err });
                                 return;
                             };
                         }
                         if (edit.mask_dilation) |md| {
-                            mask_config.put("dilation", .{ .float = md }) catch |err| {
+                            mask_config.put(request_allocator, "dilation", .{ .float = md }) catch |err| {
                                 callback(callback_context, .{ .failure = err });
                                 return;
                             };
@@ -187,12 +187,12 @@ pub const GoogleVertexImageModel = struct {
                     }
                 }
                 if (mask_config.count() == 0) {
-                    mask_config.put("maskMode", .{ .string = "MASK_MODE_USER_PROVIDED" }) catch |err| {
+                    mask_config.put(request_allocator, "maskMode", .{ .string = "MASK_MODE_USER_PROVIDED" }) catch |err| {
                         callback(callback_context, .{ .failure = err });
                         return;
                     };
                 }
-                ref.put("maskImageConfig", .{ .object = mask_config }) catch |err| {
+                ref.put(request_allocator, "maskImageConfig", .{ .object = mask_config }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
@@ -203,7 +203,7 @@ pub const GoogleVertexImageModel = struct {
                 };
             }
 
-            instance.put("referenceImages", .{ .array = reference_images }) catch |err| {
+            instance.put(request_allocator, "referenceImages", .{ .array = reference_images }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -211,15 +211,15 @@ pub const GoogleVertexImageModel = struct {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
-            body.put("instances", .{ .array = instances }) catch |err| {
+            body.put(request_allocator, "instances", .{ .array = instances }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
         } else {
             // Standard generation request
             var instances = std.json.Array.init(request_allocator);
-            var instance = std.json.ObjectMap.init(request_allocator);
-            instance.put("prompt", .{ .string = call_options.prompt }) catch |err| {
+            var instance = std.json.ObjectMap.empty;
+            instance.put(request_allocator, "prompt", .{ .string = call_options.prompt }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -227,25 +227,25 @@ pub const GoogleVertexImageModel = struct {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
-            body.put("instances", .{ .array = instances }) catch |err| {
+            body.put(request_allocator, "instances", .{ .array = instances }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
         }
 
         // Build parameters
-        var parameters = std.json.ObjectMap.init(request_allocator);
+        var parameters = std.json.ObjectMap.empty;
         const sample_count = provider_utils.safeCast(i64, call_options.n orelse 1) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
-        parameters.put("sampleCount", .{ .integer = sample_count }) catch |err| {
+        parameters.put(request_allocator, "sampleCount", .{ .integer = sample_count }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
 
         if (call_options.aspect_ratio) |ar| {
-            parameters.put("aspectRatio", .{ .string = ar }) catch |err| {
+            parameters.put(request_allocator, "aspectRatio", .{ .string = ar }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -256,7 +256,7 @@ pub const GoogleVertexImageModel = struct {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
-            parameters.put("seed", .{ .integer = seed_val }) catch |err| {
+            parameters.put(request_allocator, "seed", .{ .integer = seed_val }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -265,37 +265,37 @@ pub const GoogleVertexImageModel = struct {
         // Add provider options
         if (provider_options) |opts| {
             if (opts.negative_prompt) |np| {
-                parameters.put("negativePrompt", .{ .string = np }) catch |err| {
+                parameters.put(request_allocator, "negativePrompt", .{ .string = np }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
             }
             if (opts.person_generation) |pg| {
-                parameters.put("personGeneration", .{ .string = pg.toString() }) catch |err| {
+                parameters.put(request_allocator, "personGeneration", .{ .string = pg.toString() }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
             }
             if (opts.safety_setting) |ss| {
-                parameters.put("safetySetting", .{ .string = ss.toString() }) catch |err| {
+                parameters.put(request_allocator, "safetySetting", .{ .string = ss.toString() }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
             }
             if (opts.add_watermark) |aw| {
-                parameters.put("addWatermark", .{ .bool = aw }) catch |err| {
+                parameters.put(request_allocator, "addWatermark", .{ .bool = aw }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
             }
             if (opts.storage_uri) |su| {
-                parameters.put("storageUri", .{ .string = su }) catch |err| {
+                parameters.put(request_allocator, "storageUri", .{ .string = su }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
             }
             if (opts.sample_image_size) |sis| {
-                parameters.put("sampleImageSize", .{ .string = sis.toString() }) catch |err| {
+                parameters.put(request_allocator, "sampleImageSize", .{ .string = sis.toString() }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
@@ -303,22 +303,22 @@ pub const GoogleVertexImageModel = struct {
             if (is_edit_mode) {
                 if (opts.edit) |edit| {
                     if (edit.mode) |mode| {
-                        parameters.put("editMode", .{ .string = mode.toString() }) catch |err| {
+                        parameters.put(request_allocator, "editMode", .{ .string = mode.toString() }) catch |err| {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
                     }
                     if (edit.base_steps) |bs| {
-                        var edit_config = std.json.ObjectMap.init(request_allocator);
+                        var edit_config = std.json.ObjectMap.empty;
                         const bs_val = provider_utils.safeCast(i64, bs) catch |err| {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
-                        edit_config.put("baseSteps", .{ .integer = bs_val }) catch |err| {
+                        edit_config.put(request_allocator, "baseSteps", .{ .integer = bs_val }) catch |err| {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
-                        parameters.put("editConfig", .{ .object = edit_config }) catch |err| {
+                        parameters.put(request_allocator, "editConfig", .{ .object = edit_config }) catch |err| {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
@@ -327,7 +327,7 @@ pub const GoogleVertexImageModel = struct {
             }
         }
 
-        body.put("parameters", .{ .object = parameters }) catch |err| {
+        body.put(request_allocator, "parameters", .{ .object = parameters }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -347,8 +347,8 @@ pub const GoogleVertexImageModel = struct {
         };
 
         // Serialize request body
-        var body_buffer = std.ArrayList(u8).empty;
-        std.json.stringify(.{ .object = body }, .{}, body_buffer.writer(request_allocator)) catch |err| {
+        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
+        std.json.Stringify.value(.{ .object = body }, .{}, &body_buffer.writer) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -385,7 +385,7 @@ pub const GoogleVertexImageModel = struct {
                 .method = .POST,
                 .url = url,
                 .headers = header_list.items,
-                .body = body_buffer.items,
+                .body = body_buffer.written(),
             },
             request_allocator,
             struct {
@@ -442,7 +442,7 @@ pub const GoogleVertexImageModel = struct {
             .images = .{ .base64 = images_list.toOwnedSlice(result_allocator) catch &[_][]const u8{} },
             .warnings = warnings.toOwnedSlice(request_allocator) catch &[_]shared.SharedV3Warning{},
             .response = .{
-                .timestamp = std.time.milliTimestamp(),
+                .timestamp = @import("provider").wallMillis(),
                 .model_id = self.model_id,
             },
         };

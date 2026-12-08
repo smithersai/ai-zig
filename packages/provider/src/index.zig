@@ -92,3 +92,19 @@ pub const asProvider = provider.asProvider;
 test {
     std.testing.refAllDecls(@This());
 }
+
+/// Read a default environment setting for a provider constructor.
+/// The returned slice remains valid until the process changes the environment.
+pub fn getenv(name: [:0]const u8) ?[]const u8 {
+    return std.mem.span(std.c.getenv(name) orelse return null);
+}
+
+/// Current Unix time in milliseconds.
+pub fn wallMillis() i64 {
+    return @intCast(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds());
+}
+
+/// Current Unix time in seconds.
+pub fn wallSeconds() i64 {
+    return @intCast(std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds());
+}

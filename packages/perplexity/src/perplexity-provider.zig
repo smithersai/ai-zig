@@ -92,7 +92,7 @@ pub const PerplexityProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("PERPLEXITY_API_KEY");
+    return getenv("PERPLEXITY_API_KEY");
 }
 
 /// Caller owns the returned HashMap and must call deinit() when done.
@@ -124,7 +124,6 @@ pub fn createPerplexityWithSettings(
 ) PerplexityProvider {
     return PerplexityProvider.init(allocator, settings);
 }
-
 
 // ============================================================================
 // Unit Tests
@@ -440,7 +439,7 @@ test "PerplexityProvider edge case: very long model ID" {
     var provider = createPerplexity(allocator);
     defer provider.deinit();
 
-    const long_model_id = "a" ** 256;
+    const long_model_id = &@as([256]u8, @splat('a'));
     const model = provider.languageModel(long_model_id);
     try std.testing.expectEqualStrings(long_model_id, model.getModelId());
 }
@@ -464,3 +463,5 @@ test "PerplexityProvider edge case: special characters in model ID" {
         try std.testing.expectEqualStrings(model_id, model.getModelId());
     }
 }
+
+const getenv = @import("provider").getenv;

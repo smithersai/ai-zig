@@ -77,8 +77,8 @@ pub const MistralChatLanguageModel = struct {
         }
 
         // Serialize request body
-        var body_buffer = std.ArrayList(u8).empty;
-        std.json.stringify(request_body, .{}, body_buffer.writer(request_allocator)) catch |err| {
+        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
+        std.json.Stringify.value(request_body, .{}, &body_buffer.writer) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -123,7 +123,7 @@ pub const MistralChatLanguageModel = struct {
                 .method = .POST,
                 .url = url,
                 .headers = header_list.items,
-                .body = body_buffer.items,
+                .body = body_buffer.written(),
             },
             request_allocator,
             struct {
@@ -372,8 +372,8 @@ pub const MistralChatLanguageModel = struct {
         };
 
         // Serialize request body
-        var body_buffer = std.ArrayList(u8).empty;
-        std.json.stringify(request_body, .{}, body_buffer.writer(request_allocator)) catch |err| {
+        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
+        std.json.Stringify.value(request_body, .{}, &body_buffer.writer) catch |err| {
             callbacks.on_error(callbacks.ctx, err);
             arena.deinit();
             return;
@@ -416,7 +416,7 @@ pub const MistralChatLanguageModel = struct {
                 .method = .POST,
                 .url = url,
                 .headers = header_list.items,
-                .body = body_buffer.items,
+                .body = body_buffer.written(),
             },
             request_allocator,
             .{
@@ -449,10 +449,10 @@ pub const MistralChatLanguageModel = struct {
         allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
     ) !std.json.Value {
-        var body = std.json.ObjectMap.init(allocator);
+        var body = std.json.ObjectMap.empty;
 
         // Add model ID
-        try body.put("model", .{ .string = self.model_id });
+        try body.put(allocator, "model", .{ .string = self.model_id });
 
         // Build messages
         var messages = std.json.Array.init(allocator);
@@ -460,14 +460,14 @@ pub const MistralChatLanguageModel = struct {
         for (call_options.prompt) |msg| {
             switch (msg.role) {
                 .system => {
-                    var message = std.json.ObjectMap.init(allocator);
-                    try message.put("role", .{ .string = "system" });
-                    try message.put("content", .{ .string = msg.content.system });
+                    var message = std.json.ObjectMap.empty;
+                    try message.put(allocator, "role", .{ .string = "system" });
+                    try message.put(allocator, "content", .{ .string = msg.content.system });
                     try messages.append(.{ .object = message });
                 },
                 .user => {
-                    var message = std.json.ObjectMap.init(allocator);
-                    try message.put("role", .{ .string = "user" });
+                    var message = std.json.ObjectMap.empty;
+                    try message.put(allocator, "role", .{ .string = "user" });
 
                     // Check if we need array content (images, etc.)
                     var has_non_text = false;
@@ -486,18 +486,18 @@ pub const MistralChatLanguageModel = struct {
                         for (msg.content.user) |part| {
                             switch (part) {
                                 .text => |t| {
-                                    var text_obj = std.json.ObjectMap.init(allocator);
-                                    try text_obj.put("type", .{ .string = "text" });
-                                    try text_obj.put("text", .{ .string = t.text });
+                                    var text_obj = std.json.ObjectMap.empty;
+                                    try text_obj.put(allocator, "type", .{ .string = "text" });
+                                    try text_obj.put(allocator, "text", .{ .string = t.text });
                                     try content.append(.{ .object = text_obj });
                                 },
                                 .file => |f| {
                                     if (f.media_type) |mt| {
                                         if (std.mem.startsWith(u8, mt, "image/")) {
-                                            var image_obj = std.json.ObjectMap.init(allocator);
-                                            try image_obj.put("type", .{ .string = "image_url" });
+                                            var image_obj = std.json.ObjectMap.empty;
+                                            try image_obj.put(allocator, "type", .{ .string = "image_url" });
 
-                                            var url_obj = std.json.ObjectMap.init(allocator);
+                                            var url_obj = std.json.ObjectMap.empty;
                                             switch (f.data) {
                                                 .base64 => |data| {
                                                     const data_url = try std.fmt.allocPrint(
@@ -505,21 +505,21 @@ pub const MistralChatLanguageModel = struct {
                                                         "data:{s};base64,{s}",
                                                         .{ mt, data },
                                                     );
-                                                    try url_obj.put("url", .{ .string = data_url });
+                                                    try url_obj.put(allocator, "url", .{ .string = data_url });
                                                 },
                                                 .url => |url| {
-                                                    try url_obj.put("url", .{ .string = url });
+                                                    try url_obj.put(allocator, "url", .{ .string = url });
                                                 },
                                                 else => {},
                                             }
-                                            try image_obj.put("image_url", .{ .object = url_obj });
+                                            try image_obj.put(allocator, "image_url", .{ .object = url_obj });
                                             try content.append(.{ .object = image_obj });
                                         }
                                     }
                                 },
                             }
                         }
-                        try message.put("content", .{ .array = content });
+                        try message.put(allocator, "content", .{ .array = content });
                     } else {
                         // Simple text content
                         var text_parts = std.ArrayList([]const u8).empty;
@@ -530,14 +530,14 @@ pub const MistralChatLanguageModel = struct {
                             }
                         }
                         const joined = try std.mem.join(allocator, "", text_parts.items);
-                        try message.put("content", .{ .string = joined });
+                        try message.put(allocator, "content", .{ .string = joined });
                     }
 
                     try messages.append(.{ .object = message });
                 },
                 .assistant => {
-                    var message = std.json.ObjectMap.init(allocator);
-                    try message.put("role", .{ .string = "assistant" });
+                    var message = std.json.ObjectMap.empty;
+                    try message.put(allocator, "role", .{ .string = "assistant" });
 
                     var text_content = std.ArrayList([]const u8).empty;
                     var tool_calls = std.json.Array.init(allocator);
@@ -546,14 +546,14 @@ pub const MistralChatLanguageModel = struct {
                         switch (part) {
                             .text => |t| try text_content.append(allocator, t.text),
                             .tool_call => |tc| {
-                                var tool_call = std.json.ObjectMap.init(allocator);
-                                try tool_call.put("id", .{ .string = tc.tool_call_id });
-                                try tool_call.put("type", .{ .string = "function" });
+                                var tool_call = std.json.ObjectMap.empty;
+                                try tool_call.put(allocator, "id", .{ .string = tc.tool_call_id });
+                                try tool_call.put(allocator, "type", .{ .string = "function" });
 
-                                var func = std.json.ObjectMap.init(allocator);
-                                try func.put("name", .{ .string = tc.tool_name });
-                                try func.put("arguments", .{ .string = tc.input });
-                                try tool_call.put("function", .{ .object = func });
+                                var func = std.json.ObjectMap.empty;
+                                try func.put(allocator, "name", .{ .string = tc.tool_name });
+                                try func.put(allocator, "arguments", .{ .string = tc.input });
+                                try tool_call.put(allocator, "function", .{ .object = func });
 
                                 try tool_calls.append(.{ .object = tool_call });
                             },
@@ -563,19 +563,19 @@ pub const MistralChatLanguageModel = struct {
 
                     if (text_content.items.len > 0) {
                         const joined = try std.mem.join(allocator, "", text_content.items);
-                        try message.put("content", .{ .string = joined });
+                        try message.put(allocator, "content", .{ .string = joined });
                     }
                     if (tool_calls.items.len > 0) {
-                        try message.put("tool_calls", .{ .array = tool_calls });
+                        try message.put(allocator, "tool_calls", .{ .array = tool_calls });
                     }
 
                     try messages.append(.{ .object = message });
                 },
                 .tool => {
                     for (msg.content.tool) |part| {
-                        var message = std.json.ObjectMap.init(allocator);
-                        try message.put("role", .{ .string = "tool" });
-                        try message.put("tool_call_id", .{ .string = part.tool_call_id });
+                        var message = std.json.ObjectMap.empty;
+                        try message.put(allocator, "role", .{ .string = "tool" });
+                        try message.put(allocator, "tool_call_id", .{ .string = part.tool_call_id });
 
                         const output_text = switch (part.output) {
                             .text => |t| t.value,
@@ -585,7 +585,7 @@ pub const MistralChatLanguageModel = struct {
                             .execution_denied => |d| d.reason orelse "Execution denied",
                             .content => "Content output not yet supported",
                         };
-                        try message.put("content", .{ .string = output_text });
+                        try message.put(allocator, "content", .{ .string = output_text });
 
                         try messages.append(.{ .object = message });
                     }
@@ -593,20 +593,20 @@ pub const MistralChatLanguageModel = struct {
             }
         }
 
-        try body.put("messages", .{ .array = messages });
+        try body.put(allocator, "messages", .{ .array = messages });
 
         // Add inference config
         if (call_options.max_output_tokens) |max_tokens| {
-            try body.put("max_tokens", .{ .integer = try provider_utils.safeCast(i64, max_tokens) });
+            try body.put(allocator, "max_tokens", .{ .integer = try provider_utils.safeCast(i64, max_tokens) });
         }
         if (call_options.temperature) |temp| {
-            try body.put("temperature", .{ .float = temp });
+            try body.put(allocator, "temperature", .{ .float = temp });
         }
         if (call_options.top_p) |top_p| {
-            try body.put("top_p", .{ .float = top_p });
+            try body.put(allocator, "top_p", .{ .float = top_p });
         }
         if (call_options.seed) |seed| {
-            try body.put("random_seed", .{ .integer = try provider_utils.safeCast(i64, seed) });
+            try body.put(allocator, "random_seed", .{ .integer = try provider_utils.safeCast(i64, seed) });
         }
 
         // Add tools if present
@@ -614,10 +614,10 @@ pub const MistralChatLanguageModel = struct {
             const prepared = try prepare_tools.prepareTools(allocator, tools, call_options.tool_choice);
             if (prepared.tools) |t| {
                 const tools_json = try prepare_tools.serializeToolsToJson(allocator, t);
-                try body.put("tools", tools_json);
+                try body.put(allocator, "tools", tools_json);
             }
             if (prepared.tool_choice) |tc| {
-                try body.put("tool_choice", .{ .string = tc.toString() });
+                try body.put(allocator, "tool_choice", .{ .string = tc.toString() });
             }
         }
 

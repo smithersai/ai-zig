@@ -7,10 +7,8 @@ const std = @import("std");
 const ai = @import("ai");
 const openai = @import("openai");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     std.debug.print("Middleware Example\n", .{});
     std.debug.print("==================\n\n", .{});
@@ -232,7 +230,7 @@ pub fn main() !void {
     std.debug.print("      request: *ai.MiddlewareRequest,\n", .{});
     std.debug.print("      context: *ai.MiddlewareContext,\n", .{});
     std.debug.print("  ) anyerror!void {{\n", .{});
-    std.debug.print("      const timestamp = std.time.timestamp();\n", .{});
+    std.debug.print("      const timestamp = std.Io.Clock.real.now(io).toSeconds();\n", .{});
     std.debug.print("      \n", .{});
     std.debug.print("      // Initialize metadata if needed\n", .{});
     std.debug.print("      if (request.metadata == null) {{\n", .{});
@@ -252,7 +250,7 @@ pub fn main() !void {
     std.debug.print("\n", .{});
 
     // Demonstrate timestamp middleware
-    const current_timestamp = std.time.timestamp();
+    const current_timestamp = std.Io.Clock.real.now(init.io).toSeconds();
     std.debug.print("Example execution:\n", .{});
     std.debug.print("  Request metadata:\n", .{});
     std.debug.print("    timestamp: {d}\n", .{current_timestamp});

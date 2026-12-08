@@ -98,10 +98,10 @@ pub const JsonValue = union(enum) {
                 break :blk .{ .array = result };
             },
             .object => |obj| blk: {
-                var result = std.json.ObjectMap.init(allocator);
+                var result = std.json.ObjectMap.empty;
                 var iter = obj.iterator();
                 while (iter.next()) |entry| {
-                    try result.put(entry.key_ptr.*, try entry.value_ptr.toStdJson(allocator));
+                    try result.put(allocator, entry.key_ptr.*, try entry.value_ptr.toStdJson(allocator));
                 }
                 break :blk .{ .object = result };
             },
@@ -110,10 +110,10 @@ pub const JsonValue = union(enum) {
 
     /// Stringify the JSON value.
     pub fn stringify(self: Self, allocator: std.mem.Allocator) ![]const u8 {
-        var list = std.ArrayList(u8).empty;
-        errdefer list.deinit(allocator);
-        try self.stringifyTo(list.writer(allocator));
-        return list.toOwnedSlice(allocator);
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try self.stringifyTo(&out.writer);
+        return out.toOwnedSlice();
     }
 
     /// Write a JSON-escaped string (with surrounding quotes) to a writer.

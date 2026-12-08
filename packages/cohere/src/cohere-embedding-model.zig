@@ -94,8 +94,8 @@ pub const CohereEmbeddingModel = struct {
         };
 
         // Build request body
-        var body = std.json.ObjectMap.init(request_allocator);
-        body.put("model", .{ .string = self.model_id }) catch |err| {
+        var body = std.json.ObjectMap.empty;
+        body.put(request_allocator, "model", .{ .string = self.model_id }) catch |err| {
             callback(null, err, callback_context);
             return;
         };
@@ -107,20 +107,20 @@ pub const CohereEmbeddingModel = struct {
                 return;
             };
         }
-        body.put("texts", .{ .array = texts }) catch |err| {
+        body.put(request_allocator, "texts", .{ .array = texts }) catch |err| {
             callback(null, err, callback_context);
             return;
         };
 
         // Add input type
         if (self.options.input_type) |input_type| {
-            body.put("input_type", .{ .string = input_type.toString() }) catch |err| {
+            body.put(request_allocator, "input_type", .{ .string = input_type.toString() }) catch |err| {
                 callback(null, err, callback_context);
                 return;
             };
         } else {
             // Default to search_query
-            body.put("input_type", .{ .string = "search_query" }) catch |err| {
+            body.put(request_allocator, "input_type", .{ .string = "search_query" }) catch |err| {
                 callback(null, err, callback_context);
                 return;
             };
@@ -128,13 +128,13 @@ pub const CohereEmbeddingModel = struct {
 
         // Add truncation mode
         if (self.options.truncate) |truncate| {
-            body.put("truncate", .{ .string = truncate.toString() }) catch |err| {
+            body.put(request_allocator, "truncate", .{ .string = truncate.toString() }) catch |err| {
                 callback(null, err, callback_context);
                 return;
             };
         }
 
-        body.put("embedding_types", .{ .array = blk: {
+        body.put(request_allocator, "embedding_types", .{ .array = blk: {
             var arr = std.json.Array.init(request_allocator);
             arr.append(.{ .string = "float" }) catch |err| {
                 callback(null, err, callback_context);

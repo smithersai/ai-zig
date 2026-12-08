@@ -81,8 +81,9 @@ pub const DeepgramTranscriptionModel = struct {
         self: *const Self,
         options: TranscriptionOptions,
     ) ![]const u8 {
-        var params = std.ArrayList(u8).empty;
-        var writer = params.writer(self.allocator);
+        var params: std.Io.Writer.Allocating = .init(self.allocator);
+        defer params.deinit();
+        const writer = &params.writer;
 
         try writer.print("model={s}", .{self.model_id});
 
@@ -164,7 +165,7 @@ pub const DeepgramTranscriptionModel = struct {
             try writer.print("&intents={}", .{i});
         }
 
-        return params.toOwnedSlice(self.allocator);
+        return params.toOwnedSlice();
     }
 };
 
@@ -232,21 +233,21 @@ pub const DeepgramSpeechModel = struct {
         text: []const u8,
         options: SpeechOptions,
     ) !std.json.Value {
-        var obj = std.json.ObjectMap.init(self.allocator);
+        var obj = std.json.ObjectMap.empty;
 
-        try obj.put("text", std.json.Value{ .string = text });
+        try obj.put(self.allocator, "text", std.json.Value{ .string = text });
 
         if (options.encoding) |e| {
-            try obj.put("encoding", std.json.Value{ .string = e });
+            try obj.put(self.allocator, "encoding", std.json.Value{ .string = e });
         }
         if (options.container) |c| {
-            try obj.put("container", std.json.Value{ .string = c });
+            try obj.put(self.allocator, "container", std.json.Value{ .string = c });
         }
         if (options.sample_rate) |sr| {
-            try obj.put("sample_rate", std.json.Value{ .integer = try provider_utils.safeCast(i64, sr) });
+            try obj.put(self.allocator, "sample_rate", std.json.Value{ .integer = try provider_utils.safeCast(i64, sr) });
         }
         if (options.bit_rate) |br| {
-            try obj.put("bit_rate", std.json.Value{ .integer = try provider_utils.safeCast(i64, br) });
+            try obj.put(self.allocator, "bit_rate", std.json.Value{ .integer = try provider_utils.safeCast(i64, br) });
         }
 
         return std.json.Value{ .object = obj };
@@ -344,7 +345,7 @@ pub const DeepgramProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("DEEPGRAM_API_KEY");
+    return getenv("DEEPGRAM_API_KEY");
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
@@ -697,7 +698,7 @@ test "DeepgramSpeechModel buildRequestBody with text only" {
 
     const options = SpeechOptions{};
     var body = try model.buildRequestBody("Hello, world!", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(std.json.Value{ .string = "Hello, world!" }, body.object.get("text").?);
     try std.testing.expect(body.object.get("encoding") == null);
@@ -719,7 +720,7 @@ test "DeepgramSpeechModel buildRequestBody with encoding options" {
         .container = "mp3",
     };
     var body = try model.buildRequestBody("Test text", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(std.json.Value{ .string = "Test text" }, body.object.get("text").?);
     try std.testing.expectEqualStrings("mp3", body.object.get("encoding").?.string);
@@ -743,7 +744,7 @@ test "DeepgramSpeechModel buildRequestBody with sample and bit rate" {
         .bit_rate = 128000,
     };
     var body = try model.buildRequestBody("Quality test", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(@as(i64, 48000), body.object.get("sample_rate").?.integer);
     try std.testing.expectEqual(@as(i64, 128000), body.object.get("bit_rate").?.integer);
@@ -766,7 +767,7 @@ test "DeepgramSpeechModel buildRequestBody with all options" {
         .bit_rate = 64000,
     };
     var body = try model.buildRequestBody("Complete test", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(std.json.Value{ .string = "Complete test" }, body.object.get("text").?);
     try std.testing.expectEqualStrings("opus", body.object.get("encoding").?.string);
@@ -1018,7 +1019,7 @@ test "DeepgramSpeechModel empty text in buildRequestBody" {
 
     const options = SpeechOptions{};
     var body = try model.buildRequestBody("", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(std.json.Value{ .string = "" }, body.object.get("text").?);
 }
@@ -1059,8 +1060,10 @@ test "DeepgramSpeechModel buildRequestBody edge case: zero values" {
         .bit_rate = 0,
     };
     var body = try model.buildRequestBody("test", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(@as(i64, 0), body.object.get("sample_rate").?.integer);
     try std.testing.expectEqual(@as(i64, 0), body.object.get("bit_rate").?.integer);
 }
+
+const getenv = @import("provider").getenv;

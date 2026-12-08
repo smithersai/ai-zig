@@ -193,7 +193,7 @@ pub fn generateSpeech(
     // Convert provider audio to ai-level GeneratedAudio
     const audio_data = switch (gen_success.audio) {
         .binary => |data| data,
-        .base64 => |_| return GenerateSpeechError.ModelError, // TODO: decode base64
+        .base64 => return GenerateSpeechError.ModelError, // TODO: decode base64
     };
 
     return GenerateSpeechResult{

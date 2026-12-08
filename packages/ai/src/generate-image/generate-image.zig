@@ -211,7 +211,7 @@ pub fn generateImage(
     // Convert provider images to ai-level GeneratedImage
     const image_data = switch (gen_success.images) {
         .base64 => |base64_images| base64_images,
-        .binary => |_| return GenerateImageError.ModelError, // TODO: handle binary
+        .binary => return GenerateImageError.ModelError, // TODO: handle binary
     };
 
     const images = allocator.alloc(GeneratedImage, image_data.len) catch return GenerateImageError.OutOfMemory;

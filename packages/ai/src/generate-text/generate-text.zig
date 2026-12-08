@@ -428,7 +428,7 @@ pub fn generateText(
             .response = .{
                 .id = owned_id,
                 .model_id = owned_model_id,
-                .timestamp = std.time.timestamp(),
+                .timestamp = @import("provider").wallSeconds(),
             },
         };
 

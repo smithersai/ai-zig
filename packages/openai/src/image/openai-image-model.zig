@@ -83,7 +83,7 @@ pub const OpenAIImageModel = struct {
         result_allocator: std.mem.Allocator,
         call_options: im.ImageModelV3CallOptions,
     ) !im.ImageModelV3.GenerateSuccess {
-        const timestamp = std.time.milliTimestamp();
+        const timestamp = @import("provider").wallMillis();
         var warnings: std.ArrayList(shared.SharedV3Warning) = .empty;
 
         // Check for unsupported features
@@ -139,7 +139,11 @@ pub const OpenAIImageModel = struct {
         };
         var call_ctx = HttpCallCtx{};
 
-        try http_client.post(url, headers, body, request_allocator,
+        try http_client.post(
+            url,
+            headers,
+            body,
+            request_allocator,
             struct {
                 fn onResponse(ctx: ?*anyopaque, resp: provider_utils.HttpResponse) void {
                     const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));

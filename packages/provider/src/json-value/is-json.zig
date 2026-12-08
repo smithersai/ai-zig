@@ -111,9 +111,9 @@ test "isJsonValue with std.json.Value" {
     try std.testing.expect(isJsonValue(.{ .array = arr }));
 
     // Test object
-    var obj = std.json.ObjectMap.init(allocator);
-    defer obj.deinit();
-    try obj.put("key", .{ .bool = true });
+    var obj = std.json.ObjectMap.empty;
+    defer obj.deinit(allocator);
+    try obj.put(allocator, "key", .{ .bool = true });
     try std.testing.expect(isJsonValue(.{ .object = obj }));
 }
 
@@ -127,9 +127,9 @@ test "isJsonArray and isJsonObject" {
     try std.testing.expect(isJsonArray(.{ .array = arr }));
     try std.testing.expect(!isJsonArray(.{ .integer = 1 }));
 
-    var obj = std.json.ObjectMap.init(allocator);
-    defer obj.deinit();
-    try obj.put("key", .{ .bool = true });
+    var obj = std.json.ObjectMap.empty;
+    defer obj.deinit(allocator);
+    try obj.put(allocator, "key", .{ .bool = true });
 
     try std.testing.expect(isJsonObject(.{ .object = obj }));
     try std.testing.expect(!isJsonObject(.{ .integer = 1 }));

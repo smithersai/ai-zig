@@ -211,17 +211,17 @@ pub const GoogleVertexProvider = struct {
 
 /// Get API key from environment
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("GOOGLE_VERTEX_API_KEY");
+    return getenv("GOOGLE_VERTEX_API_KEY");
 }
 
 /// Get project from environment
 fn getProjectFromEnv() ?[]const u8 {
-    return std.posix.getenv("GOOGLE_VERTEX_PROJECT");
+    return getenv("GOOGLE_VERTEX_PROJECT");
 }
 
 /// Get location from environment
 fn getLocationFromEnv() ?[]const u8 {
-    return std.posix.getenv("GOOGLE_VERTEX_LOCATION");
+    return getenv("GOOGLE_VERTEX_LOCATION");
 }
 
 /// Build default base URL
@@ -267,7 +267,6 @@ pub fn createVertexWithSettings(
 ) GoogleVertexProvider {
     return GoogleVertexProvider.init(allocator, settings);
 }
-
 
 test "GoogleVertexProvider basic" {
     const allocator = std.testing.allocator;
@@ -319,3 +318,5 @@ test "GoogleVertexProvider image model" {
     const model = provider.imageModel("imagen-3.0-generate-001");
     try std.testing.expectEqualStrings("imagen-3.0-generate-001", model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

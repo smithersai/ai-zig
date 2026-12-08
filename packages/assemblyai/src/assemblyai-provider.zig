@@ -54,73 +54,73 @@ pub const AssemblyAITranscriptionModel = struct {
         audio_url: []const u8,
         options: TranscriptionOptions,
     ) !std.json.Value {
-        var obj = std.json.ObjectMap.init(self.allocator);
+        var obj = std.json.ObjectMap.empty;
 
-        try obj.put("audio_url", std.json.Value{ .string = audio_url });
+        try obj.put(self.allocator, "audio_url", std.json.Value{ .string = audio_url });
 
         if (options.language_code) |lc| {
-            try obj.put("language_code", std.json.Value{ .string = lc });
+            try obj.put(self.allocator, "language_code", std.json.Value{ .string = lc });
         }
         if (options.language_detection) |ld| {
-            try obj.put("language_detection", std.json.Value{ .bool = ld });
+            try obj.put(self.allocator, "language_detection", std.json.Value{ .bool = ld });
         }
         if (options.punctuate) |p| {
-            try obj.put("punctuate", std.json.Value{ .bool = p });
+            try obj.put(self.allocator, "punctuate", std.json.Value{ .bool = p });
         }
         if (options.format_text) |ft| {
-            try obj.put("format_text", std.json.Value{ .bool = ft });
+            try obj.put(self.allocator, "format_text", std.json.Value{ .bool = ft });
         }
         if (options.disfluencies) |d| {
-            try obj.put("disfluencies", std.json.Value{ .bool = d });
+            try obj.put(self.allocator, "disfluencies", std.json.Value{ .bool = d });
         }
         if (options.speaker_labels) |sl| {
-            try obj.put("speaker_labels", std.json.Value{ .bool = sl });
+            try obj.put(self.allocator, "speaker_labels", std.json.Value{ .bool = sl });
         }
         if (options.speakers_expected) |se| {
-            try obj.put("speakers_expected", std.json.Value{ .integer = try provider_utils.safeCast(i64, se) });
+            try obj.put(self.allocator, "speakers_expected", std.json.Value{ .integer = try provider_utils.safeCast(i64, se) });
         }
         if (options.word_boost) |wb| {
             var arr = std.json.Array.init(self.allocator);
             for (wb) |word| {
                 try arr.append(std.json.Value{ .string = word });
             }
-            try obj.put("word_boost", std.json.Value{ .array = arr });
+            try obj.put(self.allocator, "word_boost", std.json.Value{ .array = arr });
         }
         if (options.boost_param) |bp| {
-            try obj.put("boost_param", std.json.Value{ .string = bp });
+            try obj.put(self.allocator, "boost_param", std.json.Value{ .string = bp });
         }
         if (options.filter_profanity) |fp| {
-            try obj.put("filter_profanity", std.json.Value{ .bool = fp });
+            try obj.put(self.allocator, "filter_profanity", std.json.Value{ .bool = fp });
         }
         if (options.redact_pii) |rp| {
-            try obj.put("redact_pii", std.json.Value{ .bool = rp });
+            try obj.put(self.allocator, "redact_pii", std.json.Value{ .bool = rp });
         }
         if (options.auto_chapters) |ac| {
-            try obj.put("auto_chapters", std.json.Value{ .bool = ac });
+            try obj.put(self.allocator, "auto_chapters", std.json.Value{ .bool = ac });
         }
         if (options.auto_highlights) |ah| {
-            try obj.put("auto_highlights", std.json.Value{ .bool = ah });
+            try obj.put(self.allocator, "auto_highlights", std.json.Value{ .bool = ah });
         }
         if (options.content_safety) |cs| {
-            try obj.put("content_safety", std.json.Value{ .bool = cs });
+            try obj.put(self.allocator, "content_safety", std.json.Value{ .bool = cs });
         }
         if (options.iab_categories) |ic| {
-            try obj.put("iab_categories", std.json.Value{ .bool = ic });
+            try obj.put(self.allocator, "iab_categories", std.json.Value{ .bool = ic });
         }
         if (options.sentiment_analysis) |sa| {
-            try obj.put("sentiment_analysis", std.json.Value{ .bool = sa });
+            try obj.put(self.allocator, "sentiment_analysis", std.json.Value{ .bool = sa });
         }
         if (options.entity_detection) |ed| {
-            try obj.put("entity_detection", std.json.Value{ .bool = ed });
+            try obj.put(self.allocator, "entity_detection", std.json.Value{ .bool = ed });
         }
         if (options.summarization) |s| {
-            try obj.put("summarization", std.json.Value{ .bool = s });
+            try obj.put(self.allocator, "summarization", std.json.Value{ .bool = s });
         }
         if (options.summary_model) |sm| {
-            try obj.put("summary_model", std.json.Value{ .string = sm });
+            try obj.put(self.allocator, "summary_model", std.json.Value{ .string = sm });
         }
         if (options.summary_type) |st| {
-            try obj.put("summary_type", std.json.Value{ .string = st });
+            try obj.put(self.allocator, "summary_type", std.json.Value{ .string = st });
         }
 
         return std.json.Value{ .object = obj };
@@ -263,7 +263,7 @@ pub const AssemblyAIProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("ASSEMBLYAI_API_KEY");
+    return getenv("ASSEMBLYAI_API_KEY");
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
@@ -392,7 +392,7 @@ test "AssemblyAITranscriptionModel buildRequestBody with audio_url only" {
 
     const options = TranscriptionOptions{};
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqualStrings("https://example.com/audio.mp3", body.object.get("audio_url").?.string);
     try std.testing.expect(body.object.get("language_code") == null);
@@ -415,7 +415,7 @@ test "AssemblyAITranscriptionModel buildRequestBody with language options" {
         .language_detection = true,
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqualStrings("en_us", body.object.get("language_code").?.string);
     try std.testing.expectEqual(true, body.object.get("language_detection").?.bool);
@@ -437,7 +437,7 @@ test "AssemblyAITranscriptionModel buildRequestBody with formatting options" {
         .disfluencies = false,
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(true, body.object.get("punctuate").?.bool);
     try std.testing.expectEqual(true, body.object.get("format_text").?.bool);
@@ -459,7 +459,7 @@ test "AssemblyAITranscriptionModel buildRequestBody with speaker labels" {
         .speakers_expected = 3,
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(true, body.object.get("speaker_labels").?.bool);
     try std.testing.expectEqual(@as(i64, 3), body.object.get("speakers_expected").?.integer);
@@ -483,7 +483,7 @@ test "AssemblyAITranscriptionModel buildRequestBody with word_boost" {
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
     defer {
         body.object.get("word_boost").?.array.deinit();
-        body.object.deinit();
+        body.object.deinit(allocator);
     }
 
     const arr = body.object.get("word_boost").?.array;
@@ -510,7 +510,7 @@ test "AssemblyAITranscriptionModel buildRequestBody with content moderation" {
         .content_safety = true,
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(true, body.object.get("filter_profanity").?.bool);
     try std.testing.expectEqual(true, body.object.get("redact_pii").?.bool);
@@ -535,7 +535,7 @@ test "AssemblyAITranscriptionModel buildRequestBody with audio intelligence" {
         .entity_detection = true,
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(true, body.object.get("auto_chapters").?.bool);
     try std.testing.expectEqual(true, body.object.get("auto_highlights").?.bool);
@@ -560,7 +560,7 @@ test "AssemblyAITranscriptionModel buildRequestBody with summarization" {
         .summary_type = "bullets",
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(true, body.object.get("summarization").?.bool);
     try std.testing.expectEqualStrings("informative", body.object.get("summary_model").?.string);
@@ -577,3 +577,5 @@ test "AssemblyAITranscriptionModel model with custom base_url" {
     const model = prov.transcriptionModel("nano");
     try std.testing.expectEqualStrings("https://custom.assemblyai.com", model.base_url);
 }
+
+const getenv = @import("provider").getenv;

@@ -8,7 +8,7 @@ pub const PostJsonToApiOptions = struct {
     url: []const u8,
     headers: ?[]const http_client.HttpClient.Header = null,
     body: json_value.JsonValue,
-    abort_signal: ?*std.Thread.ResetEvent = null,
+    abort_signal: ?*std.Io.Event = null,
     timeout_ms: ?u64 = null,
     /// Maximum allowed response body size in bytes. null = no limit.
     max_response_size: ?usize = null,
@@ -20,7 +20,7 @@ pub const PostToApiOptions = struct {
     headers: ?[]const http_client.HttpClient.Header = null,
     body: []const u8,
     body_values: ?json_value.JsonValue = null,
-    abort_signal: ?*std.Thread.ResetEvent = null,
+    abort_signal: ?*std.Io.Event = null,
     timeout_ms: ?u64 = null,
     /// Maximum allowed response body size in bytes. null = no limit.
     max_response_size: ?usize = null,
@@ -476,7 +476,7 @@ test "rejects response exceeding max size" {
     defer mock.deinit();
 
     // Create a response body larger than the limit
-    const large_body = "x" ** 1024; // 1KB body
+    const large_body = &@as([1024]u8, @splat('x')); // 1KB body
     mock.setResponse(.{
         .status_code = 200,
         .body = large_body,

@@ -73,7 +73,7 @@ pub const OpenAITranscriptionModel = struct {
         result_allocator: std.mem.Allocator,
         call_options: tm.TranscriptionModelV3CallOptions,
     ) !tm.TranscriptionModelV3.GenerateSuccess {
-        const timestamp = std.time.milliTimestamp();
+        const timestamp = @import("provider").wallMillis();
         const warnings: std.ArrayList(shared.SharedV3Warning) = .empty;
         _ = warnings;
 
@@ -182,7 +182,11 @@ pub const OpenAITranscriptionModel = struct {
         };
         var call_ctx = HttpCallCtx{};
 
-        try http_client.post(url, headers, body, request_allocator,
+        try http_client.post(
+            url,
+            headers,
+            body,
+            request_allocator,
             struct {
                 fn onResponse(ctx: ?*anyopaque, resp: provider_utils.HttpResponse) void {
                     const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
@@ -330,8 +334,9 @@ const FormPart = struct {
 
 /// Build multipart form body
 fn buildMultipartBody(allocator: std.mem.Allocator, parts: []const FormPart, boundary: []const u8) ![]const u8 {
-    var buffer = std.ArrayList(u8).empty;
-    const writer = buffer.writer(allocator);
+    var buffer: std.Io.Writer.Allocating = .init(allocator);
+    defer buffer.deinit();
+    const writer = &buffer.writer;
 
     for (parts) |part| {
         try writer.print("--{s}\r\n", .{boundary});
@@ -358,7 +363,7 @@ fn buildMultipartBody(allocator: std.mem.Allocator, parts: []const FormPart, bou
 
     try writer.print("--{s}--\r\n", .{boundary});
 
-    return buffer.toOwnedSlice(allocator);
+    return buffer.toOwnedSlice();
 }
 
 test "OpenAITranscriptionModel basic" {

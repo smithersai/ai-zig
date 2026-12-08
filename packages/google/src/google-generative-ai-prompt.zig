@@ -98,63 +98,63 @@ pub fn serializeContentPart(
     allocator: std.mem.Allocator,
     part: GoogleGenerativeAIContentPart,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj = std.json.ObjectMap.empty;
 
     switch (part) {
         .text => |t| {
-            try obj.put("text", .{ .string = t.text });
+            try obj.put(allocator, "text", .{ .string = t.text });
             if (t.thought) |thought| {
-                try obj.put("thought", .{ .bool = thought });
+                try obj.put(allocator, "thought", .{ .bool = thought });
             }
             if (t.thought_signature) |sig| {
-                try obj.put("thoughtSignature", .{ .string = sig });
+                try obj.put(allocator, "thoughtSignature", .{ .string = sig });
             }
         },
         .inline_data => |d| {
-            var inline_obj = std.json.ObjectMap.init(allocator);
-            try inline_obj.put("mimeType", .{ .string = d.mime_type });
-            try inline_obj.put("data", .{ .string = d.data });
-            try obj.put("inlineData", .{ .object = inline_obj });
+            var inline_obj = std.json.ObjectMap.empty;
+            try inline_obj.put(allocator, "mimeType", .{ .string = d.mime_type });
+            try inline_obj.put(allocator, "data", .{ .string = d.data });
+            try obj.put(allocator, "inlineData", .{ .object = inline_obj });
             if (d.thought_signature) |sig| {
-                try obj.put("thoughtSignature", .{ .string = sig });
+                try obj.put(allocator, "thoughtSignature", .{ .string = sig });
             }
         },
         .file_data => |f| {
-            var file_obj = std.json.ObjectMap.init(allocator);
-            try file_obj.put("mimeType", .{ .string = f.mime_type });
-            try file_obj.put("fileUri", .{ .string = f.file_uri });
-            try obj.put("fileData", .{ .object = file_obj });
+            var file_obj = std.json.ObjectMap.empty;
+            try file_obj.put(allocator, "mimeType", .{ .string = f.mime_type });
+            try file_obj.put(allocator, "fileUri", .{ .string = f.file_uri });
+            try obj.put(allocator, "fileData", .{ .object = file_obj });
         },
         .function_call => |fc| {
-            var call_obj = std.json.ObjectMap.init(allocator);
-            try call_obj.put("name", .{ .string = fc.name });
-            try call_obj.put("args", fc.args);
-            try obj.put("functionCall", .{ .object = call_obj });
+            var call_obj = std.json.ObjectMap.empty;
+            try call_obj.put(allocator, "name", .{ .string = fc.name });
+            try call_obj.put(allocator, "args", fc.args);
+            try obj.put(allocator, "functionCall", .{ .object = call_obj });
             if (fc.thought_signature) |sig| {
-                try obj.put("thoughtSignature", .{ .string = sig });
+                try obj.put(allocator, "thoughtSignature", .{ .string = sig });
             }
         },
         .function_response => |fr| {
-            var resp_inner = std.json.ObjectMap.init(allocator);
-            try resp_inner.put("name", .{ .string = fr.response.name });
-            try resp_inner.put("content", .{ .string = fr.response.content });
+            var resp_inner = std.json.ObjectMap.empty;
+            try resp_inner.put(allocator, "name", .{ .string = fr.response.name });
+            try resp_inner.put(allocator, "content", .{ .string = fr.response.content });
 
-            var resp_obj = std.json.ObjectMap.init(allocator);
-            try resp_obj.put("name", .{ .string = fr.name });
-            try resp_obj.put("response", .{ .object = resp_inner });
-            try obj.put("functionResponse", .{ .object = resp_obj });
+            var resp_obj = std.json.ObjectMap.empty;
+            try resp_obj.put(allocator, "name", .{ .string = fr.name });
+            try resp_obj.put(allocator, "response", .{ .object = resp_inner });
+            try obj.put(allocator, "functionResponse", .{ .object = resp_obj });
         },
         .executable_code => |ec| {
-            var code_obj = std.json.ObjectMap.init(allocator);
-            try code_obj.put("language", .{ .string = ec.language });
-            try code_obj.put("code", .{ .string = ec.code });
-            try obj.put("executableCode", .{ .object = code_obj });
+            var code_obj = std.json.ObjectMap.empty;
+            try code_obj.put(allocator, "language", .{ .string = ec.language });
+            try code_obj.put(allocator, "code", .{ .string = ec.code });
+            try obj.put(allocator, "executableCode", .{ .object = code_obj });
         },
         .code_execution_result => |cer| {
-            var result_obj = std.json.ObjectMap.init(allocator);
-            try result_obj.put("outcome", .{ .string = cer.outcome });
-            try result_obj.put("output", .{ .string = cer.output });
-            try obj.put("codeExecutionResult", .{ .object = result_obj });
+            var result_obj = std.json.ObjectMap.empty;
+            try result_obj.put(allocator, "outcome", .{ .string = cer.outcome });
+            try result_obj.put(allocator, "output", .{ .string = cer.output });
+            try obj.put(allocator, "codeExecutionResult", .{ .object = result_obj });
         },
     }
 

@@ -23,7 +23,7 @@ pub const RequestContext = struct {
 
     /// Set a timeout in milliseconds from now.
     pub fn withTimeout(self: *RequestContext, timeout_ms: u64) void {
-        const now = std.time.milliTimestamp();
+        const now = @import("provider").wallMillis();
         self.deadline_ms = now + @as(i64, @intCast(timeout_ms));
     }
 
@@ -40,7 +40,7 @@ pub const RequestContext = struct {
     /// Check if the deadline has passed.
     pub fn isExpired(self: *const RequestContext) bool {
         const deadline = self.deadline_ms orelse return false;
-        return std.time.milliTimestamp() >= deadline;
+        return @import("provider").wallMillis() >= deadline;
     }
 
     /// Returns true if the request should stop (cancelled or expired).

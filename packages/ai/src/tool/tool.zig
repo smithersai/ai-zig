@@ -18,7 +18,7 @@ pub const ParameterSchema = struct {
 /// Tool execution context
 pub const ToolExecutionContext = struct {
     /// Messages in the conversation
-    messages: ?[]const anyopaque = null,
+    messages: ?[]const @import("provider").language_model.LanguageModelV3Message = null,
 
     /// Abort signal for cancellation
     abort_signal: ?*std.atomic.Value(bool) = null,
@@ -130,42 +130,42 @@ pub const DynamicTool = struct {
 
 /// Convert tool to language model format
 pub fn toLanguageModelTool(allocator: std.mem.Allocator, tool: Tool) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj = std.json.ObjectMap.empty;
 
-    try obj.put("type", std.json.Value{ .string = "function" });
+    try obj.put(allocator, "type", std.json.Value{ .string = "function" });
 
-    var func = std.json.ObjectMap.init(allocator);
-    try func.put("name", std.json.Value{ .string = tool.name });
+    var func = std.json.ObjectMap.empty;
+    try func.put(allocator, "name", std.json.Value{ .string = tool.name });
 
     if (tool.description) |desc| {
-        try func.put("description", std.json.Value{ .string = desc });
+        try func.put(allocator, "description", std.json.Value{ .string = desc });
     }
 
-    try func.put("parameters", tool.parameters);
+    try func.put(allocator, "parameters", tool.parameters);
 
-    try obj.put("function", std.json.Value{ .object = func });
+    try obj.put(allocator, "function", std.json.Value{ .object = func });
 
     return std.json.Value{ .object = obj };
 }
 
 /// Create a simple parameter schema
 pub fn createParameterSchema(allocator: std.mem.Allocator, properties: anytype) !std.json.Value {
-    var schema = std.json.ObjectMap.init(allocator);
-    try schema.put("type", std.json.Value{ .string = "object" });
+    var schema = std.json.ObjectMap.empty;
+    try schema.put(allocator, "type", std.json.Value{ .string = "object" });
 
-    var props = std.json.ObjectMap.init(allocator);
+    var props = std.json.ObjectMap.empty;
     var required = std.json.Array.init(allocator);
 
     inline for (std.meta.fields(@TypeOf(properties))) |field| {
         const value = @field(properties, field.name);
-        var prop = std.json.ObjectMap.init(allocator);
+        var prop = std.json.ObjectMap.empty;
 
         if (@hasField(@TypeOf(value), "type")) {
-            try prop.put("type", std.json.Value{ .string = value.type });
+            try prop.put(allocator, "type", std.json.Value{ .string = value.type });
         }
         if (@hasField(@TypeOf(value), "description")) {
             if (value.description) |desc| {
-                try prop.put("description", std.json.Value{ .string = desc });
+                try prop.put(allocator, "description", std.json.Value{ .string = desc });
             }
         }
         if (@hasField(@TypeOf(value), "required")) {
@@ -174,11 +174,11 @@ pub fn createParameterSchema(allocator: std.mem.Allocator, properties: anytype) 
             }
         }
 
-        try props.put(field.name, std.json.Value{ .object = prop });
+        try props.put(allocator, field.name, std.json.Value{ .object = prop });
     }
 
-    try schema.put("properties", std.json.Value{ .object = props });
-    try schema.put("required", std.json.Value{ .array = required });
+    try schema.put(allocator, "properties", std.json.Value{ .object = props });
+    try schema.put(allocator, "required", std.json.Value{ .array = required });
 
     return std.json.Value{ .object = schema };
 }
@@ -186,9 +186,9 @@ pub fn createParameterSchema(allocator: std.mem.Allocator, properties: anytype) 
 test "Tool creation" {
     const allocator = std.testing.allocator;
 
-    var params = std.json.ObjectMap.init(allocator);
-    defer params.deinit();
-    try params.put("type", std.json.Value{ .string = "object" });
+    var params = std.json.ObjectMap.empty;
+    defer params.deinit(allocator);
+    try params.put(allocator, "type", std.json.Value{ .string = "object" });
 
     const tool = Tool.create(.{
         .name = "test_tool",

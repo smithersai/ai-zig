@@ -92,7 +92,7 @@ pub const HuggingFaceProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("HUGGINGFACE_API_KEY");
+    return getenv("HUGGINGFACE_API_KEY");
 }
 
 /// Caller owns the returned HashMap and must call deinit() when done.
@@ -124,7 +124,6 @@ pub fn createHuggingFaceWithSettings(
 ) HuggingFaceProvider {
     return HuggingFaceProvider.init(allocator, settings);
 }
-
 
 test "HuggingFaceProvider basic initialization" {
     const allocator = std.testing.allocator;
@@ -444,3 +443,5 @@ test "huggingface provider returns consistent values" {
     try std.testing.expectEqualStrings("huggingface", provider1.getProvider());
     try std.testing.expectEqualStrings("huggingface", provider2.getProvider());
 }
+
+const getenv = @import("provider").getenv;

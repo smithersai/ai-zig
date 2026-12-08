@@ -11,6 +11,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/provider/src/index.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     // Provider utils package
@@ -382,6 +383,7 @@ pub fn build(b: *std.Build) void {
         for (config.imports) |imp| {
             tests.root_module.addImport(imp.name, imp.mod);
         }
+        tests.root_module.link_libc = true;
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 
@@ -395,6 +397,7 @@ pub fn build(b: *std.Build) void {
         }),
         .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
     });
+    live_tests.root_module.link_libc = true;
     live_tests.root_module.addImport("ai", ai_mod);
     live_tests.root_module.addImport("provider", provider_mod);
     live_tests.root_module.addImport("provider-utils", provider_utils_mod);

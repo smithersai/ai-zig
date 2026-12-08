@@ -88,7 +88,7 @@ pub const CerebrasProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("CEREBRAS_API_KEY");
+    return getenv("CEREBRAS_API_KEY");
 }
 
 /// Caller owns the returned HashMap and must call deinit() when done.
@@ -120,7 +120,6 @@ pub fn createCerebrasWithSettings(
 ) CerebrasProvider {
     return CerebrasProvider.init(allocator, settings);
 }
-
 
 // ============================================================================
 // Tests
@@ -504,3 +503,5 @@ test "CerebrasProvider languageModel passes correct provider name" {
     // The model should be using "cerebras.chat" as provider
     try std.testing.expectEqualStrings("llama3.1-8b", model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

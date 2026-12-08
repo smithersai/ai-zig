@@ -176,27 +176,27 @@ pub const AmazonBedrockProvider = struct {
 
 /// Get region from environment
 fn getRegionFromEnv() ?[]const u8 {
-    return std.posix.getenv("AWS_REGION");
+    return getenv("AWS_REGION");
 }
 
 /// Get access key ID from environment
 fn getAccessKeyIdFromEnv() ?[]const u8 {
-    return std.posix.getenv("AWS_ACCESS_KEY_ID");
+    return getenv("AWS_ACCESS_KEY_ID");
 }
 
 /// Get secret access key from environment
 fn getSecretAccessKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("AWS_SECRET_ACCESS_KEY");
+    return getenv("AWS_SECRET_ACCESS_KEY");
 }
 
 /// Get session token from environment
 fn getSessionTokenFromEnv() ?[]const u8 {
-    return std.posix.getenv("AWS_SESSION_TOKEN");
+    return getenv("AWS_SESSION_TOKEN");
 }
 
 /// Get bearer token from environment
 fn getBearerTokenFromEnv() ?[]const u8 {
-    return std.posix.getenv("AWS_BEARER_TOKEN_BEDROCK");
+    return getenv("AWS_BEARER_TOKEN_BEDROCK");
 }
 
 /// Headers function for config.
@@ -235,7 +235,6 @@ pub fn createAmazonBedrockWithSettings(
     return AmazonBedrockProvider.init(allocator, settings);
 }
 
-
 test "AmazonBedrockProvider basic" {
     const allocator = std.testing.allocator;
 
@@ -270,3 +269,5 @@ test "AmazonBedrockProvider embedding model" {
     const model = provider.embeddingModel("amazon.titan-embed-text-v2:0");
     try std.testing.expectEqualStrings("amazon.titan-embed-text-v2:0", model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

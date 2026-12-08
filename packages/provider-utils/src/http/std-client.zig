@@ -1,20 +1,24 @@
 const std = @import("std");
 const client_mod = @import("client.zig");
 
-/// HTTP client implementation using Zig 0.15's standard library `std.http.Client`.
+/// HTTP client implementation using Zig 0.17's standard library `std.http.Client`.
 ///
 /// Supports both one-shot (non-streaming) and streaming requests over HTTP/HTTPS
 /// with automatic TLS certificate handling.
 pub const StdHttpClient = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
 
     const Self = @This();
 
     /// Initialize a new HTTP client
     pub fn init(allocator: std.mem.Allocator) Self {
-        return .{
-            .allocator = allocator,
-        };
+        return initWithIo(allocator, std.Io.Threaded.global_single_threaded.io());
+    }
+
+    /// Provide the caller\x27s I/O implementation for HTTP requests.
+    pub fn initWithIo(allocator: std.mem.Allocator, io: std.Io) Self {
+        return .{ .allocator = allocator, .io = io };
     }
 
     /// Deinitialize the HTTP client
@@ -117,7 +121,7 @@ pub const StdHttpClient = struct {
         const self: *Self = @ptrCast(@alignCast(impl));
 
         // Create std.http.Client using the client's own allocator (not the arena)
-        var http_client: std.http.Client = .{ .allocator = self.allocator };
+        var http_client: std.http.Client = .{ .allocator = self.allocator, .io = self.io };
         defer http_client.deinit();
 
         // Build extra headers (exclude standard ones handled by std.http.Client)
@@ -147,7 +151,7 @@ pub const StdHttpClient = struct {
             return;
         };
 
-        const status_code = @intFromEnum(result.status);
+        const status_code = @backingInt(result.status);
         const body = response_body.written();
 
         on_response(ctx, .{
@@ -167,7 +171,7 @@ pub const StdHttpClient = struct {
         _ = allocator;
 
         // Create std.http.Client
-        var http_client: std.http.Client = .{ .allocator = self.allocator };
+        var http_client: std.http.Client = .{ .allocator = self.allocator, .io = self.io };
         defer http_client.deinit();
 
         // Parse URI
@@ -251,7 +255,7 @@ pub const StdHttpClient = struct {
             return;
         };
 
-        const status_code = @intFromEnum(response.head.status);
+        const status_code = @backingInt(response.head.status);
 
         // Report headers
         if (callbacks.on_headers) |on_headers| {
@@ -299,7 +303,7 @@ pub const StdHttpClient = struct {
     fn mapFetchError(err: std.http.Client.FetchError) client_mod.HttpClient.HttpError.ErrorKind {
         return switch (err) {
             error.ConnectionRefused,
-            error.ConnectionTimedOut,
+            error.Timeout,
             error.NetworkUnreachable,
             error.ConnectionResetByPeer,
             => .connection_failed,

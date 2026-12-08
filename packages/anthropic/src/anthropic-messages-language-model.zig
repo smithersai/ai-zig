@@ -193,7 +193,11 @@ pub const AnthropicMessagesLanguageModel = struct {
         };
         var call_ctx = HttpCallCtx{};
 
-        try http_client.post(url, headers, body, request_allocator,
+        try http_client.post(
+            url,
+            headers,
+            body,
+            request_allocator,
             struct {
                 fn onResponse(ctx: ?*anyopaque, resp: provider_utils.HttpResponse) void {
                     const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
@@ -257,7 +261,7 @@ pub const AnthropicMessagesLanguageModel = struct {
                         },
                     });
                 },
-                .redacted_thinking => |_| {
+                .redacted_thinking => {
                     try content.append(result_allocator, .{
                         .reasoning = .{
                             .text = "",

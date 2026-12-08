@@ -47,33 +47,33 @@ pub const HumeSpeechModel = struct {
         text: []const u8,
         options: SpeechOptions,
     ) !std.json.Value {
-        var obj = std.json.ObjectMap.init(self.allocator);
+        var obj = std.json.ObjectMap.empty;
 
-        try obj.put("text", std.json.Value{ .string = text });
+        try obj.put(self.allocator, "text", std.json.Value{ .string = text });
 
         if (options.voice_id) |v| {
-            try obj.put("voice_id", std.json.Value{ .string = v });
+            try obj.put(self.allocator, "voice_id", std.json.Value{ .string = v });
         }
         if (options.instant_mode) |im| {
-            try obj.put("instant_mode", std.json.Value{ .bool = im });
+            try obj.put(self.allocator, "instant_mode", std.json.Value{ .bool = im });
         }
         if (options.description) |d| {
-            try obj.put("description", std.json.Value{ .string = d });
+            try obj.put(self.allocator, "description", std.json.Value{ .string = d });
         }
 
         // Prosody controls (emotion/expression)
         if (options.prosody) |p| {
-            var prosody_obj = std.json.ObjectMap.init(self.allocator);
+            var prosody_obj = std.json.ObjectMap.empty;
             if (p.speed) |s| {
-                try prosody_obj.put("speed", std.json.Value{ .float = s });
+                try prosody_obj.put(self.allocator, "speed", std.json.Value{ .float = s });
             }
             if (p.pitch) |pt| {
-                try prosody_obj.put("pitch", std.json.Value{ .float = pt });
+                try prosody_obj.put(self.allocator, "pitch", std.json.Value{ .float = pt });
             }
             if (p.volume) |v| {
-                try prosody_obj.put("volume", std.json.Value{ .float = v });
+                try prosody_obj.put(self.allocator, "volume", std.json.Value{ .float = v });
             }
-            try obj.put("prosody", std.json.Value{ .object = prosody_obj });
+            try obj.put(self.allocator, "prosody", std.json.Value{ .object = prosody_obj });
         }
 
         return std.json.Value{ .object = obj };
@@ -206,7 +206,7 @@ pub const HumeProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("HUME_API_KEY");
+    return getenv("HUME_API_KEY");
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
@@ -757,3 +757,5 @@ test "getHeaders returns Content-Type" {
     try std.testing.expect(content_type != null);
     try std.testing.expectEqualStrings("application/json", content_type.?);
 }
+
+const getenv = @import("provider").getenv;

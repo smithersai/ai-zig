@@ -53,60 +53,60 @@ pub const GladiaTranscriptionModel = struct {
         audio_url: []const u8,
         options: TranscriptionOptions,
     ) !std.json.Value {
-        var obj = std.json.ObjectMap.init(self.allocator);
+        var obj = std.json.ObjectMap.empty;
 
-        try obj.put("audio_url", std.json.Value{ .string = audio_url });
+        try obj.put(self.allocator, "audio_url", std.json.Value{ .string = audio_url });
 
         if (options.language) |l| {
-            try obj.put("language", std.json.Value{ .string = l });
+            try obj.put(self.allocator, "language", std.json.Value{ .string = l });
         }
         if (options.language_behaviour) |lb| {
-            try obj.put("language_behaviour", std.json.Value{ .string = lb });
+            try obj.put(self.allocator, "language_behaviour", std.json.Value{ .string = lb });
         }
         if (options.toggle_diarization) |td| {
-            try obj.put("toggle_diarization", std.json.Value{ .bool = td });
+            try obj.put(self.allocator, "toggle_diarization", std.json.Value{ .bool = td });
         }
         if (options.diarization_max_speakers) |dms| {
-            try obj.put("diarization_max_speakers", std.json.Value{ .integer = try provider_utils.safeCast(i64, dms) });
+            try obj.put(self.allocator, "diarization_max_speakers", std.json.Value{ .integer = try provider_utils.safeCast(i64, dms) });
         }
         if (options.toggle_direct_translate) |tdt| {
-            try obj.put("toggle_direct_translate", std.json.Value{ .bool = tdt });
+            try obj.put(self.allocator, "toggle_direct_translate", std.json.Value{ .bool = tdt });
         }
         if (options.target_translation_language) |ttl| {
-            try obj.put("target_translation_language", std.json.Value{ .string = ttl });
+            try obj.put(self.allocator, "target_translation_language", std.json.Value{ .string = ttl });
         }
         if (options.toggle_text_emotion_recognition) |tter| {
-            try obj.put("toggle_text_emotion_recognition", std.json.Value{ .bool = tter });
+            try obj.put(self.allocator, "toggle_text_emotion_recognition", std.json.Value{ .bool = tter });
         }
         if (options.toggle_summarization) |ts| {
-            try obj.put("toggle_summarization", std.json.Value{ .bool = ts });
+            try obj.put(self.allocator, "toggle_summarization", std.json.Value{ .bool = ts });
         }
         if (options.toggle_chapterization) |tc| {
-            try obj.put("toggle_chapterization", std.json.Value{ .bool = tc });
+            try obj.put(self.allocator, "toggle_chapterization", std.json.Value{ .bool = tc });
         }
         if (options.toggle_noise_reduction) |tnr| {
-            try obj.put("toggle_noise_reduction", std.json.Value{ .bool = tnr });
+            try obj.put(self.allocator, "toggle_noise_reduction", std.json.Value{ .bool = tnr });
         }
         if (options.output_format) |of| {
-            try obj.put("output_format", std.json.Value{ .string = of });
+            try obj.put(self.allocator, "output_format", std.json.Value{ .string = of });
         }
         if (options.custom_vocabulary) |cv| {
             var arr = std.json.Array.init(self.allocator);
             for (cv) |word| {
                 try arr.append(std.json.Value{ .string = word });
             }
-            try obj.put("custom_vocabulary", std.json.Value{ .array = arr });
+            try obj.put(self.allocator, "custom_vocabulary", std.json.Value{ .array = arr });
         }
         if (options.custom_spelling) |cs| {
-            var spelling_obj = std.json.ObjectMap.init(self.allocator);
+            var spelling_obj = std.json.ObjectMap.empty;
             var iter = cs.iterator();
             while (iter.next()) |entry| {
-                try spelling_obj.put(entry.key_ptr.*, std.json.Value{ .string = entry.value_ptr.* });
+                try spelling_obj.put(self.allocator, entry.key_ptr.*, std.json.Value{ .string = entry.value_ptr.* });
             }
-            try obj.put("custom_spelling", std.json.Value{ .object = spelling_obj });
+            try obj.put(self.allocator, "custom_spelling", std.json.Value{ .object = spelling_obj });
         }
         if (options.webhook_url) |wu| {
-            try obj.put("webhook_url", std.json.Value{ .string = wu });
+            try obj.put(self.allocator, "webhook_url", std.json.Value{ .string = wu });
         }
 
         return std.json.Value{ .object = obj };
@@ -206,7 +206,7 @@ pub const GladiaProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("GLADIA_API_KEY");
+    return getenv("GLADIA_API_KEY");
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
@@ -317,7 +317,7 @@ test "GladiaTranscriptionModel buildRequestBody with audio_url only" {
 
     const options = TranscriptionOptions{};
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqualStrings("https://example.com/audio.mp3", body.object.get("audio_url").?.string);
     try std.testing.expect(body.object.get("language") == null);
@@ -340,7 +340,7 @@ test "GladiaTranscriptionModel buildRequestBody with language options" {
         .language_behaviour = "manual",
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqualStrings("en", body.object.get("language").?.string);
     try std.testing.expectEqualStrings("manual", body.object.get("language_behaviour").?.string);
@@ -361,7 +361,7 @@ test "GladiaTranscriptionModel buildRequestBody with diarization" {
         .diarization_max_speakers = 5,
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(true, body.object.get("toggle_diarization").?.bool);
     try std.testing.expectEqual(@as(i64, 5), body.object.get("diarization_max_speakers").?.integer);
@@ -382,7 +382,7 @@ test "GladiaTranscriptionModel buildRequestBody with translation" {
         .target_translation_language = "fr",
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(true, body.object.get("toggle_direct_translate").?.bool);
     try std.testing.expectEqualStrings("fr", body.object.get("target_translation_language").?.string);
@@ -405,7 +405,7 @@ test "GladiaTranscriptionModel buildRequestBody with processing toggles" {
         .toggle_noise_reduction = true,
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqual(true, body.object.get("toggle_text_emotion_recognition").?.bool);
     try std.testing.expectEqual(true, body.object.get("toggle_summarization").?.bool);
@@ -427,7 +427,7 @@ test "GladiaTranscriptionModel buildRequestBody with output_format" {
         .output_format = "srt",
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqualStrings("srt", body.object.get("output_format").?.string);
 }
@@ -449,7 +449,7 @@ test "GladiaTranscriptionModel buildRequestBody with custom_vocabulary" {
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
     defer {
         body.object.get("custom_vocabulary").?.array.deinit();
-        body.object.deinit();
+        body.object.deinit(allocator);
     }
 
     const arr = body.object.get("custom_vocabulary").?.array;
@@ -473,7 +473,7 @@ test "GladiaTranscriptionModel buildRequestBody with webhook_url" {
         .webhook_url = "https://example.com/webhook",
     };
     var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit();
+    defer body.object.deinit(allocator);
 
     try std.testing.expectEqualStrings("https://example.com/webhook", body.object.get("webhook_url").?.string);
 }
@@ -488,3 +488,5 @@ test "GladiaTranscriptionModel model with custom base_url" {
     const model = prov.transcriptionModel("enhanced");
     try std.testing.expectEqualStrings("https://custom.gladia.io", model.base_url);
 }
+
+const getenv = @import("provider").getenv;

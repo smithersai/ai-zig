@@ -96,26 +96,26 @@ pub const GoogleVertexEmbeddingModel = struct {
         };
 
         // Build request body
-        var body = std.json.ObjectMap.init(request_allocator);
+        var body = std.json.ObjectMap.empty;
 
         // Build instances array
         var instances = std.json.Array.init(request_allocator);
         for (values) |value| {
-            var instance = std.json.ObjectMap.init(request_allocator);
-            instance.put("content", .{ .string = value }) catch |err| {
+            var instance = std.json.ObjectMap.empty;
+            instance.put(request_allocator, "content", .{ .string = value }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
 
             if (provider_options) |opts| {
                 if (opts.task_type) |task| {
-                    instance.put("task_type", .{ .string = task.toString() }) catch |err| {
+                    instance.put(request_allocator, "task_type", .{ .string = task.toString() }) catch |err| {
                         callback(callback_context, .{ .failure = err });
                         return;
                     };
                 }
                 if (opts.title) |title| {
-                    instance.put("title", .{ .string = title }) catch |err| {
+                    instance.put(request_allocator, "title", .{ .string = title }) catch |err| {
                         callback(callback_context, .{ .failure = err });
                         return;
                     };
@@ -127,33 +127,33 @@ pub const GoogleVertexEmbeddingModel = struct {
                 return;
             };
         }
-        body.put("instances", .{ .array = instances }) catch |err| {
+        body.put(request_allocator, "instances", .{ .array = instances }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
 
         // Build parameters
-        var parameters = std.json.ObjectMap.init(request_allocator);
+        var parameters = std.json.ObjectMap.empty;
         if (provider_options) |opts| {
             if (opts.output_dimensionality) |dim| {
                 const dim_val = provider_utils.safeCast(i64, dim) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
-                parameters.put("outputDimensionality", .{ .integer = dim_val }) catch |err| {
+                parameters.put(request_allocator, "outputDimensionality", .{ .integer = dim_val }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
             }
             if (opts.auto_truncate) |truncate| {
-                parameters.put("autoTruncate", .{ .bool = truncate }) catch |err| {
+                parameters.put(request_allocator, "autoTruncate", .{ .bool = truncate }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
             }
         }
         if (parameters.count() > 0) {
-            body.put("parameters", .{ .object = parameters }) catch |err| {
+            body.put(request_allocator, "parameters", .{ .object = parameters }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -174,8 +174,8 @@ pub const GoogleVertexEmbeddingModel = struct {
         };
 
         // Serialize request body
-        var body_buffer = std.ArrayList(u8).empty;
-        std.json.stringify(.{ .object = body }, .{}, body_buffer.writer(request_allocator)) catch |err| {
+        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
+        std.json.Stringify.value(.{ .object = body }, .{}, &body_buffer.writer) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -212,7 +212,7 @@ pub const GoogleVertexEmbeddingModel = struct {
                 .method = .POST,
                 .url = url,
                 .headers = header_list.items,
-                .body = body_buffer.items,
+                .body = body_buffer.written(),
             },
             request_allocator,
             struct {

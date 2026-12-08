@@ -153,17 +153,14 @@ fn printProgress(writer: anytype, current: usize, total: usize, suite_name: []co
     writer.print(" {s}[{d}/{d}]{s}", .{ Color.dim, current, total, Color.reset }) catch {};
 }
 
-fn getSourceContext(allocator: std.mem.Allocator, file_path: []const u8, line_number: u32) ?[]const u8 {
-    const file = std.fs.cwd().openFile(file_path, .{}) catch return null;
-    defer file.close();
-
-    const content = file.readToEndAlloc(allocator, 1024 * 1024) catch return null;
+fn getSourceContext(io: std.Io, allocator: std.mem.Allocator, file_path: []const u8, line_number: u32) ?[]const u8 {
+    const content = std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(1024 * 1024)) catch return null;
     defer allocator.free(content);
 
     var lines = std.mem.tokenizeScalar(u8, content, '\n');
     var current_line: u32 = 1;
-    var context = std.ArrayList(u8){};
-    defer context.deinit(allocator);
+    var context: std.Io.Writer.Allocating = .init(allocator);
+    defer context.deinit();
 
     // Get 3 lines before and after
     const start_line = if (line_number > 3) line_number - 3 else 1;
@@ -174,7 +171,7 @@ fn getSourceContext(allocator: std.mem.Allocator, file_path: []const u8, line_nu
             const is_error_line = current_line == line_number;
 
             if (is_error_line) {
-                context.writer().print("{s}{s} {d:>4} │{s} {s}{s}{s}\n", .{
+                context.writer.print("{s}{s} {d:>4} │{s} {s}{s}{s}\n", .{
                     Color.bg_red,
                     Color.white,
                     current_line,
@@ -184,7 +181,7 @@ fn getSourceContext(allocator: std.mem.Allocator, file_path: []const u8, line_nu
                     Color.reset,
                 }) catch {};
             } else {
-                context.writer().print("{s} {d:>4} │{s} {s}\n", .{
+                context.writer.print("{s} {d:>4} │{s} {s}\n", .{
                     Color.gray,
                     current_line,
                     Color.reset,
@@ -196,10 +193,10 @@ fn getSourceContext(allocator: std.mem.Allocator, file_path: []const u8, line_nu
         if (current_line > end_line) break;
     }
 
-    return context.toOwnedSlice(allocator) catch null;
+    return context.toOwnedSlice() catch null;
 }
 
-fn runTestInProcess(allocator: std.mem.Allocator, test_index: usize) !TestResult {
+fn runTestInProcess(init: std.process.Init, allocator: std.mem.Allocator, test_index: usize) !TestResult {
     const t = builtin.test_functions[test_index];
     const suite_name = extractSuiteName(t.name);
     const test_name = extractTestName(t.name);
@@ -213,31 +210,38 @@ fn runTestInProcess(allocator: std.mem.Allocator, test_index: usize) !TestResult
         .duration_ns = 0,
     };
 
-    const test_start = std.time.nanoTimestamp();
+    const test_start = std.Io.Clock.awake.now(init.io).toNanoseconds();
 
     // Fork to isolate test execution
-    const pid = try std.posix.fork();
+    const pid = fork();
+    if (pid < 0) return error.ForkFailed;
 
     if (pid == 0) {
         // Child process - run the test
-        std.testing.allocator_instance = .{};
+        std.testing.allocator_instance = .init(std.heap.page_allocator, .{});
+        std.testing.io_instance = .init(std.testing.allocator, .{ .environ = init.minimal.environ });
+        std.testing.environ = init.minimal.environ;
         t.func() catch {
-            std.posix.exit(1);
+            std.process.exit(1);
         };
 
-        if (std.testing.allocator_instance.deinit() == .leak) {
-            std.posix.exit(2); // Exit code 2 for memory leak
+        std.testing.io_instance.deinit();
+        if (std.testing.allocator_instance.deinit() != 0) {
+            std.process.exit(2); // Exit code 2 for memory leak
         }
 
-        std.posix.exit(0); // Success
+        std.process.exit(0); // Success
     } else {
         // Parent process - wait for child
-        const wait_result = std.posix.waitpid(pid, 0);
-        const test_end = std.time.nanoTimestamp();
+        var status: c_int = undefined;
+        while (std.c.waitpid(pid, &status, 0) < 0) {
+            if (std.c.errno(-1) != .INTR) return error.WaitFailed;
+        }
+        const test_end = std.Io.Clock.awake.now(init.io).toNanoseconds();
         test_result.duration_ns = @intCast(test_end - test_start);
 
-        if (std.posix.W.IFEXITED(wait_result.status)) {
-            const exit_code = std.posix.W.EXITSTATUS(wait_result.status);
+        if (std.posix.W.IFEXITED(@bitCast(status))) {
+            const exit_code = std.posix.W.EXITSTATUS(@bitCast(status));
             if (exit_code == 0) {
                 test_result.passed = true;
             } else if (exit_code == 1) {
@@ -250,8 +254,8 @@ fn runTestInProcess(allocator: std.mem.Allocator, test_index: usize) !TestResult
                 test_result.passed = false;
                 test_result.error_msg = try std.fmt.allocPrint(allocator, "exited with code {d}", .{exit_code});
             }
-        } else if (std.posix.W.IFSIGNALED(wait_result.status)) {
-            const signal = std.posix.W.TERMSIG(wait_result.status);
+        } else if (std.posix.W.IFSIGNALED(@bitCast(status))) {
+            const signal = std.posix.W.TERMSIG(@bitCast(status));
             test_result.passed = false;
             test_result.error_msg = try std.fmt.allocPrint(allocator, "crashed with signal {d}", .{signal});
         } else {
@@ -263,24 +267,22 @@ fn runTestInProcess(allocator: std.mem.Allocator, test_index: usize) !TestResult
     return test_result;
 }
 
-pub fn main() !void {
-    const stdout_file = std.fs.File.stdout();
-    const stderr_file = std.fs.File.stderr();
+pub fn main(init: std.process.Init) !void {
+    const stdout_file = std.Io.File.stdout();
+    const stderr_file = std.Io.File.stderr();
 
     var stdout_buffer: [4096]u8 = undefined;
     var stderr_buffer: [4096]u8 = undefined;
 
-    var stdout_writer = stdout_file.writer(&stdout_buffer);
-    var stderr_writer = stderr_file.writer(&stderr_buffer);
+    var stdout_writer = stdout_file.writerStreaming(init.io, &stdout_buffer);
+    var stderr_writer = stderr_file.writerStreaming(init.io, &stderr_buffer);
 
     const stdout = &stdout_writer.interface;
     const stderr = &stderr_writer.interface;
 
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const allocator = init.gpa;
 
-    var results = std.ArrayList(TestResult){};
+    var results = std.ArrayList(TestResult).empty;
     defer {
         for (results.items) |*result| {
             if (result.error_msg) |msg| {
@@ -291,15 +293,16 @@ pub fn main() !void {
     }
 
     const total_tests = builtin.test_functions.len;
-    const start_time = std.time.nanoTimestamp();
+    const start_time = std.Io.Clock.awake.now(init.io).toNanoseconds();
 
     // Print header with better styling
     try stdout.print("\n", .{});
-    try stdout.print(" {s}{s} RUN {s} {s}v0.15.1{s}\n", .{
+    try stdout.print(" {s}{s} RUN {s} {s}v{s}{s}\n", .{
         Color.bg_blue,
         Color.white,
         Color.reset,
         Color.gray,
+        builtin.zig_version_string,
         Color.reset,
     });
     try stdout.print(" {s}{s}~/ai{s}\n\n", .{
@@ -310,7 +313,7 @@ pub fn main() !void {
     try stdout.flush();
 
     // Check if output is a TTY
-    const has_tty = stdout_file.isTty();
+    const has_tty = stdout_file.isTty(init.io) catch false;
 
     // Run all tests in isolated processes
     for (builtin.test_functions, 0..) |t, i| {
@@ -321,7 +324,7 @@ pub fn main() !void {
             try stdout.flush();
         }
 
-        const test_result = try runTestInProcess(allocator, i);
+        const test_result = try runTestInProcess(init, allocator, i);
         try results.append(allocator, test_result);
     }
 
@@ -343,13 +346,13 @@ pub fn main() !void {
     for (results.items) |result| {
         const entry = try suite_map.getOrPut(result.suite);
         if (!entry.found_existing) {
-            entry.value_ptr.* = std.ArrayList(TestResult){};
+            entry.value_ptr.* = std.ArrayList(TestResult).empty;
         }
         try entry.value_ptr.append(allocator, result);
     }
 
     // Sort suites
-    var suites = std.ArrayList([]const u8){};
+    var suites = std.ArrayList([]const u8).empty;
     defer suites.deinit(allocator);
     var suite_iter = suite_map.iterator();
     while (suite_iter.next()) |entry| {
@@ -362,7 +365,7 @@ pub fn main() !void {
     }.lessThan);
 
     // Display results with better formatting
-    var failed_tests = std.ArrayList(TestResult){};
+    var failed_tests = std.ArrayList(TestResult).empty;
     defer failed_tests.deinit(allocator);
 
     var passed_count: u32 = 0;
@@ -543,7 +546,7 @@ pub fn main() !void {
     }
 
     // Print summary with better visual design
-    const end_time = std.time.nanoTimestamp();
+    const end_time = std.Io.Clock.awake.now(init.io).toNanoseconds();
     const total_duration = @as(u64, @intCast(end_time - start_time));
 
     try stdout.print("{s}⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯{s}\n", .{
@@ -649,7 +652,7 @@ pub fn main() !void {
         Color.bold,
         Color.reset,
     });
-    const now_ms = std.time.milliTimestamp();
+    const now_ms = std.Io.Clock.real.now(init.io).toMilliseconds();
     const now_s = @divTrunc(now_ms, 1000);
     const hours: u32 = @intCast(@mod(@divTrunc(now_s, 3600) - 8, 24)); // PST
     const minutes: u32 = @intCast(@mod(@divTrunc(now_s, 60), 60));
@@ -677,3 +680,5 @@ pub fn main() !void {
         return error.TestsFailed;
     }
 }
+
+extern "c" fn fork() std.c.pid_t;

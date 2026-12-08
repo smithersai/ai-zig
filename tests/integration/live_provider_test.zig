@@ -14,7 +14,7 @@ const xai = @import("xai");
 // because their vtable code paths contain latent compilation bugs:
 // - Anthropic: serializeRequest uses non-existent std.json.stringify,
 //   JsonValue/[]const u8 type mismatch, missing postStream method
-// - Google: std.json.stringify usage, std.json.Value vs JsonValue mismatch
+// - Google: std.json.Value vs JsonValue mismatch
 // - Google Vertex: reuses Google language model, inherits same issues
 // These need separate fixes to their serialization/streaming code.
 
@@ -22,8 +22,8 @@ const xai = @import("xai");
 // Helpers
 // ============================================================================
 
-fn getEnv(name: []const u8) ?[]const u8 {
-    const val = std.posix.getenv(name) orelse return null;
+fn getEnv(name: [:0]const u8) ?[]const u8 {
+    const val = provider_types.getenv(name) orelse return null;
     if (val.len == 0) return null;
     return val;
 }

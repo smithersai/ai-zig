@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Zig AI SDK - A comprehensive AI SDK for Zig, ported from the Vercel AI SDK. Provides unified interfaces for 30+ AI providers including OpenAI, Anthropic, Google, Azure, AWS Bedrock, Mistral, and more. Supports text generation, streaming, tool calling, embeddings, image generation, speech synthesis, and transcription.
 
-**Requirements**: Zig 0.15.0 or later
+**Requirements**: Zig 0.17.1
 
 ## Build Commands
 

@@ -110,7 +110,7 @@ pub const TogetherAIProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("TOGETHER_AI_API_KEY");
+    return getenv("TOGETHER_AI_API_KEY");
 }
 
 /// Caller owns the returned HashMap and must call deinit() when done.
@@ -142,7 +142,6 @@ pub fn createTogetherAIWithSettings(
 ) TogetherAIProvider {
     return TogetherAIProvider.init(allocator, settings);
 }
-
 
 // ============================================================================
 // Unit Tests
@@ -540,3 +539,5 @@ test "TogetherAIProvider common model names" {
     try std.testing.expectEqualStrings("mistralai/Mixtral-8x7B-Instruct-v0.1", mixtral.getModelId());
     try std.testing.expectEqualStrings("Qwen/Qwen2.5-7B-Instruct-Turbo", qwen.getModelId());
 }
+
+const getenv = @import("provider").getenv;

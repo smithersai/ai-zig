@@ -83,12 +83,12 @@ pub const CohereRerankingModel = struct {
         };
 
         // Build request body
-        var body = std.json.ObjectMap.init(request_allocator);
-        body.put("model", .{ .string = self.model_id }) catch |err| {
+        var body = std.json.ObjectMap.empty;
+        body.put(request_allocator, "model", .{ .string = self.model_id }) catch |err| {
             callback(null, err, callback_context);
             return;
         };
-        body.put("query", .{ .string = query }) catch |err| {
+        body.put(request_allocator, "query", .{ .string = query }) catch |err| {
             callback(null, err, callback_context);
             return;
         };
@@ -100,7 +100,7 @@ pub const CohereRerankingModel = struct {
                 return;
             };
         }
-        body.put("documents", .{ .array = docs }) catch |err| {
+        body.put(request_allocator, "documents", .{ .array = docs }) catch |err| {
             callback(null, err, callback_context);
             return;
         };
@@ -110,7 +110,7 @@ pub const CohereRerankingModel = struct {
                 callback(null, err, callback_context);
                 return;
             };
-            body.put("top_n", .{ .integer = n_val }) catch |err| {
+            body.put(request_allocator, "top_n", .{ .integer = n_val }) catch |err| {
                 callback(null, err, callback_context);
                 return;
             };
@@ -122,7 +122,7 @@ pub const CohereRerankingModel = struct {
                 callback(null, err, callback_context);
                 return;
             };
-            body.put("max_tokens_per_doc", .{ .integer = max_tokens_val }) catch |err| {
+            body.put(request_allocator, "max_tokens_per_doc", .{ .integer = max_tokens_val }) catch |err| {
                 callback(null, err, callback_context);
                 return;
             };

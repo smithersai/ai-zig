@@ -691,7 +691,7 @@ test "rejects event stream exceeding buffer limit" {
     var event_count: usize = 0;
 
     // Feed data that exceeds the buffer limit (no newline so it accumulates)
-    const chunk = "data: " ++ "x" ** 70;
+    const chunk = "data: " ++ @as([70]u8, @splat('x'));
     const result = parser.feed(chunk, struct {
         fn handler(ctx: ?*anyopaque, _: EventSourceParser.Event) void {
             const count: *usize = @ptrCast(@alignCast(ctx));

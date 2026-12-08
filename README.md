@@ -278,7 +278,7 @@ zig-ai-sdk/
 
 ## Requirements
 
-- Zig 0.15.0 or later
+- Zig 0.17.1
 
 ## Testing
 

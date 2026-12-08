@@ -110,7 +110,7 @@ pub const FireworksProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("FIREWORKS_API_KEY");
+    return getenv("FIREWORKS_API_KEY");
 }
 
 /// Caller owns the returned HashMap and must call deinit() when done.
@@ -142,7 +142,6 @@ pub fn createFireworksWithSettings(
 ) FireworksProvider {
     return FireworksProvider.init(allocator, settings);
 }
-
 
 // ============================================================================
 // Unit Tests
@@ -512,7 +511,7 @@ test "FireworksProvider with very long model ID" {
     var provider = createFireworks(allocator);
     defer provider.deinit();
 
-    const long_model_id = "accounts/fireworks/models/" ++ "a" ** 200;
+    const long_model_id = "accounts/fireworks/models/" ++ @as([200]u8, @splat('a'));
     const model = provider.languageModel(long_model_id);
 
     try std.testing.expect(model.model_id.len > 100);
@@ -549,3 +548,5 @@ test "getApiKeyFromEnv returns optional" {
     _ = result; // May be null or a string, both are valid
     try std.testing.expect(true);
 }
+
+const getenv = @import("provider").getenv;

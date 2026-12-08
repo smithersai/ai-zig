@@ -111,7 +111,7 @@ pub const LumaProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("LUMA_API_KEY");
+    return getenv("LUMA_API_KEY");
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
@@ -251,3 +251,5 @@ test "LumaProvider settings default http_client is null" {
     defer prov.deinit();
     try std.testing.expect(prov.settings.http_client == null);
 }
+
+const getenv = @import("provider").getenv;

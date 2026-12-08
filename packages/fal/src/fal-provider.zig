@@ -179,7 +179,7 @@ pub const FalProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("FAL_API_KEY") orelse std.posix.getenv("FAL_KEY");
+    return getenv("FAL_API_KEY") orelse getenv("FAL_KEY");
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
@@ -434,3 +434,5 @@ test "FalProviderSettings with api_key" {
     try std.testing.expectEqualStrings("test-key-123", settings.api_key.?);
     try std.testing.expect(settings.base_url == null);
 }
+
+const getenv = @import("provider").getenv;

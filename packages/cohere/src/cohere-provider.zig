@@ -170,7 +170,7 @@ pub const CohereProvider = struct {
 
 /// Get API key from environment
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("COHERE_API_KEY");
+    return getenv("COHERE_API_KEY");
 }
 
 /// Headers function for config.
@@ -208,7 +208,6 @@ pub fn createCohereWithSettings(
 ) CohereProvider {
     return CohereProvider.init(allocator, settings);
 }
-
 
 test "CohereProvider basic" {
     const allocator = std.testing.allocator;
@@ -250,3 +249,5 @@ test "CohereProvider reranking model" {
     const model = provider.rerankingModel("rerank-v3.5");
     try std.testing.expectEqualStrings("rerank-v3.5", model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

@@ -119,21 +119,21 @@ pub fn serializeToolsToJson(
     var array = std.json.Array.init(allocator);
 
     for (tools) |tool| {
-        var obj = std.json.ObjectMap.init(allocator);
-        try obj.put("type", .{ .string = tool.type });
+        var obj = std.json.ObjectMap.empty;
+        try obj.put(allocator, "type", .{ .string = tool.type });
 
-        var func_obj = std.json.ObjectMap.init(allocator);
-        try func_obj.put("name", .{ .string = tool.function.name });
+        var func_obj = std.json.ObjectMap.empty;
+        try func_obj.put(allocator, "name", .{ .string = tool.function.name });
         if (tool.function.description) |desc| {
-            try func_obj.put("description", .{ .string = desc });
+            try func_obj.put(allocator, "description", .{ .string = desc });
         }
         const params_std_json = try tool.function.parameters.toStdJson(allocator);
-        try func_obj.put("parameters", params_std_json);
+        try func_obj.put(allocator, "parameters", params_std_json);
         if (tool.function.strict) |strict| {
-            try func_obj.put("strict", .{ .bool = strict });
+            try func_obj.put(allocator, "strict", .{ .bool = strict });
         }
 
-        try obj.put("function", .{ .object = func_obj });
+        try obj.put(allocator, "function", .{ .object = func_obj });
         try array.append(.{ .object = obj });
     }
 

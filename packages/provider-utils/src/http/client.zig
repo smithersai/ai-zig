@@ -248,7 +248,7 @@ pub const RequestBuilder = struct {
                 .url = "",
                 .headers = &.{},
             },
-            .headers_list = .{},
+            .headers_list = .empty,
             .allocator = allocator,
         };
     }

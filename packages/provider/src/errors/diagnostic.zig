@@ -209,7 +209,7 @@ test "ErrorDiagnostic setMessage and message" {
 
 test "ErrorDiagnostic setMessage truncates long messages" {
     var diag: ErrorDiagnostic = .{};
-    const long_msg = "x" ** (ErrorDiagnostic.message_capacity + 100);
+    const long_msg = &@as([(ErrorDiagnostic.message_capacity + 100)]u8, @splat('x'));
     diag.setMessage(long_msg);
     try std.testing.expectEqual(@as(u16, ErrorDiagnostic.message_capacity), diag._message_len);
     try std.testing.expectEqual(@as(usize, ErrorDiagnostic.message_capacity), diag.message().?.len);
@@ -224,7 +224,7 @@ test "ErrorDiagnostic setResponseBody and responseBody" {
 
 test "ErrorDiagnostic setResponseBody truncates" {
     var diag: ErrorDiagnostic = .{};
-    const long_body = "y" ** (ErrorDiagnostic.response_body_capacity + 100);
+    const long_body = &@as([(ErrorDiagnostic.response_body_capacity + 100)]u8, @splat('y'));
     diag.setResponseBody(long_body);
     try std.testing.expectEqual(@as(u16, ErrorDiagnostic.response_body_capacity), diag._response_body_len);
 }
@@ -295,9 +295,9 @@ test "ErrorDiagnostic format" {
     diag.populateFromResponse(429, "{\"error\":{\"message\":\"Rate limit exceeded\"}}");
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    try diag.format(fbs.writer());
-    const result = fbs.getWritten();
+    var fbs = std.Io.Writer.fixed(&buf);
+    try diag.format(&fbs);
+    const result = fbs.buffered();
     try std.testing.expectEqualStrings("[openai] rate_limit (HTTP 429): Rate limit exceeded [retryable]", result);
 }
 
@@ -308,8 +308,8 @@ test "ErrorDiagnostic format without provider" {
     diag.setMessage("Invalid API key");
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    try diag.format(fbs.writer());
-    const result = fbs.getWritten();
+    var fbs = std.Io.Writer.fixed(&buf);
+    try diag.format(&fbs);
+    const result = fbs.buffered();
     try std.testing.expectEqualStrings("authentication (HTTP 401): Invalid API key", result);
 }

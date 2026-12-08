@@ -106,11 +106,11 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
             };
 
         // Build request body
-        var body = std.json.ObjectMap.init(request_allocator);
+        var body = std.json.ObjectMap.empty;
 
         if (values.len == 1) {
             // Single embedding request
-            try body.put("model", .{ .string = std.fmt.allocPrint(
+            try body.put(request_allocator, "model", .{ .string = std.fmt.allocPrint(
                 request_allocator,
                 "models/{s}",
                 .{self.model_id},
@@ -119,10 +119,10 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
                 return;
             } });
 
-            var content = std.json.ObjectMap.init(request_allocator);
+            var content = std.json.ObjectMap.empty;
             var parts = std.json.Array.init(request_allocator);
-            var part = std.json.ObjectMap.init(request_allocator);
-            part.put("text", .{ .string = values[0] }) catch |err| {
+            var part = std.json.ObjectMap.empty;
+            part.put(request_allocator, "text", .{ .string = values[0] }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -130,11 +130,11 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
-            content.put("parts", .{ .array = parts }) catch |err| {
+            content.put(request_allocator, "parts", .{ .array = parts }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
-            body.put("content", .{ .object = content }) catch |err| {
+            body.put(request_allocator, "content", .{ .object = content }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -142,8 +142,8 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
             // Batch embedding request
             var requests = std.json.Array.init(request_allocator);
             for (values) |value| {
-                var req = std.json.ObjectMap.init(request_allocator);
-                req.put("model", .{ .string = std.fmt.allocPrint(
+                var req = std.json.ObjectMap.empty;
+                req.put(request_allocator, "model", .{ .string = std.fmt.allocPrint(
                     request_allocator,
                     "models/{s}",
                     .{self.model_id},
@@ -155,15 +155,15 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
                     return;
                 };
 
-                var content = std.json.ObjectMap.init(request_allocator);
-                content.put("role", .{ .string = "user" }) catch |err| {
+                var content = std.json.ObjectMap.empty;
+                content.put(request_allocator, "role", .{ .string = "user" }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
 
                 var parts = std.json.Array.init(request_allocator);
-                var part = std.json.ObjectMap.init(request_allocator);
-                part.put("text", .{ .string = value }) catch |err| {
+                var part = std.json.ObjectMap.empty;
+                part.put(request_allocator, "text", .{ .string = value }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
@@ -171,12 +171,12 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
-                content.put("parts", .{ .array = parts }) catch |err| {
+                content.put(request_allocator, "parts", .{ .array = parts }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
 
-                req.put("content", .{ .object = content }) catch |err| {
+                req.put(request_allocator, "content", .{ .object = content }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
@@ -188,13 +188,13 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
-                        req.put("outputDimensionality", .{ .integer = dim_val }) catch |err| {
+                        req.put(request_allocator, "outputDimensionality", .{ .integer = dim_val }) catch |err| {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
                     }
                     if (opts.task_type) |task| {
-                        req.put("taskType", .{ .string = task.toString() }) catch |err| {
+                        req.put(request_allocator, "taskType", .{ .string = task.toString() }) catch |err| {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
@@ -206,7 +206,7 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
                     return;
                 };
             }
-            body.put("requests", .{ .array = requests }) catch |err| {
+            body.put(request_allocator, "requests", .{ .array = requests }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -227,8 +227,8 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
         };
 
         // Serialize request body
-        var body_buffer = std.ArrayList(u8).empty;
-        std.json.stringify(.{ .object = body }, .{}, body_buffer.writer(request_allocator)) catch |err| {
+        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
+        std.json.Stringify.value(.{ .object = body }, .{}, &body_buffer.writer) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -265,7 +265,7 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
                 .method = .POST,
                 .url = url,
                 .headers = header_list.items,
-                .body = body_buffer.items,
+                .body = body_buffer.written(),
             },
             request_allocator,
             struct {

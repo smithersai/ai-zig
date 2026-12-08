@@ -145,7 +145,7 @@ pub const ElevenLabsProvider = struct {
 };
 
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("ELEVENLABS_API_KEY");
+    return getenv("ELEVENLABS_API_KEY");
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
@@ -514,7 +514,7 @@ test "ElevenLabsProvider edge case: very long model ID" {
     var provider = createElevenLabs(allocator);
     defer provider.deinit();
 
-    const long_id = "a" ** 100;
+    const long_id = &@as([100]u8, @splat('a'));
     const model = provider.speech(long_id);
 
     try std.testing.expectEqualStrings(long_id, model.getModelId());
@@ -530,3 +530,5 @@ test "ElevenLabsProvider edge case: special characters in model ID" {
 
     try std.testing.expectEqualStrings(special_id, model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

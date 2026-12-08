@@ -95,8 +95,8 @@ pub const GoogleGenerativeAILanguageModel = struct {
         };
 
         // Serialize request body
-        var body_buffer = std.ArrayList(u8).empty;
-        std.json.stringify(request_body, .{}, body_buffer.writer(request_allocator)) catch |err| {
+        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
+        std.json.Stringify.value(request_body, .{}, &body_buffer.writer) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -133,7 +133,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
                 .method = .POST,
                 .url = url,
                 .headers = header_list.items,
-                .body = body_buffer.items,
+                .body = body_buffer.written(),
             },
             request_allocator,
             struct {
@@ -208,12 +208,12 @@ pub const GoogleGenerativeAILanguageModel = struct {
                             if (part.functionCall) |fc| {
                                 var args_str: []const u8 = "{}";
                                 if (fc.args) |args| {
-                                    var args_buffer = std.ArrayList(u8).empty;
-                                    std.json.stringify(args, .{}, args_buffer.writer(request_allocator)) catch |err| {
+                                    var args_buffer: std.Io.Writer.Allocating = .init(request_allocator);
+                                    std.json.Stringify.value(args, .{}, &args_buffer.writer) catch |err| {
                                         callback(callback_context, .{ .failure = err });
                                         return;
                                     };
-                                    args_str = result_allocator.dupe(u8, args_buffer.items) catch |err| {
+                                    args_str = result_allocator.dupe(u8, args_buffer.written()) catch |err| {
                                         callback(callback_context, .{ .failure = err });
                                         return;
                                     };
@@ -355,12 +355,12 @@ pub const GoogleGenerativeAILanguageModel = struct {
                                     if (part.functionCall) |fc| {
                                         var args_str: []const u8 = "{}";
                                         if (fc.args) |args| {
-                                            var args_buffer = std.ArrayList(u8).empty;
-                                            std.json.stringify(args, .{}, args_buffer.writer(self.request_allocator)) catch |err| {
+                                            var args_buffer: std.Io.Writer.Allocating = .init(self.request_allocator);
+                                            std.json.Stringify.value(args, .{}, &args_buffer.writer) catch |err| {
                                                 self.callbacks.on_error(self.callbacks.ctx, err);
                                                 return;
                                             };
-                                            args_str = self.result_allocator.dupe(u8, args_buffer.items) catch "{}";
+                                            args_str = self.result_allocator.dupe(u8, args_buffer.written()) catch "{}";
                                         }
                                         self.callbacks.on_part(self.callbacks.ctx, .{
                                             .tool_call = .{
@@ -454,8 +454,8 @@ pub const GoogleGenerativeAILanguageModel = struct {
         };
 
         // Serialize request body
-        var body_buffer = std.ArrayList(u8).empty;
-        std.json.stringify(request_body, .{}, body_buffer.writer(request_allocator)) catch |err| {
+        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
+        std.json.Stringify.value(request_body, .{}, &body_buffer.writer) catch |err| {
             callbacks.on_error(callbacks.ctx, err);
             arena.deinit();
             return;
@@ -491,7 +491,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
                 .method = .POST,
                 .url = url,
                 .headers = header_list.items,
-                .body = body_buffer.items,
+                .body = body_buffer.written(),
             },
             request_allocator,
             .{
@@ -525,7 +525,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
         allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
     ) !std.json.Value {
-        var body = std.json.ObjectMap.init(allocator);
+        var body = std.json.ObjectMap.empty;
 
         // Convert messages
         const is_gemma = options_mod.isGemmaModel(self.model_id);
@@ -538,78 +538,78 @@ pub const GoogleGenerativeAILanguageModel = struct {
         // Add contents
         var contents_array = std.json.Array.init(allocator);
         for (converted.contents) |content| {
-            var content_obj = std.json.ObjectMap.init(allocator);
-            try content_obj.put("role", .{ .string = content.role });
+            var content_obj = std.json.ObjectMap.empty;
+            try content_obj.put(allocator, "role", .{ .string = content.role });
 
             var parts_array = std.json.Array.init(allocator);
             for (content.parts) |part| {
                 const part_json = try @import("google-generative-ai-prompt.zig").serializeContentPart(allocator, part);
                 try parts_array.append(part_json);
             }
-            try content_obj.put("parts", .{ .array = parts_array });
+            try content_obj.put(allocator, "parts", .{ .array = parts_array });
 
             try contents_array.append(.{ .object = content_obj });
         }
-        try body.put("contents", .{ .array = contents_array });
+        try body.put(allocator, "contents", .{ .array = contents_array });
 
         // Add system instruction if present
         if (converted.system_instruction) |sys| {
-            var sys_obj = std.json.ObjectMap.init(allocator);
+            var sys_obj = std.json.ObjectMap.empty;
             var sys_parts = std.json.Array.init(allocator);
             for (sys.parts) |part| {
-                var part_obj = std.json.ObjectMap.init(allocator);
-                try part_obj.put("text", .{ .string = part.text });
+                var part_obj = std.json.ObjectMap.empty;
+                try part_obj.put(allocator, "text", .{ .string = part.text });
                 try sys_parts.append(.{ .object = part_obj });
             }
-            try sys_obj.put("parts", .{ .array = sys_parts });
-            try body.put("systemInstruction", .{ .object = sys_obj });
+            try sys_obj.put(allocator, "parts", .{ .array = sys_parts });
+            try body.put(allocator, "systemInstruction", .{ .object = sys_obj });
         }
 
         // Add generation config
-        var gen_config = std.json.ObjectMap.init(allocator);
+        var gen_config = std.json.ObjectMap.empty;
 
         if (call_options.max_output_tokens) |max_tokens| {
-            try gen_config.put("maxOutputTokens", .{ .integer = try provider_utils.safeCast(i64, max_tokens) });
+            try gen_config.put(allocator, "maxOutputTokens", .{ .integer = try provider_utils.safeCast(i64, max_tokens) });
         }
         if (call_options.temperature) |temp| {
-            try gen_config.put("temperature", .{ .float = temp });
+            try gen_config.put(allocator, "temperature", .{ .float = temp });
         }
         if (call_options.top_p) |top_p| {
-            try gen_config.put("topP", .{ .float = top_p });
+            try gen_config.put(allocator, "topP", .{ .float = top_p });
         }
         if (call_options.top_k) |top_k| {
-            try gen_config.put("topK", .{ .integer = try provider_utils.safeCast(i64, top_k) });
+            try gen_config.put(allocator, "topK", .{ .integer = try provider_utils.safeCast(i64, top_k) });
         }
         if (call_options.frequency_penalty) |freq| {
-            try gen_config.put("frequencyPenalty", .{ .float = freq });
+            try gen_config.put(allocator, "frequencyPenalty", .{ .float = freq });
         }
         if (call_options.presence_penalty) |pres| {
-            try gen_config.put("presencePenalty", .{ .float = pres });
+            try gen_config.put(allocator, "presencePenalty", .{ .float = pres });
         }
         if (call_options.seed) |seed| {
-            try gen_config.put("seed", .{ .integer = try provider_utils.safeCast(i64, seed) });
+            try gen_config.put(allocator, "seed", .{ .integer = try provider_utils.safeCast(i64, seed) });
         }
         if (call_options.stop_sequences) |stops| {
             var stops_array = std.json.Array.init(allocator);
             for (stops) |stop| {
                 try stops_array.append(.{ .string = stop });
             }
-            try gen_config.put("stopSequences", .{ .array = stops_array });
+            try gen_config.put(allocator, "stopSequences", .{ .array = stops_array });
         }
 
         // Add response format
         switch (call_options.response_format) {
             .json => |json_fmt| {
-                try gen_config.put("responseMimeType", .{ .string = "application/json" });
+                try gen_config.put(allocator, "responseMimeType", .{ .string = "application/json" });
                 if (json_fmt.schema) |schema| {
-                    try gen_config.put("responseSchema", schema);
+                    try gen_config.put(allocator, "responseSchema", schema);
                 }
             },
             .text => {},
         }
 
         if (gen_config.count() > 0) {
-            try body.put("generationConfig", .{ .object = gen_config });
+            try body.put(allocator, "generationConfig", .{ .object = gen_config });
         }
 
         // Add tools
@@ -622,61 +622,61 @@ pub const GoogleGenerativeAILanguageModel = struct {
 
         if (tools_result.function_declarations) |decls| {
             var tools_array = std.json.Array.init(allocator);
-            var func_decls_obj = std.json.ObjectMap.init(allocator);
+            var func_decls_obj = std.json.ObjectMap.empty;
             var func_decls_array = std.json.Array.init(allocator);
 
             for (decls) |decl| {
-                var decl_obj = std.json.ObjectMap.init(allocator);
-                try decl_obj.put("name", .{ .string = decl.name });
-                try decl_obj.put("description", .{ .string = decl.description });
-                try decl_obj.put("parameters", decl.parameters);
+                var decl_obj = std.json.ObjectMap.empty;
+                try decl_obj.put(allocator, "name", .{ .string = decl.name });
+                try decl_obj.put(allocator, "description", .{ .string = decl.description });
+                try decl_obj.put(allocator, "parameters", decl.parameters);
                 try func_decls_array.append(.{ .object = decl_obj });
             }
 
-            try func_decls_obj.put("functionDeclarations", .{ .array = func_decls_array });
+            try func_decls_obj.put(allocator, "functionDeclarations", .{ .array = func_decls_array });
             try tools_array.append(.{ .object = func_decls_obj });
-            try body.put("tools", .{ .array = tools_array });
+            try body.put(allocator, "tools", .{ .array = tools_array });
         }
 
         if (tools_result.provider_tools) |prov_tools| {
             var tools_array = std.json.Array.init(allocator);
             for (prov_tools) |prov_tool| {
-                var tool_obj = std.json.ObjectMap.init(allocator);
+                var tool_obj = std.json.ObjectMap.empty;
                 switch (prov_tool) {
                     .google_search => {
-                        try tool_obj.put("googleSearch", .{ .object = std.json.ObjectMap.init(allocator) });
+                        try tool_obj.put(allocator, "googleSearch", .{ .object = std.json.ObjectMap.empty });
                     },
                     .code_execution => {
-                        try tool_obj.put("codeExecution", .{ .object = std.json.ObjectMap.init(allocator) });
+                        try tool_obj.put(allocator, "codeExecution", .{ .object = std.json.ObjectMap.empty });
                     },
                     .url_context => {
-                        try tool_obj.put("urlContext", .{ .object = std.json.ObjectMap.init(allocator) });
+                        try tool_obj.put(allocator, "urlContext", .{ .object = std.json.ObjectMap.empty });
                     },
                     .google_maps => {
-                        try tool_obj.put("googleMaps", .{ .object = std.json.ObjectMap.init(allocator) });
+                        try tool_obj.put(allocator, "googleMaps", .{ .object = std.json.ObjectMap.empty });
                     },
                     else => {},
                 }
                 try tools_array.append(.{ .object = tool_obj });
             }
-            try body.put("tools", .{ .array = tools_array });
+            try body.put(allocator, "tools", .{ .array = tools_array });
         }
 
         if (tools_result.tool_config) |tc| {
-            var tc_obj = std.json.ObjectMap.init(allocator);
+            var tc_obj = std.json.ObjectMap.empty;
             if (tc.function_calling_config) |fcc| {
-                var fcc_obj = std.json.ObjectMap.init(allocator);
-                try fcc_obj.put("mode", .{ .string = fcc.mode.toString() });
+                var fcc_obj = std.json.ObjectMap.empty;
+                try fcc_obj.put(allocator, "mode", .{ .string = fcc.mode.toString() });
                 if (fcc.allowed_function_names) |names| {
                     var names_array = std.json.Array.init(allocator);
                     for (names) |name| {
                         try names_array.append(.{ .string = name });
                     }
-                    try fcc_obj.put("allowedFunctionNames", .{ .array = names_array });
+                    try fcc_obj.put(allocator, "allowedFunctionNames", .{ .array = names_array });
                 }
-                try tc_obj.put("functionCallingConfig", .{ .object = fcc_obj });
+                try tc_obj.put(allocator, "functionCallingConfig", .{ .object = fcc_obj });
             }
-            try body.put("toolConfig", .{ .object = tc_obj });
+            try body.put(allocator, "toolConfig", .{ .object = tc_obj });
         }
 
         // Add safety settings from provider options
@@ -687,22 +687,22 @@ pub const GoogleGenerativeAILanguageModel = struct {
                         var safety_arr = std.json.Array.init(allocator);
                         for (safety_value.array) |setting| {
                             if (setting == .object) {
-                                var setting_obj = std.json.ObjectMap.init(allocator);
+                                var setting_obj = std.json.ObjectMap.empty;
                                 if (setting.object.get("category")) |cat| {
                                     if (cat == .string) {
-                                        try setting_obj.put("category", .{ .string = cat.string });
+                                        try setting_obj.put(allocator, "category", .{ .string = cat.string });
                                     }
                                 }
                                 if (setting.object.get("threshold")) |thresh| {
                                     if (thresh == .string) {
-                                        try setting_obj.put("threshold", .{ .string = thresh.string });
+                                        try setting_obj.put(allocator, "threshold", .{ .string = thresh.string });
                                     }
                                 }
                                 try safety_arr.append(.{ .object = setting_obj });
                             }
                         }
                         if (safety_arr.items.len > 0) {
-                            try body.put("safetySettings", .{ .array = safety_arr });
+                            try body.put(allocator, "safetySettings", .{ .array = safety_arr });
                         }
                     }
                 }

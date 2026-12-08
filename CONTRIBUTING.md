@@ -4,7 +4,7 @@ Thank you for your interest in contributing to the Zig AI SDK!
 
 ## Development Setup
 
-1. **Install Zig**: Ensure you have Zig 0.13.0 or later installed
+1. **Install Zig**: Ensure you have Zig 0.17.1 installed
    ```bash
    # Check your Zig version
    zig version

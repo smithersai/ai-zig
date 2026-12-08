@@ -372,7 +372,7 @@ test "MockHttpClient streaming sends chunks" {
     const chunks = [_][]const u8{ "chunk1", "chunk2", "chunk3" };
     client.setStreamingChunks(&chunks);
 
-    var received_chunks = std.ArrayList([]const u8){};
+    var received_chunks = std.ArrayList([]const u8).empty;
     defer received_chunks.deinit(allocator);
     var completed = false;
 

@@ -241,12 +241,12 @@ pub const AzureOpenAIProvider = struct {
 
 /// Get resource name from environment
 fn getResourceNameFromEnv() ?[]const u8 {
-    return std.posix.getenv("AZURE_RESOURCE_NAME");
+    return getenv("AZURE_RESOURCE_NAME");
 }
 
 /// Get API key from environment
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("AZURE_API_KEY");
+    return getenv("AZURE_API_KEY");
 }
 
 /// Headers function for Azure config.
@@ -296,7 +296,6 @@ pub fn createAzureWithSettings(
 ) AzureOpenAIProvider {
     return AzureOpenAIProvider.init(allocator, settings);
 }
-
 
 test "AzureOpenAIProviderSettings defaults" {
     const settings = AzureOpenAIProviderSettings{};
@@ -774,3 +773,5 @@ test "Azure config URL construction" {
 
     try std.testing.expectEqualStrings("https://myresource.openai.azure.com/openai", url);
 }
+
+const getenv = @import("provider").getenv;

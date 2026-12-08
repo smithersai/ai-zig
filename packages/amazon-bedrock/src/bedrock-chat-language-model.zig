@@ -77,8 +77,8 @@ pub const BedrockChatLanguageModel = struct {
         }
 
         // Serialize request body
-        var body_buffer = std.ArrayList(u8).empty;
-        std.json.stringify(request_body, .{}, body_buffer.writer(request_allocator)) catch |err| {
+        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
+        std.json.Stringify.value(request_body, .{}, &body_buffer.writer) catch |err| {
             callback(null, err, callback_context);
             return;
         };
@@ -156,10 +156,10 @@ pub const BedrockChatLanguageModel = struct {
         allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
     ) !std.json.Value {
-        var body = std.json.ObjectMap.init(allocator);
+        var body = std.json.ObjectMap.empty;
 
         // Add model ID
-        try body.put("modelId", .{ .string = self.model_id });
+        try body.put(allocator, "modelId", .{ .string = self.model_id });
 
         // Build messages
         var messages = std.json.Array.init(allocator);
@@ -171,35 +171,35 @@ pub const BedrockChatLanguageModel = struct {
                     system_content = msg.content.system;
                 },
                 .user => {
-                    var message = std.json.ObjectMap.init(allocator);
-                    try message.put("role", .{ .string = "user" });
+                    var message = std.json.ObjectMap.empty;
+                    try message.put(allocator, "role", .{ .string = "user" });
 
                     var content = std.json.Array.init(allocator);
                     for (msg.content.user) |part| {
                         switch (part) {
                             .text => |t| {
-                                var text_obj = std.json.ObjectMap.init(allocator);
-                                try text_obj.put("text", .{ .string = t.text });
+                                var text_obj = std.json.ObjectMap.empty;
+                                try text_obj.put(allocator, "text", .{ .string = t.text });
                                 try content.append(.{ .object = text_obj });
                             },
                             .file => |f| {
                                 if (f.media_type) |mt| {
                                     if (std.mem.startsWith(u8, mt, "image/")) {
-                                        var image_obj = std.json.ObjectMap.init(allocator);
-                                        var source = std.json.ObjectMap.init(allocator);
+                                        var image_obj = std.json.ObjectMap.empty;
+                                        var source = std.json.ObjectMap.empty;
 
                                         switch (f.data) {
                                             .base64 => |data| {
-                                                try source.put("bytes", .{ .string = data });
+                                                try source.put(allocator, "bytes", .{ .string = data });
                                             },
                                             else => {},
                                         }
 
-                                        try image_obj.put("format", .{ .string = std.mem.trimLeft(u8, mt, "image/") });
-                                        try image_obj.put("source", .{ .object = source });
+                                        try image_obj.put(allocator, "format", .{ .string = std.mem.trimLeft(u8, mt, "image/") });
+                                        try image_obj.put(allocator, "source", .{ .object = source });
 
-                                        var wrapper = std.json.ObjectMap.init(allocator);
-                                        try wrapper.put("image", .{ .object = image_obj });
+                                        var wrapper = std.json.ObjectMap.empty;
+                                        try wrapper.put(allocator, "image", .{ .object = image_obj });
                                         try content.append(.{ .object = wrapper });
                                     }
                                 }
@@ -207,48 +207,48 @@ pub const BedrockChatLanguageModel = struct {
                         }
                     }
 
-                    try message.put("content", .{ .array = content });
+                    try message.put(allocator, "content", .{ .array = content });
                     try messages.append(.{ .object = message });
                 },
                 .assistant => {
-                    var message = std.json.ObjectMap.init(allocator);
-                    try message.put("role", .{ .string = "assistant" });
+                    var message = std.json.ObjectMap.empty;
+                    try message.put(allocator, "role", .{ .string = "assistant" });
 
                     var content = std.json.Array.init(allocator);
                     for (msg.content.assistant) |part| {
                         switch (part) {
                             .text => |t| {
-                                var text_obj = std.json.ObjectMap.init(allocator);
-                                try text_obj.put("text", .{ .string = t.text });
+                                var text_obj = std.json.ObjectMap.empty;
+                                try text_obj.put(allocator, "text", .{ .string = t.text });
                                 try content.append(.{ .object = text_obj });
                             },
                             .tool_call => |tc| {
-                                var tool_use = std.json.ObjectMap.init(allocator);
-                                try tool_use.put("toolUseId", .{ .string = tc.tool_call_id });
-                                try tool_use.put("name", .{ .string = tc.tool_name });
+                                var tool_use = std.json.ObjectMap.empty;
+                                try tool_use.put(allocator, "toolUseId", .{ .string = tc.tool_call_id });
+                                try tool_use.put(allocator, "name", .{ .string = tc.tool_name });
 
                                 const parsed = try std.json.parseFromSlice(std.json.Value, allocator, tc.input, .{});
-                                try tool_use.put("input", parsed.value);
+                                try tool_use.put(allocator, "input", parsed.value);
 
-                                var wrapper = std.json.ObjectMap.init(allocator);
-                                try wrapper.put("toolUse", .{ .object = tool_use });
+                                var wrapper = std.json.ObjectMap.empty;
+                                try wrapper.put(allocator, "toolUse", .{ .object = tool_use });
                                 try content.append(.{ .object = wrapper });
                             },
                             else => {},
                         }
                     }
 
-                    try message.put("content", .{ .array = content });
+                    try message.put(allocator, "content", .{ .array = content });
                     try messages.append(.{ .object = message });
                 },
                 .tool => {
-                    var message = std.json.ObjectMap.init(allocator);
-                    try message.put("role", .{ .string = "user" });
+                    var message = std.json.ObjectMap.empty;
+                    try message.put(allocator, "role", .{ .string = "user" });
 
                     var content = std.json.Array.init(allocator);
                     for (msg.content.tool) |part| {
-                        var tool_result = std.json.ObjectMap.init(allocator);
-                        try tool_result.put("toolUseId", .{ .string = part.tool_call_id });
+                        var tool_result = std.json.ObjectMap.empty;
+                        try tool_result.put(allocator, "toolUseId", .{ .string = part.tool_call_id });
 
                         const output_text = switch (part.output) {
                             .text => |t| t.value,
@@ -260,90 +260,90 @@ pub const BedrockChatLanguageModel = struct {
                         };
 
                         var result_content = std.json.Array.init(allocator);
-                        var text_obj = std.json.ObjectMap.init(allocator);
-                        try text_obj.put("text", .{ .string = output_text });
+                        var text_obj = std.json.ObjectMap.empty;
+                        try text_obj.put(allocator, "text", .{ .string = output_text });
                         try result_content.append(.{ .object = text_obj });
-                        try tool_result.put("content", .{ .array = result_content });
+                        try tool_result.put(allocator, "content", .{ .array = result_content });
 
                         // Check for error
                         switch (part.output) {
                             .error_text, .error_json, .execution_denied => {
-                                try tool_result.put("status", .{ .string = "error" });
+                                try tool_result.put(allocator, "status", .{ .string = "error" });
                             },
                             else => {},
                         }
 
-                        var wrapper = std.json.ObjectMap.init(allocator);
-                        try wrapper.put("toolResult", .{ .object = tool_result });
+                        var wrapper = std.json.ObjectMap.empty;
+                        try wrapper.put(allocator, "toolResult", .{ .object = tool_result });
                         try content.append(.{ .object = wrapper });
                     }
 
-                    try message.put("content", .{ .array = content });
+                    try message.put(allocator, "content", .{ .array = content });
                     try messages.append(.{ .object = message });
                 },
             }
         }
 
-        try body.put("messages", .{ .array = messages });
+        try body.put(allocator, "messages", .{ .array = messages });
 
         // Add system prompt
         if (system_content) |sys| {
             var system_array = std.json.Array.init(allocator);
-            var sys_obj = std.json.ObjectMap.init(allocator);
-            try sys_obj.put("text", .{ .string = sys });
+            var sys_obj = std.json.ObjectMap.empty;
+            try sys_obj.put(allocator, "text", .{ .string = sys });
             try system_array.append(.{ .object = sys_obj });
-            try body.put("system", .{ .array = system_array });
+            try body.put(allocator, "system", .{ .array = system_array });
         }
 
         // Add inference config
-        var inference_config = std.json.ObjectMap.init(allocator);
+        var inference_config = std.json.ObjectMap.empty;
 
         if (call_options.max_output_tokens) |max_tokens| {
-            try inference_config.put("maxTokens", .{ .integer = try provider_utils.safeCast(i64, max_tokens) });
+            try inference_config.put(allocator, "maxTokens", .{ .integer = try provider_utils.safeCast(i64, max_tokens) });
         }
         if (call_options.temperature) |temp| {
-            try inference_config.put("temperature", .{ .float = temp });
+            try inference_config.put(allocator, "temperature", .{ .float = temp });
         }
         if (call_options.top_p) |top_p| {
-            try inference_config.put("topP", .{ .float = top_p });
+            try inference_config.put(allocator, "topP", .{ .float = top_p });
         }
         if (call_options.stop_sequences) |stops| {
             var stops_array = std.json.Array.init(allocator);
             for (stops) |stop| {
                 try stops_array.append(.{ .string = stop });
             }
-            try inference_config.put("stopSequences", .{ .array = stops_array });
+            try inference_config.put(allocator, "stopSequences", .{ .array = stops_array });
         }
 
         if (inference_config.count() > 0) {
-            try body.put("inferenceConfig", .{ .object = inference_config });
+            try body.put(allocator, "inferenceConfig", .{ .object = inference_config });
         }
 
         // Add tools if present
         if (call_options.tools) |tools| {
-            var tool_config = std.json.ObjectMap.init(allocator);
+            var tool_config = std.json.ObjectMap.empty;
             var tools_array = std.json.Array.init(allocator);
 
             for (tools) |tool| {
                 switch (tool) {
                     .function => |func| {
-                        var tool_spec = std.json.ObjectMap.init(allocator);
-                        try tool_spec.put("name", .{ .string = func.name });
+                        var tool_spec = std.json.ObjectMap.empty;
+                        try tool_spec.put(allocator, "name", .{ .string = func.name });
                         if (func.description) |desc| {
-                            try tool_spec.put("description", .{ .string = desc });
+                            try tool_spec.put(allocator, "description", .{ .string = desc });
                         }
-                        try tool_spec.put("inputSchema", func.input_schema);
+                        try tool_spec.put(allocator, "inputSchema", func.input_schema);
 
-                        var tool_obj = std.json.ObjectMap.init(allocator);
-                        try tool_obj.put("toolSpec", .{ .object = tool_spec });
+                        var tool_obj = std.json.ObjectMap.empty;
+                        try tool_obj.put(allocator, "toolSpec", .{ .object = tool_spec });
                         try tools_array.append(.{ .object = tool_obj });
                     },
                     else => {},
                 }
             }
 
-            try tool_config.put("tools", .{ .array = tools_array });
-            try body.put("toolConfig", .{ .object = tool_config });
+            try tool_config.put(allocator, "tools", .{ .array = tools_array });
+            try body.put(allocator, "toolConfig", .{ .object = tool_config });
         }
 
         return .{ .object = body };

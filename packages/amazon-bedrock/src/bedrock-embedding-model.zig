@@ -83,7 +83,7 @@ pub const BedrockEmbeddingModel = struct {
 
         // For Cohere, we can batch embeddings
         if (is_cohere and values.len > 1) {
-            var body = std.json.ObjectMap.init(request_allocator);
+            var body = std.json.ObjectMap.empty;
 
             var texts = std.json.Array.init(request_allocator);
             for (values) |value| {
@@ -92,11 +92,11 @@ pub const BedrockEmbeddingModel = struct {
                     return;
                 };
             }
-            body.put("texts", .{ .array = texts }) catch |err| {
+            body.put(request_allocator, "texts", .{ .array = texts }) catch |err| {
                 callback(null, err, callback_context);
                 return;
             };
-            body.put("input_type", .{ .string = "search_document" }) catch |err| {
+            body.put(request_allocator, "input_type", .{ .string = "search_document" }) catch |err| {
                 callback(null, err, callback_context);
                 return;
             };
@@ -105,8 +105,8 @@ pub const BedrockEmbeddingModel = struct {
             // Make request and parse response...
         } else if (is_titan) {
             // Titan processes one at a time
-            var body = std.json.ObjectMap.init(request_allocator);
-            body.put("inputText", .{ .string = values[0] }) catch |err| {
+            var body = std.json.ObjectMap.empty;
+            body.put(request_allocator, "inputText", .{ .string = values[0] }) catch |err| {
                 callback(null, err, callback_context);
                 return;
             };

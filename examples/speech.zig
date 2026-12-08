@@ -8,10 +8,8 @@ const ai = @import("ai");
 const openai = @import("openai");
 const elevenlabs = @import("elevenlabs");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     std.debug.print("Text-to-Speech Example\n", .{});
     std.debug.print("======================\n\n", .{});

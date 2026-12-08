@@ -17,10 +17,8 @@ const documents = [_][]const u8{
     "Machine learning models require large datasets for training.",
 };
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     std.debug.print("Embeddings Example\n", .{});
     std.debug.print("==================\n\n", .{});

@@ -130,9 +130,7 @@ pub const VERSION = "0.1.0";
 pub fn generateId(allocator: std.mem.Allocator) ![]const u8 {
     var prng = std.Random.DefaultPrng.init(blk: {
         var seed: u64 = undefined;
-        std.posix.getrandom(std.mem.asBytes(&seed)) catch {
-            seed = provider_utils.safeCast(u64, std.time.milliTimestamp()) catch 0;
-        };
+        std.Io.Threaded.global_single_threaded.io().random(std.mem.asBytes(&seed));
         break :blk seed;
     });
 

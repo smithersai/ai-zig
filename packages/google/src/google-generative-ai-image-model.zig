@@ -112,12 +112,12 @@ pub const GoogleGenerativeAIImageModel = struct {
         };
 
         // Build request body
-        var body = std.json.ObjectMap.init(request_allocator);
+        var body = std.json.ObjectMap.empty;
 
         // Instances
         var instances = std.json.Array.init(request_allocator);
-        var instance = std.json.ObjectMap.init(request_allocator);
-        instance.put("prompt", .{ .string = call_options.prompt }) catch |err| {
+        var instance = std.json.ObjectMap.empty;
+        instance.put(request_allocator, "prompt", .{ .string = call_options.prompt }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -125,24 +125,24 @@ pub const GoogleGenerativeAIImageModel = struct {
             callback(callback_context, .{ .failure = err });
             return;
         };
-        body.put("instances", .{ .array = instances }) catch |err| {
+        body.put(request_allocator, "instances", .{ .array = instances }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
 
         // Parameters
-        var parameters = std.json.ObjectMap.init(request_allocator);
+        var parameters = std.json.ObjectMap.empty;
         const sample_count = provider_utils.safeCast(i64, call_options.n orelse 1) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
-        parameters.put("sampleCount", .{ .integer = sample_count }) catch |err| {
+        parameters.put(request_allocator, "sampleCount", .{ .integer = sample_count }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
 
         if (call_options.aspect_ratio) |ar| {
-            parameters.put("aspectRatio", .{ .string = ar }) catch |err| {
+            parameters.put(request_allocator, "aspectRatio", .{ .string = ar }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -151,20 +151,20 @@ pub const GoogleGenerativeAIImageModel = struct {
         // Add provider options
         if (provider_options) |opts| {
             if (opts.person_generation) |pg| {
-                parameters.put("personGeneration", .{ .string = pg.toString() }) catch |err| {
+                parameters.put(request_allocator, "personGeneration", .{ .string = pg.toString() }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
             }
             if (opts.aspect_ratio) |ar| {
-                parameters.put("aspectRatio", .{ .string = ar.toString() }) catch |err| {
+                parameters.put(request_allocator, "aspectRatio", .{ .string = ar.toString() }) catch |err| {
                     callback(callback_context, .{ .failure = err });
                     return;
                 };
             }
         }
 
-        body.put("parameters", .{ .object = parameters }) catch |err| {
+        body.put(request_allocator, "parameters", .{ .object = parameters }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -184,8 +184,8 @@ pub const GoogleGenerativeAIImageModel = struct {
         };
 
         // Serialize request body
-        var body_buffer = std.ArrayList(u8).empty;
-        std.json.stringify(.{ .object = body }, .{}, body_buffer.writer(request_allocator)) catch |err| {
+        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
+        std.json.Stringify.value(.{ .object = body }, .{}, &body_buffer.writer) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -222,7 +222,7 @@ pub const GoogleGenerativeAIImageModel = struct {
                 .method = .POST,
                 .url = url,
                 .headers = header_list.items,
-                .body = body_buffer.items,
+                .body = body_buffer.written(),
             },
             request_allocator,
             struct {
@@ -288,7 +288,7 @@ pub const GoogleGenerativeAIImageModel = struct {
             .images = .{ .base64 = images_list.toOwnedSlice(result_allocator) catch &[_][]const u8{} },
             .warnings = warnings.toOwnedSlice(request_allocator) catch &[_]shared.SharedV3Warning{},
             .response = .{
-                .timestamp = std.time.milliTimestamp(),
+                .timestamp = @import("provider").wallMillis(),
                 .model_id = self.model_id,
             },
         };

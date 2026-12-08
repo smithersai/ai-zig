@@ -91,8 +91,8 @@ pub const MistralEmbeddingModel = struct {
         };
 
         // Build request body
-        var body = std.json.ObjectMap.init(request_allocator);
-        body.put("model", .{ .string = self.model_id }) catch |err| {
+        var body = std.json.ObjectMap.empty;
+        body.put(request_allocator, "model", .{ .string = self.model_id }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -104,11 +104,11 @@ pub const MistralEmbeddingModel = struct {
                 return;
             };
         }
-        body.put("input", .{ .array = input }) catch |err| {
+        body.put(request_allocator, "input", .{ .array = input }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
-        body.put("encoding_format", .{ .string = "float" }) catch |err| {
+        body.put(request_allocator, "encoding_format", .{ .string = "float" }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };

@@ -8,10 +8,8 @@ const ai = @import("ai");
 const openai = @import("openai");
 const anthropic = @import("anthropic");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
     _ = allocator; // Not used in this example since we're just demonstrating patterns
 
     std.debug.print("Error Handling Example\n", .{});
@@ -148,7 +146,7 @@ pub fn main() !void {
     std.debug.print("      }}) catch |err| {{\n", .{});
     std.debug.print("          if (attempt < max_attempts - 1) {{\n", .{});
     std.debug.print("              std.debug.print(\"Attempt {{}} failed, retrying...\\n\", .{{attempt + 1}});\n", .{});
-    std.debug.print("              std.Thread.sleep(delay_ms * std.time.ns_per_ms);\n", .{});
+    std.debug.print("              try io.sleep(.fromMilliseconds(delay_ms), .awake);\n", .{});
     std.debug.print("              delay_ms *= 2;  // Exponential backoff\n", .{});
     std.debug.print("              continue;\n", .{});
     std.debug.print("          }}\n", .{});
@@ -213,7 +211,7 @@ pub fn main() !void {
     std.debug.print("    4. Consider request batching or throttling\n", .{});
     std.debug.print("\n", .{});
     std.debug.print("  Authentication Errors:\n", .{});
-    std.debug.print("    1. Verify API key is set: std.posix.getenv(\"OPENAI_API_KEY\")\n", .{});
+    std.debug.print("    1. Verify API key is set: getenv(\"OPENAI_API_KEY\")\n", .{});
     std.debug.print("    2. Check key has correct permissions\n", .{});
     std.debug.print("    3. Verify API key format matches provider\n", .{});
     std.debug.print("    4. DO NOT retry - fix credentials first\n", .{});
@@ -315,4 +313,8 @@ pub fn main() !void {
     std.debug.print("- Implement exponential backoff for manual retries\n", .{});
     std.debug.print("- Handle streaming errors in the on_error callback\n", .{});
     std.debug.print("- Always clean up resources with defer result.deinit()\n", .{});
+}
+
+fn getenv(name: [:0]const u8) ?[]const u8 {
+    return std.mem.span(std.c.getenv(name) orelse return null);
 }

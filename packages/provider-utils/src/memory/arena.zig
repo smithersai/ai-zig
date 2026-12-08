@@ -38,7 +38,7 @@ pub const RequestArena = struct {
 
     /// Duplicate a null-terminated string into the arena
     pub fn dupeZ(self: *Self, data: []const u8) ![:0]u8 {
-        return self.allocator().dupeZ(u8, data);
+        return self.allocator().dupeSentinel(u8, data, 0);
     }
 };
 
@@ -75,7 +75,7 @@ pub const ResponseArena = struct {
 
     /// Duplicate a null-terminated string for user ownership
     pub fn dupeZ(self: *Self, data: []const u8) ![:0]u8 {
-        return self.allocator().dupeZ(u8, data);
+        return self.allocator().dupeSentinel(u8, data, 0);
     }
 
     /// Create a single item in the response arena
@@ -100,7 +100,7 @@ pub const StreamingArena = struct {
     /// Initialize a new streaming arena
     pub fn init(backing_allocator: std.mem.Allocator) Self {
         return .{
-            .chunk_arenas = .{},
+            .chunk_arenas = .empty,
             .backing_allocator = backing_allocator,
             .current_chunk = 0,
         };

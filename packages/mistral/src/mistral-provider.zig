@@ -158,7 +158,7 @@ pub const MistralProvider = struct {
 
 /// Get API key from environment
 fn getApiKeyFromEnv() ?[]const u8 {
-    return std.posix.getenv("MISTRAL_API_KEY");
+    return getenv("MISTRAL_API_KEY");
 }
 
 /// Headers function for config.
@@ -197,7 +197,6 @@ pub fn createMistralWithSettings(
     return MistralProvider.init(allocator, settings);
 }
 
-
 test "MistralProvider basic" {
     const allocator = std.testing.allocator;
 
@@ -228,3 +227,5 @@ test "MistralProvider embedding model" {
     const model = provider.embeddingModel("mistral-embed");
     try std.testing.expectEqualStrings("mistral-embed", model.getModelId());
 }
+
+const getenv = @import("provider").getenv;

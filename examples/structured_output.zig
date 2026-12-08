@@ -8,10 +8,8 @@ const std = @import("std");
 const ai = @import("ai");
 const openai = @import("openai");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     std.debug.print("Structured Output Example\n", .{});
     std.debug.print("=========================\n\n", .{});
@@ -94,149 +92,149 @@ pub fn main() !void {
 
 /// Create a schema for extracting person information
 fn createPersonSchema(allocator: std.mem.Allocator) !std.json.Value {
-    var schema = std.json.ObjectMap.init(allocator);
+    var schema = std.json.ObjectMap.empty;
 
-    try schema.put("type", std.json.Value{ .string = "object" });
-    try schema.put("description", std.json.Value{ .string = "Information about a person" });
+    try schema.put(allocator, "type", std.json.Value{ .string = "object" });
+    try schema.put(allocator, "description", std.json.Value{ .string = "Information about a person" });
 
-    var properties = std.json.ObjectMap.init(allocator);
+    var properties = std.json.ObjectMap.empty;
 
     // Name
-    var name = std.json.ObjectMap.init(allocator);
-    try name.put("type", std.json.Value{ .string = "string" });
-    try name.put("description", std.json.Value{ .string = "The person's full name" });
-    try properties.put("name", std.json.Value{ .object = name });
+    var name = std.json.ObjectMap.empty;
+    try name.put(allocator, "type", std.json.Value{ .string = "string" });
+    try name.put(allocator, "description", std.json.Value{ .string = "The person's full name" });
+    try properties.put(allocator, "name", std.json.Value{ .object = name });
 
     // Age
-    var age = std.json.ObjectMap.init(allocator);
-    try age.put("type", std.json.Value{ .string = "integer" });
-    try age.put("description", std.json.Value{ .string = "The person's age in years" });
-    try properties.put("age", std.json.Value{ .object = age });
+    var age = std.json.ObjectMap.empty;
+    try age.put(allocator, "type", std.json.Value{ .string = "integer" });
+    try age.put(allocator, "description", std.json.Value{ .string = "The person's age in years" });
+    try properties.put(allocator, "age", std.json.Value{ .object = age });
 
     // Occupation
-    var occupation = std.json.ObjectMap.init(allocator);
-    try occupation.put("type", std.json.Value{ .string = "string" });
-    try occupation.put("description", std.json.Value{ .string = "The person's job or occupation" });
-    try properties.put("occupation", std.json.Value{ .object = occupation });
+    var occupation = std.json.ObjectMap.empty;
+    try occupation.put(allocator, "type", std.json.Value{ .string = "string" });
+    try occupation.put(allocator, "description", std.json.Value{ .string = "The person's job or occupation" });
+    try properties.put(allocator, "occupation", std.json.Value{ .object = occupation });
 
     // Location
-    var location = std.json.ObjectMap.init(allocator);
-    try location.put("type", std.json.Value{ .string = "string" });
-    try location.put("description", std.json.Value{ .string = "Where the person lives" });
-    try properties.put("location", std.json.Value{ .object = location });
+    var location = std.json.ObjectMap.empty;
+    try location.put(allocator, "type", std.json.Value{ .string = "string" });
+    try location.put(allocator, "description", std.json.Value{ .string = "Where the person lives" });
+    try properties.put(allocator, "location", std.json.Value{ .object = location });
 
-    try schema.put("properties", std.json.Value{ .object = properties });
+    try schema.put(allocator, "properties", std.json.Value{ .object = properties });
 
     // Required fields
     var required = std.json.Array.init(allocator);
     try required.append(std.json.Value{ .string = "name" });
-    try schema.put("required", std.json.Value{ .array = required });
+    try schema.put(allocator, "required", std.json.Value{ .array = required });
 
     return std.json.Value{ .object = schema };
 }
 
 /// Create a schema for recipe generation
 fn createRecipeSchema(allocator: std.mem.Allocator) !std.json.Value {
-    var schema = std.json.ObjectMap.init(allocator);
+    var schema = std.json.ObjectMap.empty;
 
-    try schema.put("type", std.json.Value{ .string = "object" });
+    try schema.put(allocator, "type", std.json.Value{ .string = "object" });
 
-    var properties = std.json.ObjectMap.init(allocator);
+    var properties = std.json.ObjectMap.empty;
 
     // Title
-    var title = std.json.ObjectMap.init(allocator);
-    try title.put("type", std.json.Value{ .string = "string" });
-    try properties.put("title", std.json.Value{ .object = title });
+    var title = std.json.ObjectMap.empty;
+    try title.put(allocator, "type", std.json.Value{ .string = "string" });
+    try properties.put(allocator, "title", std.json.Value{ .object = title });
 
     // Prep time
-    var prep_time = std.json.ObjectMap.init(allocator);
-    try prep_time.put("type", std.json.Value{ .string = "integer" });
-    try prep_time.put("description", std.json.Value{ .string = "Preparation time in minutes" });
-    try properties.put("prep_time_minutes", std.json.Value{ .object = prep_time });
+    var prep_time = std.json.ObjectMap.empty;
+    try prep_time.put(allocator, "type", std.json.Value{ .string = "integer" });
+    try prep_time.put(allocator, "description", std.json.Value{ .string = "Preparation time in minutes" });
+    try properties.put(allocator, "prep_time_minutes", std.json.Value{ .object = prep_time });
 
     // Ingredients (array)
-    var ingredients = std.json.ObjectMap.init(allocator);
-    try ingredients.put("type", std.json.Value{ .string = "array" });
-    var items = std.json.ObjectMap.init(allocator);
-    try items.put("type", std.json.Value{ .string = "string" });
-    try ingredients.put("items", std.json.Value{ .object = items });
-    try properties.put("ingredients", std.json.Value{ .object = ingredients });
+    var ingredients = std.json.ObjectMap.empty;
+    try ingredients.put(allocator, "type", std.json.Value{ .string = "array" });
+    var items = std.json.ObjectMap.empty;
+    try items.put(allocator, "type", std.json.Value{ .string = "string" });
+    try ingredients.put(allocator, "items", std.json.Value{ .object = items });
+    try properties.put(allocator, "ingredients", std.json.Value{ .object = ingredients });
 
     // Instructions (array)
-    var instructions = std.json.ObjectMap.init(allocator);
-    try instructions.put("type", std.json.Value{ .string = "array" });
-    var inst_items = std.json.ObjectMap.init(allocator);
-    try inst_items.put("type", std.json.Value{ .string = "string" });
-    try instructions.put("items", std.json.Value{ .object = inst_items });
-    try properties.put("instructions", std.json.Value{ .object = instructions });
+    var instructions = std.json.ObjectMap.empty;
+    try instructions.put(allocator, "type", std.json.Value{ .string = "array" });
+    var inst_items = std.json.ObjectMap.empty;
+    try inst_items.put(allocator, "type", std.json.Value{ .string = "string" });
+    try instructions.put(allocator, "items", std.json.Value{ .object = inst_items });
+    try properties.put(allocator, "instructions", std.json.Value{ .object = instructions });
 
     // Servings
-    var servings = std.json.ObjectMap.init(allocator);
-    try servings.put("type", std.json.Value{ .string = "integer" });
-    try properties.put("servings", std.json.Value{ .object = servings });
+    var servings = std.json.ObjectMap.empty;
+    try servings.put(allocator, "type", std.json.Value{ .string = "integer" });
+    try properties.put(allocator, "servings", std.json.Value{ .object = servings });
 
-    try schema.put("properties", std.json.Value{ .object = properties });
+    try schema.put(allocator, "properties", std.json.Value{ .object = properties });
 
     var required = std.json.Array.init(allocator);
     try required.append(std.json.Value{ .string = "title" });
     try required.append(std.json.Value{ .string = "ingredients" });
     try required.append(std.json.Value{ .string = "instructions" });
-    try schema.put("required", std.json.Value{ .array = required });
+    try schema.put(allocator, "required", std.json.Value{ .array = required });
 
     return std.json.Value{ .object = schema };
 }
 
 /// Create a schema for calendar event extraction
 fn createEventSchema(allocator: std.mem.Allocator) !std.json.Value {
-    var schema = std.json.ObjectMap.init(allocator);
+    var schema = std.json.ObjectMap.empty;
 
-    try schema.put("type", std.json.Value{ .string = "object" });
+    try schema.put(allocator, "type", std.json.Value{ .string = "object" });
 
-    var properties = std.json.ObjectMap.init(allocator);
+    var properties = std.json.ObjectMap.empty;
 
     // Title
-    var title = std.json.ObjectMap.init(allocator);
-    try title.put("type", std.json.Value{ .string = "string" });
-    try properties.put("title", std.json.Value{ .object = title });
+    var title = std.json.ObjectMap.empty;
+    try title.put(allocator, "type", std.json.Value{ .string = "string" });
+    try properties.put(allocator, "title", std.json.Value{ .object = title });
 
     // Date
-    var date = std.json.ObjectMap.init(allocator);
-    try date.put("type", std.json.Value{ .string = "string" });
-    try date.put("format", std.json.Value{ .string = "date" });
-    try date.put("description", std.json.Value{ .string = "Event date in YYYY-MM-DD format" });
-    try properties.put("date", std.json.Value{ .object = date });
+    var date = std.json.ObjectMap.empty;
+    try date.put(allocator, "type", std.json.Value{ .string = "string" });
+    try date.put(allocator, "format", std.json.Value{ .string = "date" });
+    try date.put(allocator, "description", std.json.Value{ .string = "Event date in YYYY-MM-DD format" });
+    try properties.put(allocator, "date", std.json.Value{ .object = date });
 
     // Time
-    var time = std.json.ObjectMap.init(allocator);
-    try time.put("type", std.json.Value{ .string = "string" });
-    try time.put("description", std.json.Value{ .string = "Event time in HH:MM format" });
-    try properties.put("time", std.json.Value{ .object = time });
+    var time = std.json.ObjectMap.empty;
+    try time.put(allocator, "type", std.json.Value{ .string = "string" });
+    try time.put(allocator, "description", std.json.Value{ .string = "Event time in HH:MM format" });
+    try properties.put(allocator, "time", std.json.Value{ .object = time });
 
     // Duration
-    var duration = std.json.ObjectMap.init(allocator);
-    try duration.put("type", std.json.Value{ .string = "integer" });
-    try duration.put("description", std.json.Value{ .string = "Duration in minutes" });
-    try properties.put("duration_minutes", std.json.Value{ .object = duration });
+    var duration = std.json.ObjectMap.empty;
+    try duration.put(allocator, "type", std.json.Value{ .string = "integer" });
+    try duration.put(allocator, "description", std.json.Value{ .string = "Duration in minutes" });
+    try properties.put(allocator, "duration_minutes", std.json.Value{ .object = duration });
 
     // Location
-    var location = std.json.ObjectMap.init(allocator);
-    try location.put("type", std.json.Value{ .string = "string" });
-    try properties.put("location", std.json.Value{ .object = location });
+    var location = std.json.ObjectMap.empty;
+    try location.put(allocator, "type", std.json.Value{ .string = "string" });
+    try properties.put(allocator, "location", std.json.Value{ .object = location });
 
     // Attendees (array)
-    var attendees = std.json.ObjectMap.init(allocator);
-    try attendees.put("type", std.json.Value{ .string = "array" });
-    var att_items = std.json.ObjectMap.init(allocator);
-    try att_items.put("type", std.json.Value{ .string = "string" });
-    try attendees.put("items", std.json.Value{ .object = att_items });
-    try properties.put("attendees", std.json.Value{ .object = attendees });
+    var attendees = std.json.ObjectMap.empty;
+    try attendees.put(allocator, "type", std.json.Value{ .string = "array" });
+    var att_items = std.json.ObjectMap.empty;
+    try att_items.put(allocator, "type", std.json.Value{ .string = "string" });
+    try attendees.put(allocator, "items", std.json.Value{ .object = att_items });
+    try properties.put(allocator, "attendees", std.json.Value{ .object = attendees });
 
-    try schema.put("properties", std.json.Value{ .object = properties });
+    try schema.put(allocator, "properties", std.json.Value{ .object = properties });
 
     var required = std.json.Array.init(allocator);
     try required.append(std.json.Value{ .string = "title" });
     try required.append(std.json.Value{ .string = "date" });
-    try schema.put("required", std.json.Value{ .array = required });
+    try schema.put(allocator, "required", std.json.Value{ .array = required });
 
     return std.json.Value{ .object = schema };
 }

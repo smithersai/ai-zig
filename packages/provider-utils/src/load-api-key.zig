@@ -2,6 +2,13 @@ const std = @import("std");
 const errors = @import("provider").errors;
 const url_validation = @import("url-validation.zig");
 
+fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    const zname = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(zname);
+    const value = @import("provider").getenv(zname) orelse return error.EnvironmentVariableNotFound;
+    return allocator.dupe(u8, value);
+}
+
 /// Options for loading an API key
 pub const LoadApiKeyOptions = struct {
     /// The API key value (if provided directly)
@@ -29,7 +36,7 @@ pub fn loadApiKey(options: LoadApiKeyOptions) ![]const u8 {
     }
 
     // Try to load from environment variable
-    const env_value = std.process.getEnvVarOwned(
+    const env_value = getEnvVarOwned(
         options.allocator,
         options.environment_variable_name,
     ) catch |err| {
@@ -72,7 +79,7 @@ pub fn hasApiKey(options: LoadApiKeyOptions) bool {
         return key.len > 0;
     }
 
-    const env_value = std.process.getEnvVarOwned(
+    const env_value = getEnvVarOwned(
         options.allocator,
         options.environment_variable_name,
     ) catch return false;
@@ -102,7 +109,7 @@ pub fn loadOptionalSetting(options: LoadSettingOptions) ?[]const u8 {
 
     // Try to load from environment variable
     if (options.environment_variable_name) |env_name| {
-        const env_value = std.process.getEnvVarOwned(
+        const env_value = getEnvVarOwned(
             options.allocator,
             env_name,
         ) catch return null;
@@ -229,7 +236,7 @@ test "loadApiKey rejects empty string" {
 
 test "loadApiKey from environment variable" {
     // Set an environment variable for testing
-    var env_map = try std.process.getEnvMap(std.testing.allocator);
+    var env_map = try std.testing.environ.createMap(std.testing.allocator);
     defer env_map.deinit();
 }
 
