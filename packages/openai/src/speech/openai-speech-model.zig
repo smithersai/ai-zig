@@ -1,7 +1,7 @@
 const std = @import("std");
 const sm = @import("provider").speech_model;
 const shared = @import("provider").shared;
-const provider_utils = @import("provider-utils");
+const transport = @import("../response-capture.zig");
 
 const api = @import("openai-speech-api.zig");
 const options_mod = @import("openai-speech-options.zig");
@@ -123,53 +123,15 @@ pub const OpenAISpeechModel = struct {
         const body = try serializeRequest(request_allocator, request);
 
         // Make the request (expecting binary response)
-        const HttpCallCtx = struct {
-            response: ?provider_utils.HttpResponse = null,
-            http_error: ?provider_utils.HttpError = null,
-        };
-        var call_ctx = HttpCallCtx{};
-
-        try http_client.post(
+        const audio_data = try transport.post(
+            http_client,
             url,
             headers,
             body,
             request_allocator,
-            struct {
-                fn onResponse(ctx: ?*anyopaque, resp: provider_utils.HttpResponse) void {
-                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
-                    c.response = resp;
-                }
-            }.onResponse,
-            struct {
-                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
-                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
-                    c.http_error = err;
-                }
-            }.onError,
-            @as(?*anyopaque, @ptrCast(&call_ctx)),
+            self.config.provider,
+            call_options.error_diagnostic,
         );
-
-        if (call_ctx.http_error) |http_err| {
-            if (call_options.error_diagnostic) |diag| {
-                diag.provider = self.config.provider;
-                diag.kind = .network;
-                diag.setMessage(http_err.message);
-                if (http_err.status_code) |code| {
-                    diag.status_code = code;
-                    diag.classifyStatus();
-                }
-            }
-            return error.ApiCallError;
-        }
-        const http_response = call_ctx.response orelse return error.NoResponse;
-        if (!http_response.isSuccess()) {
-            if (call_options.error_diagnostic) |diag| {
-                diag.provider = self.config.provider;
-                diag.populateFromResponse(http_response.status_code, http_response.body);
-            }
-            return error.ApiCallError;
-        }
-        const audio_data = http_response.body;
 
         // Clone warnings
         var result_warnings = try result_allocator.alloc(shared.SharedV3Warning, warnings.items.len);

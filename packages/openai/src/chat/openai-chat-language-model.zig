@@ -2,6 +2,7 @@ const std = @import("std");
 const lm = @import("provider").language_model;
 const shared = @import("provider").shared;
 const provider_utils = @import("provider-utils");
+const transport = @import("../response-capture.zig");
 const json_value = @import("provider").json_value;
 
 const api = @import("openai-chat-api.zig");
@@ -82,7 +83,7 @@ pub const OpenAIChatLanguageModel = struct {
 
         // Check for unsupported features
         if (call_options.top_k != null) {
-            try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("topK", null));
+            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("topK", null));
         }
 
         // Determine system message mode
@@ -94,14 +95,14 @@ pub const OpenAIChatLanguageModel = struct {
             .prompt = call_options.prompt,
             .system_message_mode = system_mode,
         });
-        try all_warnings.appendSlice(request_allocator,convert_result.warnings);
+        try all_warnings.appendSlice(request_allocator, convert_result.warnings);
 
         // Prepare tools
         const tools_result = try prepare_tools.prepareChatTools(request_allocator, .{
             .tools = call_options.tools,
             .tool_choice = call_options.tool_choice,
         });
-        try all_warnings.appendSlice(request_allocator,tools_result.tool_warnings);
+        try all_warnings.appendSlice(request_allocator, tools_result.tool_warnings);
 
         // Build request body
         var request = api.OpenAIChatRequest{
@@ -123,19 +124,19 @@ pub const OpenAIChatLanguageModel = struct {
         if (is_reasoning) {
             if (request.temperature != null) {
                 request.temperature = null;
-                try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("temperature", "temperature is not supported for reasoning models"));
+                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("temperature", "temperature is not supported for reasoning models"));
             }
             if (request.top_p != null) {
                 request.top_p = null;
-                try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("topP", "topP is not supported for reasoning models"));
+                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("topP", "topP is not supported for reasoning models"));
             }
             if (request.frequency_penalty != null) {
                 request.frequency_penalty = null;
-                try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("frequencyPenalty", "frequencyPenalty is not supported for reasoning models"));
+                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("frequencyPenalty", "frequencyPenalty is not supported for reasoning models"));
             }
             if (request.presence_penalty != null) {
                 request.presence_penalty = null;
-                try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("presencePenalty", "presencePenalty is not supported for reasoning models"));
+                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("presencePenalty", "presencePenalty is not supported for reasoning models"));
             }
             // Use max_completion_tokens for reasoning models
             if (request.max_tokens) |mt| {
@@ -163,52 +164,18 @@ pub const OpenAIChatLanguageModel = struct {
         const body = try serializeRequest(request_allocator, request);
 
         // Make the request
-        const HttpCallCtx = struct {
-            response: ?provider_utils.HttpResponse = null,
-            http_error: ?provider_utils.HttpError = null,
-        };
-        var call_ctx = HttpCallCtx{};
-
-        try http_client.post(url, headers, body, request_allocator,
-            struct {
-                fn onResponse(ctx: ?*anyopaque, resp: provider_utils.HttpResponse) void {
-                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
-                    c.response = resp;
-                }
-            }.onResponse,
-            struct {
-                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
-                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
-                    c.http_error = err;
-                }
-            }.onError,
-            @as(?*anyopaque, @ptrCast(&call_ctx)),
+        const response_body = try transport.post(
+            http_client,
+            url,
+            headers,
+            body,
+            request_allocator,
+            self.config.provider,
+            call_options.error_diagnostic,
         );
 
-        if (call_ctx.http_error) |http_err| {
-            if (call_options.error_diagnostic) |diag| {
-                diag.provider = self.config.provider;
-                diag.kind = .network;
-                diag.setMessage(http_err.message);
-                if (http_err.status_code) |code| {
-                    diag.status_code = code;
-                    diag.classifyStatus();
-                }
-            }
-            return error.ApiCallError;
-        }
-        const http_response = call_ctx.response orelse return error.NoResponse;
-        if (!http_response.isSuccess()) {
-            if (call_options.error_diagnostic) |diag| {
-                diag.provider = self.config.provider;
-                diag.populateFromResponse(http_response.status_code, http_response.body);
-            }
-            return error.ApiCallError;
-        }
-        const response_body = http_response.body;
-
         // Parse response
-        const parsed = std.json.parseFromSlice(api.OpenAIChatResponse, request_allocator, response_body, .{}) catch {
+        const parsed = std.json.parseFromSlice(api.OpenAIChatResponse, request_allocator, response_body, .{ .ignore_unknown_fields = true }) catch {
             return error.InvalidResponse;
         };
         const response = parsed.value;
@@ -316,7 +283,7 @@ pub const OpenAIChatLanguageModel = struct {
 
         // Check for unsupported features
         if (call_options.top_k != null) {
-            try all_warnings.append(request_allocator,shared.SharedV3Warning.unsupportedFeature("topK", null));
+            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("topK", null));
         }
 
         // Determine system message mode
@@ -328,14 +295,14 @@ pub const OpenAIChatLanguageModel = struct {
             .prompt = call_options.prompt,
             .system_message_mode = system_mode,
         });
-        try all_warnings.appendSlice(request_allocator,convert_result.warnings);
+        try all_warnings.appendSlice(request_allocator, convert_result.warnings);
 
         // Prepare tools
         const tools_result = try prepare_tools.prepareChatTools(request_allocator, .{
             .tools = call_options.tools,
             .tool_choice = call_options.tool_choice,
         });
-        try all_warnings.appendSlice(request_allocator,tools_result.tool_warnings);
+        try all_warnings.appendSlice(request_allocator, tools_result.tool_warnings);
 
         // Build request body with streaming enabled
         var request = api.OpenAIChatRequest{

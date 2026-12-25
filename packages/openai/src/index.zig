@@ -59,4 +59,5 @@ pub const convertOpenAIChatUsage = chat.convertOpenAIChatUsage;
 test {
     // Run all module tests
     @import("std").testing.refAllDecls(@This());
+    _ = @import("transport-test.zig");
 }
