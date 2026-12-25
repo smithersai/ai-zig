@@ -54,6 +54,24 @@ pub const SharedV3Warning = union(enum) {
         } };
     }
 
+    /// Copy warnings together with their text, so that they outlive the
+    /// allocator the originals came from.
+    pub fn cloneSlice(allocator: std.mem.Allocator, warnings: []const SharedV3Warning) error{OutOfMemory}![]SharedV3Warning {
+        const copies = try allocator.alloc(SharedV3Warning, warnings.len);
+        for (copies, warnings) |*copy, warning| {
+            copy.* = switch (warning) {
+                .unsupported => |w| unsupportedFeature(try allocator.dupe(u8, w.feature), try cloneDetails(allocator, w.details)),
+                .compatibility => |w| compatibilityMode(try allocator.dupe(u8, w.feature), try cloneDetails(allocator, w.details)),
+                .other => |w| otherWarning(try allocator.dupe(u8, w.message)),
+            };
+        }
+        return copies;
+    }
+
+    fn cloneDetails(allocator: std.mem.Allocator, details: ?[]const u8) error{OutOfMemory}!?[]const u8 {
+        return if (details) |text| try allocator.dupe(u8, text) else null;
+    }
+
     /// Get the warning type as a string
     pub fn warningType(self: SharedV3Warning) []const u8 {
         return switch (self) {
@@ -112,4 +130,24 @@ test "SharedV3Warning compatibility" {
 test "SharedV3Warning other" {
     const warning = SharedV3Warning.otherWarning("Something went wrong");
     try std.testing.expectEqualStrings("other", warning.warningType());
+}
+
+test "SharedV3Warning cloneSlice copies the text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var feature = "topK".*;
+    var details = "not supported".*;
+    const copies = try SharedV3Warning.cloneSlice(arena.allocator(), &.{
+        SharedV3Warning.unsupportedFeature(&feature, &details),
+        SharedV3Warning.compatibilityMode(&feature, null),
+        SharedV3Warning.otherWarning(&details),
+    });
+    @memset(&feature, 0);
+    @memset(&details, 0);
+
+    try std.testing.expectEqualStrings("topK", copies[0].unsupported.feature);
+    try std.testing.expectEqualStrings("not supported", copies[0].unsupported.details.?);
+    try std.testing.expectEqualStrings("topK", copies[1].compatibility.feature);
+    try std.testing.expectEqual(null, copies[1].compatibility.details);
+    try std.testing.expectEqualStrings("not supported", copies[2].other.message);
 }

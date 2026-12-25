@@ -159,7 +159,7 @@ pub const OpenAIChatLanguageModel = struct {
             .content = try content.toOwnedSlice(result_allocator),
             .finish_reason = finish_reason,
             .usage = usage,
-            .warnings = try result_allocator.dupe(shared.SharedV3Warning, call.warnings),
+            .warnings = try shared.SharedV3Warning.cloneSlice(result_allocator, call.warnings),
             .response_id = if (response.id.len > 0) try result_allocator.dupe(u8, response.id) else null,
             .model_id = if (response.model.len > 0) try result_allocator.dupe(u8, response.model) else null,
         };
@@ -299,7 +299,7 @@ pub const OpenAIChatLanguageModel = struct {
     ) !void {
         const call = try self.prepareCall(request_allocator, call_options, true);
         callbacks.on_part(callbacks.ctx, .{ .stream_start = .{
-            .warnings = try result_allocator.dupe(shared.SharedV3Warning, call.warnings),
+            .warnings = try shared.SharedV3Warning.cloneSlice(result_allocator, call.warnings),
         } });
 
         var stream_state = StreamState{

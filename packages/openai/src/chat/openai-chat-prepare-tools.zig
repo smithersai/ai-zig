@@ -66,7 +66,7 @@ pub fn prepareChatTools(
         }
 
         if (valid_count > 0) {
-            openai_tools = tool_list[0..valid_count];
+            openai_tools = try allocator.realloc(tool_list, valid_count);
         } else {
             allocator.free(tool_list);
         }
@@ -100,6 +100,10 @@ pub fn prepareChatTools(
 pub fn freePrepareToolsResult(allocator: std.mem.Allocator, result: *PrepareToolsResult) void {
     if (result.tools) |tools| {
         allocator.free(tools);
+    }
+    for (result.tool_warnings) |warning| {
+        // prepareChatTools only adds `other` warnings, with an allocated message
+        if (warning == .other) allocator.free(warning.other.message);
     }
     allocator.free(result.tool_warnings);
 }
@@ -147,4 +151,25 @@ test "prepareChatTools with tool choice" {
         },
         else => unreachable,
     }
+}
+
+test "prepareChatTools with supported and unsupported tools" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tools = [_]lm.LanguageModelV3CallOptions.Tool{
+        .{ .function = .{ .name = "search", .input_schema = .{ .object = .init(a) } } },
+        .{ .provider = .{ .id = "openai.web_search", .name = "web_search", .args = .init(a) } },
+    };
+
+    var result = try prepareChatTools(allocator, .{ .tools = &tools });
+    defer freePrepareToolsResult(allocator, &result);
+
+    try std.testing.expectEqual(@as(usize, 1), result.tools.?.len);
+    try std.testing.expectEqualStrings(
+        "Provider tool 'web_search' is not supported in chat API",
+        result.tool_warnings[0].other.message,
+    );
 }

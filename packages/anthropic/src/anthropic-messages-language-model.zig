@@ -164,26 +164,27 @@ pub const AnthropicMessagesLanguageModel = struct {
         // Build URL
         const url = try self.config.buildUrl(request_allocator, "/messages", self.model_id);
 
-        // Get headers
+        // Get headers. Beta flags add up instead of replacing each other, since
+        // the converted prompt and tools rely on theirs.
         var headers = try self.config.getHeaders(request_allocator);
-        if (headers.get("anthropic-beta")) |configured| try all_betas.put(configured, {});
+        try collectBetas(&all_betas, headers);
+        if (call_options.headers) |user_headers| {
+            try collectBetas(&all_betas, user_headers);
+            try provider_utils.mergeHeaders(&headers, user_headers);
+        }
 
         // Add beta header if needed
         if (all_betas.count() > 0) {
             var beta_list = std.ArrayList(u8).empty;
-            var iter = all_betas.iterator();
-            var first = true;
-            while (iter.next()) |entry| {
-                if (!first) {
-                    try beta_list.appendSlice(request_allocator, ",");
-                }
-                try beta_list.appendSlice(request_allocator, entry.key_ptr.*);
-                first = false;
+            var iter = all_betas.keyIterator();
+            while (iter.next()) |beta| {
+                if (beta_list.items.len > 0) try beta_list.append(request_allocator, ',');
+                try beta_list.appendSlice(request_allocator, beta.*);
             }
-            try headers.put("anthropic-beta", try beta_list.toOwnedSlice(request_allocator));
+            var beta_header = std.StringHashMap([]const u8).init(request_allocator);
+            try beta_header.put("anthropic-beta", beta_list.items);
+            try provider_utils.mergeHeaders(&headers, beta_header);
         }
-
-        if (call_options.headers) |user_headers| try provider_utils.mergeHeaders(&headers, user_headers);
 
         return .{
             .http_client = self.config.http_client orelse return error.NoHttpClient,
@@ -192,6 +193,16 @@ pub const AnthropicMessagesLanguageModel = struct {
             .body = try serializeRequest(request_allocator, request),
             .warnings = all_warnings.items,
         };
+    }
+
+    /// Add the flags of an `anthropic-beta` header, whichever case its name uses
+    fn collectBetas(betas: *std.StringHashMap(void), headers: std.StringHashMap([]const u8)) !void {
+        var iter = headers.iterator();
+        while (iter.next()) |entry| {
+            if (!std.ascii.eqlIgnoreCase(entry.key_ptr.*, "anthropic-beta")) continue;
+            var flags = std.mem.tokenizeAny(u8, entry.value_ptr.*, ", ");
+            while (flags.next()) |flag| try betas.put(flag, {});
+        }
     }
 
     fn doGenerateInternal(
@@ -220,11 +231,15 @@ pub const AnthropicMessagesLanguageModel = struct {
                 .text => try content.append(result_allocator, .{ .text = .{ .text = block.text } }),
                 .thinking => try content.append(result_allocator, .{ .reasoning = .{ .text = block.thinking } }),
                 .redacted_thinking => try content.append(result_allocator, .{ .reasoning = .{ .text = "" } }),
-                .tool_use, .server_tool_use => try content.append(result_allocator, .{ .tool_call = .{
-                    .tool_call_id = block.id,
-                    .tool_name = block.name,
-                    .input = if (block.input == .null) "{}" else try std.json.Stringify.valueAlloc(result_allocator, block.input, .{}),
-                } }),
+                .tool_use, .server_tool_use => |kind| try content.append(result_allocator, .{
+                    .tool_call = .{
+                        .tool_call_id = block.id,
+                        .tool_name = block.name,
+                        .input = if (block.input == .null) "{}" else try std.json.Stringify.valueAlloc(result_allocator, block.input, .{}),
+                        // Anthropic runs server tools itself
+                        .provider_executed = kind == .server_tool_use,
+                    },
+                }),
             }
         }
 
@@ -232,7 +247,7 @@ pub const AnthropicMessagesLanguageModel = struct {
             .content = try content.toOwnedSlice(result_allocator),
             .finish_reason = map_stop.mapAnthropicStopReason(response.stop_reason, false),
             .usage = if (response.usage) |usage| api.convertAnthropicMessagesUsage(usage) else lm.LanguageModelV3Usage.init(),
-            .warnings = try result_allocator.dupe(shared.SharedV3Warning, call.warnings),
+            .warnings = try shared.SharedV3Warning.cloneSlice(result_allocator, call.warnings),
             .response_id = if (response.id.len > 0) response.id else null,
             .model_id = if (response.model.len > 0) response.model else null,
         };
@@ -264,7 +279,7 @@ pub const AnthropicMessagesLanguageModel = struct {
     ) !void {
         const call = try self.prepareCall(request_allocator, call_options, true);
         callbacks.on_part(callbacks.ctx, .{ .stream_start = .{
-            .warnings = try result_allocator.dupe(shared.SharedV3Warning, call.warnings),
+            .warnings = try shared.SharedV3Warning.cloneSlice(result_allocator, call.warnings),
         } });
 
         var state = StreamState{
