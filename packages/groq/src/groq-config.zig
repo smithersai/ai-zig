@@ -13,6 +13,12 @@ pub const GroqConfig = struct {
     /// Function to get headers
     headers_fn: ?*const fn (*const GroqConfig, std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) = null,
 
+    /// API key, used instead of the environment
+    api_key: ?[]const u8 = null,
+
+    /// Extra headers, which replace the ones from `headers_fn`
+    headers: ?std.StringHashMap([]const u8) = null,
+
     /// HTTP client (optional)
     http_client: ?HttpClient = null,
 

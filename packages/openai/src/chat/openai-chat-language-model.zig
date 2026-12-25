@@ -79,96 +79,12 @@ pub const OpenAIChatLanguageModel = struct {
         result_allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
     ) !GenerateResultOk {
-        var all_warnings = std.ArrayList(shared.SharedV3Warning).empty;
-
-        // Check for unsupported features
-        if (call_options.top_k != null) {
-            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("topK", null));
-        }
-
-        // Determine system message mode
-        const is_reasoning = options_mod.isReasoningModel(self.model_id);
-        const system_mode: convert.ConvertOptions.SystemMessageMode = if (is_reasoning) .developer else .system;
-
-        // Convert messages
-        const convert_result = try convert.convertToOpenAIChatMessages(request_allocator, .{
-            .prompt = call_options.prompt,
-            .system_message_mode = system_mode,
-        });
-        try all_warnings.appendSlice(request_allocator, convert_result.warnings);
-
-        // Prepare tools
-        const tools_result = try prepare_tools.prepareChatTools(request_allocator, .{
-            .tools = call_options.tools,
-            .tool_choice = call_options.tool_choice,
-        });
-        try all_warnings.appendSlice(request_allocator, tools_result.tool_warnings);
-
-        // Build request body
-        var request = api.OpenAIChatRequest{
-            .model = self.model_id,
-            .messages = convert_result.messages,
-            .tools = tools_result.tools,
-            .tool_choice = tools_result.tool_choice,
-            .max_tokens = call_options.max_output_tokens,
-            .temperature = call_options.temperature,
-            .top_p = call_options.top_p,
-            .frequency_penalty = call_options.frequency_penalty,
-            .presence_penalty = call_options.presence_penalty,
-            .stop = call_options.stop_sequences,
-            .seed = call_options.seed,
-            .stream = false,
-        };
-
-        // Handle reasoning model restrictions
-        if (is_reasoning) {
-            if (request.temperature != null) {
-                request.temperature = null;
-                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("temperature", "temperature is not supported for reasoning models"));
-            }
-            if (request.top_p != null) {
-                request.top_p = null;
-                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("topP", "topP is not supported for reasoning models"));
-            }
-            if (request.frequency_penalty != null) {
-                request.frequency_penalty = null;
-                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("frequencyPenalty", "frequencyPenalty is not supported for reasoning models"));
-            }
-            if (request.presence_penalty != null) {
-                request.presence_penalty = null;
-                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("presencePenalty", "presencePenalty is not supported for reasoning models"));
-            }
-            // Use max_completion_tokens for reasoning models
-            if (request.max_tokens) |mt| {
-                request.max_completion_tokens = mt;
-                request.max_tokens = null;
-            }
-        }
-
-        // Build URL
-        const url = try self.config.buildUrl(request_allocator, "/chat/completions", self.model_id);
-
-        // Get headers
-        var headers = try self.config.getHeaders(request_allocator);
-        if (call_options.headers) |user_headers| {
-            var iter = user_headers.iterator();
-            while (iter.next()) |entry| {
-                try headers.put(entry.key_ptr.*, entry.value_ptr.*);
-            }
-        }
-
-        // Make HTTP request
-        const http_client = self.config.http_client orelse return error.NoHttpClient;
-
-        // Serialize request body
-        const body = try serializeRequest(request_allocator, request);
-
-        // Make the request
+        const call = try self.prepareCall(request_allocator, call_options, false);
         const response_body = try transport.post(
-            http_client,
-            url,
-            headers,
-            body,
+            call.http_client,
+            call.url,
+            call.headers,
+            call.body,
             request_allocator,
             self.config.provider,
             call_options.error_diagnostic,
@@ -239,19 +155,121 @@ pub const OpenAIChatLanguageModel = struct {
         else
             .unknown;
 
-        // Clone warnings to result allocator
-        var result_warnings = try result_allocator.alloc(shared.SharedV3Warning, all_warnings.items.len);
-        for (all_warnings.items, 0..) |w, i| {
-            result_warnings[i] = w;
-        }
-
         return .{
             .content = try content.toOwnedSlice(result_allocator),
             .finish_reason = finish_reason,
             .usage = usage,
-            .warnings = result_warnings,
+            .warnings = try result_allocator.dupe(shared.SharedV3Warning, call.warnings),
             .response_id = if (response.id.len > 0) try result_allocator.dupe(u8, response.id) else null,
             .model_id = if (response.model.len > 0) try result_allocator.dupe(u8, response.model) else null,
+        };
+    }
+
+    const PreparedCall = struct {
+        http_client: provider_utils.HttpClient,
+        url: []const u8,
+        headers: std.StringHashMap([]const u8),
+        body: []const u8,
+        warnings: []const shared.SharedV3Warning,
+    };
+
+    /// Build the HTTP request for a call. Everything is allocated from the request arena.
+    fn prepareCall(
+        self: *const Self,
+        request_allocator: std.mem.Allocator,
+        call_options: lm.LanguageModelV3CallOptions,
+        stream: bool,
+    ) !PreparedCall {
+        var all_warnings = std.ArrayList(shared.SharedV3Warning).empty;
+
+        // Check for unsupported features
+        if (call_options.top_k != null) {
+            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("topK", null));
+        }
+
+        // Determine system message mode
+        const is_reasoning = options_mod.isReasoningModel(self.model_id);
+        const system_mode: convert.ConvertOptions.SystemMessageMode = if (is_reasoning) .developer else .system;
+
+        // Convert messages
+        const convert_result = try convert.convertToOpenAIChatMessages(request_allocator, .{
+            .prompt = call_options.prompt,
+            .system_message_mode = system_mode,
+        });
+        try all_warnings.appendSlice(request_allocator, convert_result.warnings);
+
+        // Prepare tools
+        const tools_result = try prepare_tools.prepareChatTools(request_allocator, .{
+            .tools = call_options.tools,
+            .tool_choice = call_options.tool_choice,
+        });
+        try all_warnings.appendSlice(request_allocator, tools_result.tool_warnings);
+
+        // Build request body
+        var request = api.OpenAIChatRequest{
+            .model = self.model_id,
+            .messages = convert_result.messages,
+            .tools = tools_result.tools,
+            .tool_choice = tools_result.tool_choice,
+            .max_tokens = call_options.max_output_tokens,
+            .temperature = call_options.temperature,
+            .top_p = call_options.top_p,
+            .frequency_penalty = call_options.frequency_penalty,
+            .presence_penalty = call_options.presence_penalty,
+            .stop = call_options.stop_sequences,
+            .seed = call_options.seed,
+            .stream = stream,
+            .stream_options = if (stream) .{ .include_usage = true } else null,
+        };
+        switch (call_options.response_format) {
+            .text => {},
+            .json => |json| request.response_format = if (json.schema) |schema| .{
+                .json_schema = .{
+                    .json_schema = .{
+                        .schema = schema,
+                        // Strict mode rejects schemas outside the subset OpenAI supports
+                        .strict = false,
+                        .name = json.name orelse "response",
+                        .description = json.description,
+                    },
+                },
+            } else .{ .json_object = .{} },
+        }
+
+        // Handle reasoning model restrictions
+        if (is_reasoning) {
+            if (request.temperature != null) {
+                request.temperature = null;
+                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("temperature", "temperature is not supported for reasoning models"));
+            }
+            if (request.top_p != null) {
+                request.top_p = null;
+                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("topP", "topP is not supported for reasoning models"));
+            }
+            if (request.frequency_penalty != null) {
+                request.frequency_penalty = null;
+                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("frequencyPenalty", "frequencyPenalty is not supported for reasoning models"));
+            }
+            if (request.presence_penalty != null) {
+                request.presence_penalty = null;
+                try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("presencePenalty", "presencePenalty is not supported for reasoning models"));
+            }
+            // Use max_completion_tokens for reasoning models
+            if (request.max_tokens) |mt| {
+                request.max_completion_tokens = mt;
+                request.max_tokens = null;
+            }
+        }
+
+        var headers = try self.config.getHeaders(request_allocator);
+        if (call_options.headers) |user_headers| try provider_utils.mergeHeaders(&headers, user_headers);
+
+        return .{
+            .http_client = self.config.http_client orelse return error.NoHttpClient,
+            .url = try self.config.buildUrl(request_allocator, "/chat/completions", self.model_id),
+            .headers = headers,
+            .body = try serializeRequest(request_allocator, request),
+            .warnings = all_warnings.items,
         };
     }
 
@@ -279,129 +297,25 @@ pub const OpenAIChatLanguageModel = struct {
         call_options: lm.LanguageModelV3CallOptions,
         callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) !void {
-        var all_warnings = std.ArrayList(shared.SharedV3Warning).empty;
+        const call = try self.prepareCall(request_allocator, call_options, true);
+        callbacks.on_part(callbacks.ctx, .{ .stream_start = .{
+            .warnings = try result_allocator.dupe(shared.SharedV3Warning, call.warnings),
+        } });
 
-        // Check for unsupported features
-        if (call_options.top_k != null) {
-            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("topK", null));
-        }
-
-        // Determine system message mode
-        const is_reasoning = options_mod.isReasoningModel(self.model_id);
-        const system_mode: convert.ConvertOptions.SystemMessageMode = if (is_reasoning) .developer else .system;
-
-        // Convert messages
-        const convert_result = try convert.convertToOpenAIChatMessages(request_allocator, .{
-            .prompt = call_options.prompt,
-            .system_message_mode = system_mode,
-        });
-        try all_warnings.appendSlice(request_allocator, convert_result.warnings);
-
-        // Prepare tools
-        const tools_result = try prepare_tools.prepareChatTools(request_allocator, .{
-            .tools = call_options.tools,
-            .tool_choice = call_options.tool_choice,
-        });
-        try all_warnings.appendSlice(request_allocator, tools_result.tool_warnings);
-
-        // Build request body with streaming enabled
-        var request = api.OpenAIChatRequest{
-            .model = self.model_id,
-            .messages = convert_result.messages,
-            .tools = tools_result.tools,
-            .tool_choice = tools_result.tool_choice,
-            .max_tokens = call_options.max_output_tokens,
-            .temperature = call_options.temperature,
-            .top_p = call_options.top_p,
-            .frequency_penalty = call_options.frequency_penalty,
-            .presence_penalty = call_options.presence_penalty,
-            .stop = call_options.stop_sequences,
-            .seed = call_options.seed,
-            .stream = true,
-            .stream_options = .{ .include_usage = true },
-        };
-
-        // Handle reasoning model restrictions (same as doGenerate)
-        if (is_reasoning) {
-            if (request.temperature != null) {
-                request.temperature = null;
-            }
-            if (request.top_p != null) {
-                request.top_p = null;
-            }
-            if (request.frequency_penalty != null) {
-                request.frequency_penalty = null;
-            }
-            if (request.presence_penalty != null) {
-                request.presence_penalty = null;
-            }
-            if (request.max_tokens) |mt| {
-                request.max_completion_tokens = mt;
-                request.max_tokens = null;
-            }
-        }
-
-        // Emit stream start
-        const warnings_copy = try result_allocator.alloc(shared.SharedV3Warning, all_warnings.items.len);
-        for (all_warnings.items, 0..) |w, i| {
-            warnings_copy[i] = w;
-        }
-        callbacks.on_part(callbacks.ctx, .{ .stream_start = .{ .warnings = warnings_copy } });
-
-        // Build URL
-        const url = try self.config.buildUrl(request_allocator, "/chat/completions", self.model_id);
-
-        // Get headers
-        var headers = try self.config.getHeaders(request_allocator);
-        if (call_options.headers) |user_headers| {
-            var iter = user_headers.iterator();
-            while (iter.next()) |entry| {
-                try headers.put(entry.key_ptr.*, entry.value_ptr.*);
-            }
-        }
-
-        // Make HTTP request
-        const http_client = self.config.http_client orelse return error.NoHttpClient;
-
-        // Serialize request body
-        const body = try serializeRequest(request_allocator, request);
-
-        // Stream state
         var stream_state = StreamState{
             .callbacks = callbacks,
+            .request_allocator = request_allocator,
             .result_allocator = result_allocator,
-            .tool_calls = std.ArrayList(ToolCallState).empty,
-            .is_text_active = false,
-            .finish_reason = .unknown,
         };
-
-        // Make the streaming request
-        http_client.postStream(url, headers, body, request_allocator, struct {
-            fn onChunk(ctx: *anyopaque, chunk: []const u8) void {
-                const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.processChunk(chunk) catch |err| {
-                    state.callbacks.on_error(state.callbacks.ctx, err);
-                };
-            }
-            fn onComplete(ctx: *anyopaque) void {
-                const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.finish();
-            }
-            fn onError(ctx: *anyopaque, err: anyerror) void {
-                const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.callbacks.on_error(state.callbacks.ctx, err);
-            }
-        }.onChunk, struct {
-            fn onComplete(ctx: *anyopaque) void {
-                const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.finish();
-            }
-        }.onComplete, struct {
-            fn onError(ctx: *anyopaque, err: anyerror) void {
-                const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.callbacks.on_error(state.callbacks.ctx, err);
-            }
-        }.onError, &stream_state);
+        try provider_utils.postEventStream(call.http_client, request_allocator, .{
+            .url = call.url,
+            .headers = call.headers,
+            .body = call.body,
+            .provider = self.config.provider,
+            .diagnostic = call_options.error_diagnostic,
+        }, StreamState.onEvent, &stream_state);
+        if (stream_state.failure) |err| return err;
+        stream_state.finish();
     }
 
     /// Convert to LanguageModelV3 interface
@@ -460,6 +374,7 @@ pub const OpenAIChatLanguageModel = struct {
                                 .finish_reason = ok.finish_reason,
                                 .usage = ok.usage,
                                 .warnings = ok.warnings,
+                                .response = .{ .metadata = .{ .id = ok.response_id, .model_id = ok.model_id } },
                             },
                         });
                     },
@@ -479,11 +394,8 @@ pub const OpenAIChatLanguageModel = struct {
         allocator: std.mem.Allocator,
         callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) void {
-        _ = impl;
-        _ = allocator;
-        _ = options;
-        // Stub for now - streaming not yet implemented
-        callbacks.on_complete(callbacks.ctx, null);
+        const self: *Self = @ptrCast(@alignCast(impl));
+        self.doStream(options, allocator, callbacks);
     }
 };
 
@@ -504,202 +416,137 @@ pub const GenerateResultOk = struct {
 
 /// State for tracking tool calls during streaming
 const ToolCallState = struct {
+    index: u32,
     id: []const u8,
     name: []const u8,
-    arguments: std.ArrayList(u8),
-    has_finished: bool,
+    arguments: std.ArrayList(u8) = .empty,
 };
 
 /// State for stream processing
 const StreamState = struct {
     callbacks: lm.LanguageModelV3.StreamCallbacks,
+    request_allocator: std.mem.Allocator,
+    /// Allocates what the emitted parts refer to
     result_allocator: std.mem.Allocator,
-    tool_calls: std.ArrayList(ToolCallState),
-    is_text_active: bool,
-    finish_reason: lm.LanguageModelV3FinishReason,
+    tool_calls: std.ArrayList(ToolCallState) = .empty,
+    has_metadata: bool = false,
+    is_text_active: bool = false,
+    finish_reason: lm.LanguageModelV3FinishReason = .unknown,
     usage: ?lm.LanguageModelV3Usage = null,
+    failure: ?anyerror = null,
 
-    fn processChunk(self: *StreamState, chunk_data: []const u8) !void {
-        // Parse SSE chunk (data: {...})
-        var lines = std.mem.splitSequence(u8, chunk_data, "\n");
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "data: ")) {
-                const json_data = line[6..];
-                if (std.mem.eql(u8, json_data, "[DONE]")) {
-                    continue;
+    fn onEvent(ctx: ?*anyopaque, event: provider_utils.EventSourceParser.Event) void {
+        const self: *StreamState = @ptrCast(@alignCast(ctx.?));
+        if (self.failure != null) return;
+        self.processChunk(event.data) catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn emit(self: *StreamState, part: lm.LanguageModelV3StreamPart) void {
+        self.callbacks.on_part(self.callbacks.ctx, part);
+    }
+
+    fn processChunk(self: *StreamState, data: []const u8) !void {
+        const chunk = std.json.parseFromSliceLeaky(api.OpenAIChatChunk, self.result_allocator, data, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        }) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            // Report JSON parse error to caller but continue processing subsequent chunks
+            self.emit(.{ .@"error" = .{ .err = err, .message = "Failed to parse SSE chunk JSON" } });
+            return;
+        };
+
+        // Handle error chunks
+        if (chunk.@"error") |err| {
+            self.finish_reason = .@"error";
+            self.emit(.{ .@"error" = .{ .err = error.ApiError, .message = err.message } });
+            return;
+        }
+
+        if (!self.has_metadata and chunk.id != null) {
+            self.has_metadata = true;
+            self.emit(.{ .response_metadata = .{ .id = chunk.id, .model_id = chunk.model, .timestamp = chunk.created } });
+        }
+
+        // Handle usage
+        if (chunk.usage) |usage| {
+            self.usage = api.convertOpenAIChatUsage(usage);
+        }
+
+        // Process choices
+        if (chunk.choices.len == 0) return;
+        const choice = chunk.choices[0];
+        if (choice.finish_reason) |reason| {
+            self.finish_reason = map_finish.mapOpenAIFinishReason(reason);
+        }
+
+        if (choice.delta.content) |content| {
+            if (content.len > 0) {
+                if (!self.is_text_active) {
+                    self.is_text_active = true;
+                    self.emit(.{ .text_start = .{ .id = "0" } });
                 }
-
-                const parsed = std.json.parseFromSlice(api.OpenAIChatChunk, self.result_allocator, json_data, .{}) catch |err| {
-                    // Report JSON parse error to caller but continue processing subsequent chunks
-                    self.callbacks.on_part(self.callbacks.ctx, .{
-                        .@"error" = .{ .err = err, .message = "Failed to parse SSE chunk JSON" },
-                    });
-                    continue;
-                };
-                const chunk = parsed.value;
-
-                // Handle error chunks
-                if (chunk.@"error") |err| {
-                    self.finish_reason = .@"error";
-                    self.callbacks.on_part(self.callbacks.ctx, .{
-                        .@"error" = .{ .err = error.ApiError, .message = err.message },
-                    });
-                    continue;
-                }
-
-                // Handle usage
-                if (chunk.usage) |usage| {
-                    self.usage = api.convertOpenAIChatUsage(usage);
-                }
-
-                // Process choices
-                if (chunk.choices.len == 0) continue;
-                const choice = chunk.choices[0];
-
-                // Update finish reason
-                if (choice.finish_reason) |reason| {
-                    self.finish_reason = map_finish.mapOpenAIFinishReason(reason);
-                }
-
-                // Process delta
-                const delta = choice.delta;
-
-                // Handle text content
-                if (delta.content) |content| {
-                    if (!self.is_text_active) {
-                        self.callbacks.on_part(self.callbacks.ctx, .{
-                            .text_start = .{ .id = "0" },
-                        });
-                        self.is_text_active = true;
-                    }
-
-                    self.callbacks.on_part(self.callbacks.ctx, .{
-                        .text_delta = .{
-                            .id = "0",
-                            .delta = content,
-                        },
-                    });
-                }
-
-                // Handle tool calls
-                if (delta.tool_calls) |tool_calls| {
-                    for (tool_calls) |tc| {
-                        try self.processToolCallDelta(tc);
-                    }
-                }
-
-                // Handle annotations
-                if (delta.annotations) |annotations| {
-                    for (annotations) |ann| {
-                        self.callbacks.on_part(self.callbacks.ctx, .{
-                            .source = .{
-                                .source_type = .url,
-                                .id = try provider_utils.generateId(self.result_allocator),
-                                .url = ann.url_citation.url,
-                                .title = ann.url_citation.title,
-                            },
-                        });
-                    }
-                }
+                self.emit(.{ .text_delta = .{ .id = "0", .delta = content } });
             }
+        }
+        for (choice.delta.tool_calls orelse &.{}) |delta| {
+            try self.processToolCallDelta(delta);
+        }
+        for (choice.delta.annotations orelse &.{}) |annotation| {
+            self.emit(.{ .source = .{
+                .source_type = .url,
+                .id = try provider_utils.generateId(self.result_allocator),
+                .data = .{ .url = .{
+                    .url = annotation.url_citation.url,
+                    .title = annotation.url_citation.title,
+                } },
+            } });
         }
     }
 
-    fn processToolCallDelta(self: *StreamState, tc: api.OpenAIChatChunk.DeltaToolCall) !void {
-        const index = tc.index;
+    fn processToolCallDelta(self: *StreamState, delta: api.OpenAIChatChunk.DeltaToolCall) !void {
+        const tool_call = for (self.tool_calls.items) |*known| {
+            if (known.index == delta.index) break known;
+        } else blk: {
+            // The first delta of a call carries its ID and name
+            const function = delta.function orelse return error.InvalidResponse;
+            const started = ToolCallState{
+                .index = delta.index,
+                .id = delta.id orelse return error.InvalidResponse,
+                .name = function.name orelse return error.InvalidResponse,
+            };
+            try self.tool_calls.append(self.request_allocator, started);
+            self.emit(.{ .tool_input_start = .{ .id = started.id, .tool_name = started.name } });
+            break :blk &self.tool_calls.items[self.tool_calls.items.len - 1];
+        };
 
-        // Ensure we have enough tool call slots
-        while (self.tool_calls.items.len <= index) {
-            try self.tool_calls.append(self.result_allocator, .{
-                .id = "",
-                .name = "",
-                .arguments = std.ArrayList(u8).empty,
-                .has_finished = false,
-            });
-        }
-
-        var tool_call = &self.tool_calls.items[index];
-
-        // New tool call
-        if (tc.id) |id| {
-            tool_call.id = try self.result_allocator.dupe(u8, id);
-        }
-
-        if (tc.function) |func| {
-            if (func.name) |name| {
-                tool_call.name = try self.result_allocator.dupe(u8, name);
-
-                // Emit tool input start
-                self.callbacks.on_part(self.callbacks.ctx, .{
-                    .tool_input_start = .{
-                        .id = tool_call.id,
-                        .tool_name = tool_call.name,
-                    },
-                });
-            }
-
-            if (func.arguments) |args| {
-                try tool_call.arguments.appendSlice(self.result_allocator, args);
-
-                // Emit tool input delta
-                self.callbacks.on_part(self.callbacks.ctx, .{
-                    .tool_input_delta = .{
-                        .id = tool_call.id,
-                        .delta = args,
-                    },
-                });
-
-                // Check if complete (valid JSON)
-                if (!tool_call.has_finished) {
-                    if (isValidJson(self.result_allocator, tool_call.arguments.items)) {
-                        tool_call.has_finished = true;
-
-                        // Emit tool input end
-                        self.callbacks.on_part(self.callbacks.ctx, .{
-                            .tool_input_end = .{ .id = tool_call.id },
-                        });
-
-                        // Emit tool call
-                        self.callbacks.on_part(self.callbacks.ctx, .{
-                            .tool_call = .{
-                                .tool_call_id = tool_call.id,
-                                .tool_name = tool_call.name,
-                                .input = json_value.JsonValue.parse(self.result_allocator, tool_call.arguments.items) catch .{ .object = json_value.JsonObject.init(self.result_allocator) },
-                            },
-                        });
-                    }
-                }
-            }
-        }
+        const function = delta.function orelse return;
+        const arguments = function.arguments orelse return;
+        if (arguments.len == 0) return;
+        try tool_call.arguments.appendSlice(self.request_allocator, arguments);
+        self.emit(.{ .tool_input_delta = .{ .id = tool_call.id, .delta = arguments } });
     }
 
+    /// Emit everything that is only known once the response has ended
     fn finish(self: *StreamState) void {
-        // End text if active
-        if (self.is_text_active) {
-            self.callbacks.on_part(self.callbacks.ctx, .{
-                .text_end = .{ .id = "0" },
-            });
+        if (self.is_text_active) self.emit(.{ .text_end = .{ .id = "0" } });
+        for (self.tool_calls.items) |tool_call| {
+            self.emit(.{ .tool_input_end = .{ .id = tool_call.id } });
+            self.emit(.{ .tool_call = .{
+                .tool_call_id = tool_call.id,
+                .tool_name = tool_call.name,
+                .input = if (tool_call.arguments.items.len > 0) tool_call.arguments.items else "{}",
+            } });
         }
-
-        // Emit finish
-        self.callbacks.on_part(self.callbacks.ctx, .{
-            .finish = .{
-                .finish_reason = self.finish_reason,
-                .usage = self.usage orelse lm.LanguageModelV3Usage.init(),
-            },
-        });
-
-        // Call complete callback
+        self.emit(.{ .finish = .{
+            .finish_reason = self.finish_reason,
+            .usage = self.usage orelse lm.LanguageModelV3Usage.init(),
+        } });
         self.callbacks.on_complete(self.callbacks.ctx, null);
     }
 };
-
-/// Check if a string is valid JSON
-fn isValidJson(allocator: std.mem.Allocator, data: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch return false;
-    defer parsed.deinit();
-    return true;
-}
 
 /// Serialize request to JSON - manually to avoid HashMap serialization issues
 fn serializeRequest(allocator: std.mem.Allocator, request: api.OpenAIChatRequest) ![]const u8 {

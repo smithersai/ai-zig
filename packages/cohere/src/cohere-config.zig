@@ -14,6 +14,12 @@ pub const CohereConfig = struct {
     /// Caller owns the returned HashMap and must call deinit() when done.
     headers_fn: ?*const fn (*const CohereConfig, std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) = null,
 
+    /// API key, used instead of the environment
+    api_key: ?[]const u8 = null,
+
+    /// Extra headers, which replace the ones from `headers_fn`
+    headers: ?std.StringHashMap([]const u8) = null,
+
     /// HTTP client (optional)
     http_client: ?HttpClient = null,
 

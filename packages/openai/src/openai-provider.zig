@@ -43,6 +43,8 @@ pub const OpenAIProvider = struct {
     const Self = @This();
 
     allocator: std.mem.Allocator,
+    /// Models handed out through `asProvider`, freed by `deinit`
+    owned_models: provider_utils.OwnedModels = .{},
     settings: OpenAIProviderSettings,
     config: config_mod.OpenAIConfig,
 
@@ -60,6 +62,10 @@ pub const OpenAIProvider = struct {
                 .provider = provider_name,
                 .base_url = base_url,
                 .headers_fn = getHeadersFn,
+                .api_key = settings.api_key,
+                .organization = settings.organization,
+                .project = settings.project,
+                .headers = settings.headers,
                 .http_client = settings.http_client,
             },
         };
@@ -67,8 +73,7 @@ pub const OpenAIProvider = struct {
 
     /// Deinitialize the provider
     pub fn deinit(self: *Self) void {
-        _ = self;
-        // Clean up any allocated resources
+        self.owned_models.deinit();
     }
 
     /// Get the provider name
@@ -208,31 +213,31 @@ pub const OpenAIProvider = struct {
 
     fn languageModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.LanguageModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.languageModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.languageModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asLanguageModel() };
     }
 
     fn embeddingModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.EmbeddingModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.embeddingModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.embeddingModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asEmbeddingModel() };
     }
 
     fn imageModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.ImageModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.imageModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.imageModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asImageModel() };
     }
 
     fn speechModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.SpeechModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.speechModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.speechModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asSpeechModel() };
     }
 
     fn transcriptionModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.TranscriptionModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.transcriptionModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.transcriptionModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asTranscriptionModel() };
     }
 };
@@ -250,15 +255,17 @@ fn getApiKeyFromEnv() ?[]const u8 {
 /// Headers function for config.
 /// Caller owns the returned HashMap and must call deinit() when done.
 fn getHeadersFn(config: *const config_mod.OpenAIConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
-    _ = config;
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
 
     // Add authorization header
-    if (getApiKeyFromEnv()) |api_key| {
+    if (config.api_key orelse getApiKeyFromEnv()) |api_key| {
         const auth_value = try std.fmt.allocPrint(allocator, "Bearer {s}", .{api_key});
+        errdefer allocator.free(auth_value);
         try headers.put("Authorization", auth_value);
     }
+    if (config.organization) |organization| try headers.put("OpenAI-Organization", organization);
+    if (config.project) |project| try headers.put("OpenAI-Project", project);
 
     // Add content-type
     try headers.put("Content-Type", "application/json");

@@ -36,7 +36,14 @@ pub fn convertToOpenAIChatMessages(
     var warnings = std.ArrayList(shared.SharedV3Warning).empty;
 
     for (options.prompt) |msg| {
-        const converted = try convertMessage(allocator, msg, options.system_message_mode, &warnings);
+        if (msg.role == .tool) {
+            // Every tool call needs its own answer
+            for (msg.content.tool) |part| {
+                try messages.append(allocator, try convertToolResult(allocator, part, &warnings));
+            }
+            continue;
+        }
+        const converted = try convertMessage(allocator, msg, options.system_message_mode);
         if (converted) |m| {
             try messages.append(allocator, m);
         }
@@ -52,10 +59,7 @@ fn convertMessage(
     allocator: std.mem.Allocator,
     message: lm.LanguageModelV3Message,
     system_mode: ConvertOptions.SystemMessageMode,
-    warnings: *std.ArrayList(shared.SharedV3Warning),
 ) !?api.OpenAIChatRequest.RequestMessage {
-    _ = warnings;
-
     switch (message.role) {
         .system => {
             // Handle system message based on mode
@@ -141,33 +145,38 @@ fn convertMessage(
                 .tool_calls = if (tool_calls.items.len > 0) try tool_calls.toOwnedSlice(allocator) else null,
             };
         },
-        .tool => {
-            const parts = message.content.tool;
-            if (parts.len > 0) {
-                const part = parts[0];
-                const output_text = switch (part.output) {
-                    .text => |t| t.value,
-                    .json => |j| try j.value.stringify(allocator),
-                    .error_text => |e| e.value,
-                    .error_json => |e| try e.value.stringify(allocator),
-                    .execution_denied => |d| d.reason orelse "Execution denied",
-                    .content => "Content output not yet supported",
-                };
-
-                return .{
-                    .role = "tool",
-                    .content = .{ .text = output_text },
-                    .tool_call_id = part.tool_call_id,
-                };
-            }
-            return null;
-        },
+        .tool => unreachable, // Handled by the caller, as it can take several messages
     }
 }
 
-fn convertUserPart(allocator: std.mem.Allocator, part: lm.language_model_v3_prompt.UserPart) !api.OpenAIChatRequest.ContentPart {
-    _ = allocator;
+fn convertToolResult(
+    allocator: std.mem.Allocator,
+    part: lm.language_model_v3_prompt.ToolResultPart,
+    warnings: *std.ArrayList(shared.SharedV3Warning),
+) !api.OpenAIChatRequest.RequestMessage {
+    const output_text = switch (part.output) {
+        .text => |t| t.value,
+        .json => |j| try j.value.stringify(allocator),
+        .error_text => |e| e.value,
+        .error_json => |e| try e.value.stringify(allocator),
+        .execution_denied => |d| d.reason orelse "Execution denied",
+        .content => |items| blk: {
+            var text = std.ArrayList(u8).empty;
+            for (items) |item| switch (item) {
+                .text => |t| try text.appendSlice(allocator, t.text),
+                else => try warnings.append(allocator, shared.SharedV3Warning.unsupportedFeature("tool result content", @tagName(item))),
+            };
+            break :blk try text.toOwnedSlice(allocator);
+        },
+    };
+    return .{
+        .role = "tool",
+        .content = .{ .text = output_text },
+        .tool_call_id = part.tool_call_id,
+    };
+}
 
+fn convertUserPart(allocator: std.mem.Allocator, part: lm.language_model_v3_prompt.UserPart) !api.OpenAIChatRequest.ContentPart {
     switch (part) {
         .text => |t| {
             return .{
@@ -177,11 +186,13 @@ fn convertUserPart(allocator: std.mem.Allocator, part: lm.language_model_v3_prom
             };
         },
         .file => |f| {
-            // Convert file to image_url if it's an image
+            // Only images have a content part in this API
+            if (!std.mem.startsWith(u8, f.media_type, "image/")) return error.UnsupportedFileType;
+            const media_type = if (std.mem.eql(u8, f.media_type, "image/*")) "image/jpeg" else f.media_type;
             const data_url = switch (f.data) {
                 .url => |u| u,
-                .base64 => |b64| b64, // Would need to prepend data URI
-                .binary => "binary data not directly supported",
+                .base64 => |b64| try std.fmt.allocPrint(allocator, "data:{s};base64,{s}", .{ media_type, b64 }),
+                .binary => |bytes| try std.fmt.allocPrint(allocator, "data:{s};base64,{b64}", .{ media_type, bytes }),
             };
 
             return .{

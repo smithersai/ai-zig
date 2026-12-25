@@ -29,6 +29,8 @@ pub const GroqProvider = struct {
     const Self = @This();
 
     allocator: std.mem.Allocator,
+    /// Models handed out through `asProvider`, freed by `deinit`
+    owned_models: provider_utils.OwnedModels = .{},
     settings: GroqProviderSettings,
     base_url: []const u8,
 
@@ -47,8 +49,7 @@ pub const GroqProvider = struct {
 
     /// Deinitialize the provider
     pub fn deinit(self: *Self) void {
-        _ = self;
-        // Clean up any allocated resources
+        self.owned_models.deinit();
     }
 
     /// Get the provider name
@@ -95,6 +96,8 @@ pub const GroqProvider = struct {
             .provider = provider_name,
             .base_url = self.base_url,
             .headers_fn = getHeadersFn,
+            .api_key = self.settings.api_key,
+            .headers = self.settings.headers,
             .http_client = self.settings.http_client,
             .generate_id = self.settings.generate_id,
         };
@@ -120,7 +123,7 @@ pub const GroqProvider = struct {
 
     fn languageModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.LanguageModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.languageModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.languageModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asLanguageModel() };
     }
 
@@ -153,7 +156,6 @@ fn getApiKeyFromEnv() ?[]const u8 {
 
 /// Headers function for config
 fn getHeadersFn(config: *const config_mod.GroqConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
-    _ = config;
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
 
@@ -161,7 +163,7 @@ fn getHeadersFn(config: *const config_mod.GroqConfig, allocator: std.mem.Allocat
     try headers.put("Content-Type", "application/json");
 
     // Add authorization
-    if (getApiKeyFromEnv()) |api_key| {
+    if (config.api_key orelse getApiKeyFromEnv()) |api_key| {
         const auth_header = try std.fmt.allocPrint(
             allocator,
             "Bearer {s}",
@@ -170,6 +172,7 @@ fn getHeadersFn(config: *const config_mod.GroqConfig, allocator: std.mem.Allocat
         try headers.put("Authorization", auth_header);
     }
 
+    if (config.headers) |extra| try provider_utils.mergeHeaders(&headers, extra);
     return headers;
 }
 
