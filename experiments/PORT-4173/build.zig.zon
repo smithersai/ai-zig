@@ -1,0 +1,10 @@
+.{
+    .name = .gladia_live_experiment,
+    .version = "0.0.0",
+    .fingerprint = 0x2abfd962c1f8d3b9,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "mock" },
+    .dependencies = .{
+        .zig_ai_sdk = .{ .path = "../.." },
+    },
+}
