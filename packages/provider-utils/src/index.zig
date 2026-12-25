@@ -62,6 +62,7 @@ pub const createJsonResponseHandler = response_handler.createJsonResponseHandler
 pub const createBinaryResponseHandler = response_handler.createBinaryResponseHandler;
 
 pub const combineHeaders = combine_headers.combineHeaders;
+pub const mergeHeaders = combine_headers.mergeHeaders;
 
 pub const extractResponseHeaders = extract_response_headers.extractResponseHeaders;
 

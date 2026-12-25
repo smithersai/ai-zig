@@ -9,6 +9,10 @@ pub const EventSourceParser = struct {
     data_buffer: std.ArrayList(u8),
     event_type: ?[]const u8,
     has_data_field: bool,
+    /// The last chunk ended in CR, so a leading LF in the next one belongs to it
+    skip_next_lf: bool,
+    /// No line has been read yet, so a byte order mark may still follow
+    at_start: bool,
     allocator: std.mem.Allocator,
     /// Maximum buffer size in bytes. null = no limit.
     max_buffer_size: ?usize,
@@ -27,6 +31,8 @@ pub const EventSourceParser = struct {
             .data_buffer = std.ArrayList(u8).empty,
             .event_type = null,
             .has_data_field = false,
+            .skip_next_lf = false,
+            .at_start = true,
             .allocator = allocator,
             .max_buffer_size = max_buffer_size,
         };
@@ -46,6 +52,8 @@ pub const EventSourceParser = struct {
         self.buffer.clearRetainingCapacity();
         self.data_buffer.clearRetainingCapacity();
         self.has_data_field = false;
+        self.skip_next_lf = false;
+        self.at_start = true;
         if (self.event_type) |et| {
             self.allocator.free(et);
             self.event_type = null;
@@ -65,79 +73,82 @@ pub const EventSourceParser = struct {
         on_event: *const fn (ctx: ?*anyopaque, event: Event) void,
         ctx: ?*anyopaque,
     ) !void {
+        var input = data;
+        // A CRLF can be split across chunks. The CR already ended the line, so
+        // its LF must not count as a second, empty line.
+        if (self.skip_next_lf and input.len > 0) {
+            self.skip_next_lf = false;
+            if (input[0] == '\n') input = input[1..];
+        }
+
         // Check projected buffer size before appending to avoid unnecessary allocation.
         // Uses current + incoming to catch large chunks that would exceed the limit.
         if (self.max_buffer_size) |max_size| {
-            if (self.buffer.items.len + data.len > max_size) {
+            if (self.buffer.items.len + input.len > max_size) {
                 return error.BufferLimitExceeded;
             }
         }
-        try self.buffer.appendSlice(self.allocator, data);
+        try self.buffer.appendSlice(self.allocator, input);
 
-        // Process complete lines
-        while (self.findLineEnd()) |line_info| {
-            const line = self.buffer.items[0..line_info.end];
+        // Process complete lines, then remove them from the buffer in one move
+        var consumed: usize = 0;
+        defer {
+            const rest = self.buffer.items[consumed..];
+            std.mem.copyForwards(u8, self.buffer.items[0..rest.len], rest);
+            self.buffer.shrinkRetainingCapacity(rest.len);
+        }
+        while (self.findLineEnd(consumed)) |line_end| {
+            const line = self.buffer.items[consumed..line_end.end];
+            consumed = line_end.next;
             try self.processLine(line, on_event, ctx);
-
-            // Remove processed line from buffer
-            const remove_len = line_info.end + line_info.newline_len;
-            if (remove_len < self.buffer.items.len) {
-                std.mem.copyForwards(
-                    u8,
-                    self.buffer.items[0 .. self.buffer.items.len - remove_len],
-                    self.buffer.items[remove_len..],
-                );
-            }
-            self.buffer.shrinkRetainingCapacity(self.buffer.items.len - remove_len);
         }
     }
 
     const LineEnd = struct {
         end: usize,
-        newline_len: usize,
+        /// Start of the following line
+        next: usize,
     };
 
-    fn findLineEnd(self: *Self) ?LineEnd {
-        for (self.buffer.items, 0..) |char, i| {
-            if (char == '\n') {
-                // Check for \r\n
-                if (i > 0 and self.buffer.items[i - 1] == '\r') {
-                    return .{ .end = i - 1, .newline_len = 2 };
-                }
-                return .{ .end = i, .newline_len = 1 };
-            }
-            if (char == '\r') {
-                // Standalone \r (old Mac style)
-                if (i + 1 >= self.buffer.items.len or self.buffer.items[i + 1] != '\n') {
-                    return .{ .end = i, .newline_len = 1 };
-                }
-            }
+    fn findLineEnd(self: *Self, from: usize) ?LineEnd {
+        const items = self.buffer.items;
+        const end = std.mem.indexOfAnyPos(u8, items, from, "\r\n") orelse return null;
+        if (items[end] == '\n') return .{ .end = end, .next = end + 1 };
+        if (end + 1 == items.len) {
+            self.skip_next_lf = true;
+            return .{ .end = end, .next = end + 1 };
         }
-        return null;
+        return .{ .end = end, .next = if (items[end + 1] == '\n') end + 2 else end + 1 };
     }
 
     fn processLine(
         self: *Self,
-        line: []const u8,
+        raw_line: []const u8,
         on_event: *const fn (ctx: ?*anyopaque, event: Event) void,
         ctx: ?*anyopaque,
     ) !void {
+        var line = raw_line;
+        if (self.at_start) {
+            self.at_start = false;
+            const byte_order_mark = "\xEF\xBB\xBF";
+            if (std.mem.startsWith(u8, line, byte_order_mark)) line = line[byte_order_mark.len..];
+        }
+
         // Empty line = dispatch event
         if (line.len == 0) {
-            if (self.has_data_field) {
-                // Skip [DONE] events (OpenAI convention)
-                if (!std.mem.eql(u8, self.data_buffer.items, "[DONE]")) {
-                    on_event(ctx, .{
-                        .event_type = self.event_type,
-                        .data = self.data_buffer.items,
-                    });
-                }
-                self.data_buffer.clearRetainingCapacity();
-                self.has_data_field = false;
-                if (self.event_type) |et| {
-                    self.allocator.free(et);
-                    self.event_type = null;
-                }
+            // Skip [DONE] events (OpenAI convention)
+            if (self.has_data_field and !std.mem.eql(u8, self.data_buffer.items, "[DONE]")) {
+                on_event(ctx, .{
+                    .event_type = self.event_type,
+                    .data = self.data_buffer.items,
+                });
+            }
+            // An event without data is dropped, and its type must not leak into the next one
+            self.data_buffer.clearRetainingCapacity();
+            self.has_data_field = false;
+            if (self.event_type) |et| {
+                self.allocator.free(et);
+                self.event_type = null;
             }
             return;
         }
@@ -147,30 +158,30 @@ pub const EventSourceParser = struct {
             return;
         }
 
-        // Parse field:value
-        if (std.mem.indexOfScalar(u8, line, ':')) |colon_idx| {
-            const field = line[0..colon_idx];
-            var value = line[colon_idx + 1 ..];
+        // Parse field:value. A line without a colon is a field with an empty value
+        const colon_idx = std.mem.indexOfScalar(u8, line, ':') orelse line.len;
+        const field = line[0..colon_idx];
+        var value = if (colon_idx < line.len) line[colon_idx + 1 ..] else "";
 
-            // Skip leading space after colon
-            if (value.len > 0 and value[0] == ' ') {
-                value = value[1..];
-            }
-
-            if (std.mem.eql(u8, field, "event")) {
-                if (self.event_type) |et| {
-                    self.allocator.free(et);
-                }
-                self.event_type = try self.allocator.dupe(u8, value);
-            } else if (std.mem.eql(u8, field, "data")) {
-                self.has_data_field = true;
-                if (self.data_buffer.items.len > 0) {
-                    try self.data_buffer.append(self.allocator, '\n');
-                }
-                try self.data_buffer.appendSlice(self.allocator, value);
-            }
-            // Ignore 'id' and 'retry' fields for now
+        // Skip leading space after colon
+        if (value.len > 0 and value[0] == ' ') {
+            value = value[1..];
         }
+
+        if (std.mem.eql(u8, field, "event")) {
+            const event_type = try self.allocator.dupe(u8, value);
+            if (self.event_type) |et| {
+                self.allocator.free(et);
+            }
+            self.event_type = event_type;
+        } else if (std.mem.eql(u8, field, "data")) {
+            if (self.has_data_field) {
+                try self.data_buffer.append(self.allocator, '\n');
+            }
+            self.has_data_field = true;
+            try self.data_buffer.appendSlice(self.allocator, value);
+        }
+        // Ignore 'id' and 'retry' fields for now
     }
 };
 
@@ -233,29 +244,25 @@ pub fn JsonEventStreamParser(comptime T: type) type {
         fn handleEvent(ctx: ?*anyopaque, event: EventSourceParser.Event) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
 
-            // Parse the JSON data
-            const parse_result = parse_json.safeParseJson(event.data, self.allocator);
-
-            switch (parse_result) {
-                .success => |parsed| {
-                    // In a full implementation, you'd convert parsed to T
-                    _ = parsed;
-                    self.on_event(self.ctx, .{
-                        .failure = .{
-                            .message = "Type conversion not implemented",
-                            .raw = event.data,
-                        },
-                    });
+            // Parse the JSON data. The value only lives until the callback returns
+            const parsed = std.json.parseFromSlice(T, self.allocator, event.data, .{
+                .ignore_unknown_fields = true,
+            }) catch |err| {
+                self.on_event(self.ctx, .{
+                    .failure = .{
+                        .message = @errorName(err),
+                        .raw = event.data,
+                    },
+                });
+                return;
+            };
+            defer parsed.deinit();
+            self.on_event(self.ctx, .{
+                .success = .{
+                    .value = parsed.value,
+                    .raw = event.data,
                 },
-                .failure => |err| {
-                    self.on_event(self.ctx, .{
-                        .failure = .{
-                            .message = err.message,
-                            .raw = event.data,
-                        },
-                    });
-                },
-            }
+            });
         }
     };
 }
@@ -764,4 +771,63 @@ test "SimpleJsonEventStreamParser basic" {
     try std.testing.expectEqual(@as(usize, 2), received_events.items.len);
     try std.testing.expectEqual(@as(usize, 0), error_count);
     try std.testing.expect(complete_called);
+}
+
+const RecordedEvents = struct {
+    text: std.ArrayList(u8) = .empty,
+
+    fn onEvent(ctx: ?*anyopaque, event: EventSourceParser.Event) void {
+        const self: *RecordedEvents = @ptrCast(@alignCast(ctx.?));
+        self.text.print(std.testing.allocator, "<{s}|{s}>", .{ event.event_type orelse "", event.data }) catch @panic("OOM in test");
+    }
+
+    fn expect(expected: []const u8, chunks: []const []const u8) !void {
+        var parser = EventSourceParser.init(std.testing.allocator);
+        defer parser.deinit();
+        var recorded: RecordedEvents = .{};
+        defer recorded.text.deinit(std.testing.allocator);
+        for (chunks) |chunk| try parser.feed(chunk, onEvent, &recorded);
+        try std.testing.expectEqualStrings(expected, recorded.text.items);
+    }
+};
+
+test "EventSourceParser keeps an event whole wherever a CRLF stream is split" {
+    const stream = "event: a\r\ndata: 1\r\ndata: 2\r\n\r\ndata: 3\r\n\r\n";
+    for (0..stream.len + 1) |split| {
+        try RecordedEvents.expect("<a|1\n2><|3>", &.{ stream[0..split], stream[split..] });
+    }
+}
+
+test "EventSourceParser follows the event stream format for sparse fields" {
+    // An event without data does not name the next one
+    try RecordedEvents.expect("<|1>", &.{"event: ping\n\ndata: 1\n\n"});
+    // Empty data lines count as lines
+    try RecordedEvents.expect("<|\n1>", &.{"data\ndata: 1\n\n"});
+    // A leading byte order mark is not part of the first field
+    try RecordedEvents.expect("<|1>", &.{ "\xEF\xBB", "\xBFdata: 1\n\n" });
+}
+
+test "JsonEventStreamParser converts events to the requested type" {
+    const Delta = struct { id: u32, text: []const u8 };
+    const Seen = struct {
+        ids: u32 = 0,
+        failures: u32 = 0,
+
+        fn onEvent(ctx: ?*anyopaque, result: ParseEventResult(Delta)) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (result) {
+                .success => |s| {
+                    std.testing.expectEqualStrings("hi", s.value.text) catch @panic("wrong text");
+                    self.ids += s.value.id;
+                },
+                .failure => self.failures += 1,
+            }
+        }
+    };
+    var seen: Seen = .{};
+    var parser = parseJsonEventStream(Delta, std.testing.allocator, Seen.onEvent, &seen);
+    defer parser.deinit();
+    try parser.feed("data: {\"id\":7,\"text\":\"hi\",\"new\":1}\n\ndata: {\"id\":\n\n");
+    try std.testing.expectEqual(7, seen.ids);
+    try std.testing.expectEqual(1, seen.failures);
 }

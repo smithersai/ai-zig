@@ -31,33 +31,23 @@ pub fn normalizeUrl(url: []const u8, allocator: std.mem.Allocator) ![]const u8 {
 
     // Find the first slash after the host
     const path_start = std.mem.indexOfScalarPos(u8, url, after_scheme, '/') orelse return url;
+    // A query or fragment may legitimately contain "//", for example a nested URL
+    const path_end = std.mem.indexOfAnyPos(u8, url, after_scheme, "?#") orelse url.len;
+    if (path_start >= path_end) return url;
+    const path = url[path_start..path_end];
 
-    // Check if there are any duplicate slashes in the path
-    var has_duplicates = false;
-    var i: usize = path_start;
-    while (i < url.len - 1) : (i += 1) {
-        if (url[i] == '/' and url[i + 1] == '/') {
-            has_duplicates = true;
-            break;
-        }
-    }
-
-    if (!has_duplicates) return url;
+    // Check if there are actually duplicate slashes
+    if (std.mem.indexOf(u8, path, "//") == null) return url;
 
     // Build normalized URL
     var result = std.ArrayList(u8).empty;
     errdefer result.deinit(allocator);
-
-    // Copy everything up to and including the first path slash
-    try result.appendSlice(allocator, url[0 .. path_start + 1]);
-
-    // Copy path, collapsing duplicate slashes
-    var prev_was_slash = true; // we just wrote the first slash
-    for (url[path_start + 1 ..]) |c| {
-        if (c == '/' and prev_was_slash) continue;
+    try result.appendSlice(allocator, url[0..path_start]);
+    for (path, 0..) |c, i| {
+        if (c == '/' and i > 0 and path[i - 1] == '/') continue;
         try result.append(allocator, c);
-        prev_was_slash = (c == '/');
     }
+    try result.appendSlice(allocator, url[path_end..]);
 
     return result.toOwnedSlice(allocator);
 }
@@ -103,4 +93,13 @@ test "normalizeUrl preserves valid URL" {
     const result = try normalizeUrl(input, allocator);
     // Should return the same pointer since no normalization needed
     try std.testing.expectEqualStrings(input, result);
+}
+
+test "normalizeUrl leaves the query alone" {
+    const nested = "https://example.com/a?next=https://other.example//b";
+    try std.testing.expectEqualStrings(nested, try normalizeUrl(nested, std.testing.allocator));
+
+    const url = try normalizeUrl("https://example.com//a?next=https://other.example", std.testing.allocator);
+    defer std.testing.allocator.free(url);
+    try std.testing.expectEqualStrings("https://example.com/a?next=https://other.example", url);
 }

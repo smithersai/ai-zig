@@ -95,6 +95,16 @@ pub const StdHttpClient = struct {
         return .default;
     }
 
+    /// Get the User-Agent header value from request headers, if set
+    fn getUserAgent(headers: []const client_mod.HttpClient.Header) std.http.Client.Request.Headers.Value {
+        for (headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
+                return .{ .override = h.value };
+            }
+        }
+        return .default;
+    }
+
     /// Collect response headers from the raw head bytes into caller-allocated buffer
     fn collectHeaders(
         head: std.http.Client.Response.Head,
@@ -141,6 +151,7 @@ pub const StdHttpClient = struct {
             .headers = .{
                 .content_type = getContentType(req.headers),
                 .authorization = getAuthorization(req.headers),
+                .user_agent = getUserAgent(req.headers),
             },
             .response_writer = &response_body.writer,
         }) catch |err| {
@@ -193,7 +204,12 @@ pub const StdHttpClient = struct {
             .headers = .{
                 .content_type = getContentType(req.headers),
                 .authorization = getAuthorization(req.headers),
+                .user_agent = getUserAgent(req.headers),
+                // Compression would hold server-sent events back until a block fills.
+                .accept_encoding = .{ .override = "identity" },
             },
+            // A request body cannot be replayed, so report the redirect like `doRequest` does.
+            .redirect_behavior = if (req.body == null) @fromBackingInt(@intCast(3)) else .unhandled,
             .keep_alive = false,
         }) catch {
             callbacks.on_error(callbacks.ctx, .{
@@ -246,7 +262,7 @@ pub const StdHttpClient = struct {
         }
 
         // Receive response head
-        var redirect_buf: [0]u8 = .{};
+        var redirect_buf: [8 * 1024]u8 = undefined;
         var response = http_req.receiveHead(&redirect_buf) catch {
             callbacks.on_error(callbacks.ctx, .{
                 .kind = .connection_failed,
@@ -264,38 +280,45 @@ pub const StdHttpClient = struct {
             on_headers(callbacks.ctx, status_code, resp_headers);
         }
 
-        // Read response body in chunks
-        var transfer_buf: [8192]u8 = undefined;
-        var chunk_reader = response.reader(&transfer_buf);
+        // Servers may compress regardless of Accept-Encoding, so decode what was sent
+        const decompress_len: usize = switch (response.head.content_encoding) {
+            .identity, .compress => 0,
+            .zstd => std.compress.zstd.default_window_len,
+            .deflate, .gzip => std.compress.flate.max_window_len,
+        };
+        const decompress_buf = self.allocator.alloc(u8, decompress_len) catch {
+            callbacks.on_error(callbacks.ctx, .{
+                .kind = .unknown,
+                .message = "Out of memory",
+            });
+            return;
+        };
+        defer self.allocator.free(decompress_buf);
 
+        var transfer_buf: [8192]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        deliverBody(response.readerDecompressing(&transfer_buf, &decompress, decompress_buf), callbacks);
+    }
+
+    /// Pass the body to `on_chunk` as it arrives, then report completion.
+    fn deliverBody(body: *std.Io.Reader, callbacks: client_mod.HttpClient.StreamCallbacks) void {
         var read_buf: [8192]u8 = undefined;
         while (true) {
-            var write_target = std.Io.Writer.fixed(&read_buf);
-            const n = chunk_reader.stream(&write_target, .unlimited) catch |err| switch (err) {
+            var target = std.Io.Writer.fixed(&read_buf);
+            // Without the limit, more buffered data than `read_buf` holds fails the read
+            // without consuming anything, and the same bytes are delivered forever.
+            const n = body.stream(&target, .limited(read_buf.len)) catch |err| switch (err) {
                 error.EndOfStream => break,
-                error.ReadFailed => {
+                error.ReadFailed, error.WriteFailed => {
                     callbacks.on_error(callbacks.ctx, .{
                         .kind = .connection_failed,
                         .message = "Failed to read response body",
                     });
                     return;
                 },
-                error.WriteFailed => {
-                    // Buffer full - deliver what we have and reset
-                    callbacks.on_chunk(callbacks.ctx, &read_buf);
-                    continue;
-                },
             };
-            if (n == 0) continue;
-            callbacks.on_chunk(callbacks.ctx, read_buf[0..n]);
+            if (n > 0) callbacks.on_chunk(callbacks.ctx, read_buf[0..n]);
         }
-
-        // Deliver any remaining buffered data from the reader
-        const remaining = chunk_reader.buffered();
-        if (remaining.len > 0) {
-            callbacks.on_chunk(callbacks.ctx, remaining);
-        }
-
         callbacks.on_complete(callbacks.ctx);
     }
 
@@ -341,4 +364,44 @@ test "StdHttpClient initialization" {
 
     const interface = client.asInterface();
     _ = interface;
+}
+
+test "deliverBody delivers more buffered data than one read holds exactly once" {
+    const Received = struct {
+        len: usize = 0,
+        sum: u64 = 0,
+        completed: usize = 0,
+
+        fn onChunk(ctx: ?*anyopaque, chunk: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.len += chunk.len;
+            if (self.len > 100_000) @panic("body delivered more than once");
+            for (chunk) |c| self.sum += c;
+        }
+        fn onComplete(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.completed += 1;
+        }
+        fn onError(_: ?*anyopaque, _: client_mod.HttpClient.HttpError) void {
+            @panic("unexpected error");
+        }
+    };
+
+    var body: [20_000]u8 = undefined;
+    var expected: u64 = 0;
+    for (&body, 0..) |*c, i| {
+        c.* = @truncate(i);
+        expected += c.*;
+    }
+    var reader = std.Io.Reader.fixed(&body);
+    var received: Received = .{};
+    StdHttpClient.deliverBody(&reader, .{
+        .on_chunk = Received.onChunk,
+        .on_complete = Received.onComplete,
+        .on_error = Received.onError,
+        .ctx = &received,
+    });
+    try std.testing.expectEqual(body.len, received.len);
+    try std.testing.expectEqual(expected, received.sum);
+    try std.testing.expectEqual(1, received.completed);
 }

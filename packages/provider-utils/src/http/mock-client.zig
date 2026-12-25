@@ -40,6 +40,9 @@ pub const MockHttpClient = struct {
     /// Recorded requests for verification
     recorded_requests: std.ArrayList(RecordedRequest),
 
+    /// Copies of recorded requests, which outlive the caller's request memory
+    recorded_arena: std.heap.ArenaAllocator,
+
     /// Streaming chunks to send (for streaming requests)
     streaming_chunks: ?[]const []const u8 = null,
 
@@ -65,12 +68,14 @@ pub const MockHttpClient = struct {
         return .{
             .allocator = allocator,
             .recorded_requests = std.ArrayList(RecordedRequest).empty,
+            .recorded_arena = std.heap.ArenaAllocator.init(allocator),
         };
     }
 
     /// Deinitialize the mock HTTP client
     pub fn deinit(self: *Self) void {
         self.recorded_requests.deinit(self.allocator);
+        self.recorded_arena.deinit();
     }
 
     /// Configure the mock to return a successful response
@@ -110,6 +115,7 @@ pub const MockHttpClient = struct {
     /// Clear recorded requests
     pub fn clearRequests(self: *Self) void {
         self.recorded_requests.clearRetainingCapacity();
+        _ = self.recorded_arena.reset(.retain_capacity);
     }
 
     /// Get the HttpClient interface for this implementation
@@ -126,6 +132,23 @@ pub const MockHttpClient = struct {
         .cancel = null,
     };
 
+    fn record(self: *Self, req: client_mod.HttpClient.Request) !void {
+        const arena = self.recorded_arena.allocator();
+        const headers = try arena.alloc(client_mod.HttpClient.Header, req.headers.len);
+        for (req.headers, headers) |header, *copy| {
+            copy.* = .{
+                .name = try arena.dupe(u8, header.name),
+                .value = try arena.dupe(u8, header.value),
+            };
+        }
+        try self.recorded_requests.append(self.allocator, .{
+            .method = req.method,
+            .url = try arena.dupe(u8, req.url),
+            .headers = headers,
+            .body = if (req.body) |body| try arena.dupe(u8, body) else null,
+        });
+    }
+
     fn doRequest(
         impl: *anyopaque,
         req: client_mod.HttpClient.Request,
@@ -138,12 +161,7 @@ pub const MockHttpClient = struct {
         const self: *Self = @ptrCast(@alignCast(impl));
 
         // Record the request
-        self.recorded_requests.append(self.allocator, .{
-            .method = req.method,
-            .url = req.url,
-            .headers = req.headers,
-            .body = req.body,
-        }) catch |err| {
+        self.record(req) catch |err| {
             std.log.warn("MockHttpClient: failed to record request: {}", .{err});
         };
 
@@ -180,12 +198,7 @@ pub const MockHttpClient = struct {
         const self: *Self = @ptrCast(@alignCast(impl));
 
         // Record the request
-        self.recorded_requests.append(self.allocator, .{
-            .method = req.method,
-            .url = req.url,
-            .headers = req.headers,
-            .body = req.body,
-        }) catch |err| {
+        self.record(req) catch |err| {
             std.log.warn("MockHttpClient: failed to record request: {}", .{err});
         };
 
@@ -459,4 +472,28 @@ test "MockHttpClient clearRequests" {
     client.clearRequests();
 
     try std.testing.expectEqual(@as(usize, 0), client.requestCount());
+}
+
+test "MockHttpClient keeps recorded requests after the caller frees them" {
+    const allocator = std.testing.allocator;
+    var mock = MockHttpClient.init(allocator);
+    defer mock.deinit();
+
+    const Ignore = struct {
+        fn onResponse(_: ?*anyopaque, _: client_mod.HttpClient.Response) void {}
+        fn onError(_: ?*anyopaque, _: client_mod.HttpClient.HttpError) void {}
+    };
+    {
+        var headers = std.StringHashMap([]const u8).init(allocator);
+        defer headers.deinit();
+        const token = try allocator.dupe(u8, "Bearer test");
+        defer allocator.free(token);
+        try headers.put("Authorization", token);
+        const body = try allocator.dupe(u8, "{\"n\":1}");
+        defer allocator.free(body);
+        try mock.asInterface().post("https://example.com", headers, body, allocator, Ignore.onResponse, Ignore.onError, null);
+    }
+    const request = mock.lastRequest().?;
+    try std.testing.expectEqualStrings("{\"n\":1}", request.body.?);
+    try std.testing.expectEqualStrings("Bearer test", request.headers[0].value);
 }
