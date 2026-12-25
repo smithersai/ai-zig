@@ -99,13 +99,13 @@ pub const ImageModelV3File = union(enum) {
                         .base64 => |d| .{ .base64 = try allocator.dupe(u8, d) },
                         .binary => |d| .{ .binary = try allocator.dupe(u8, d) },
                     },
-                    .provider_options = if (f.provider_options) |po| try po.clone(allocator) else null,
+                    .provider_options = if (f.provider_options) |po| try shared.cloneProviderMetadata(allocator, po) else null,
                 },
             },
             .url => |u| .{
                 .url = .{
                     .url = try allocator.dupe(u8, u.url),
-                    .provider_options = if (u.provider_options) |po| try po.clone(allocator) else null,
+                    .provider_options = if (u.provider_options) |po| try shared.cloneProviderMetadata(allocator, po) else null,
                 },
             },
         };
@@ -121,13 +121,13 @@ pub const ImageModelV3File = union(enum) {
                     .binary => |d| allocator.free(d),
                 }
                 if (f.provider_options) |*po| {
-                    po.deinit();
+                    shared.deinitProviderMetadata(allocator, po);
                 }
             },
             .url => |*u| {
                 allocator.free(u.url);
                 if (u.provider_options) |*po| {
-                    po.deinit();
+                    shared.deinitProviderMetadata(allocator, po);
                 }
             },
         }

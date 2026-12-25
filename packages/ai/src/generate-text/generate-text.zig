@@ -1,5 +1,6 @@
 const std = @import("std");
 const provider_types = @import("provider");
+const model_call = @import("model-call.zig");
 const LanguageModelV3 = provider_types.LanguageModelV3;
 
 /// Finish reasons for text generation
@@ -40,7 +41,10 @@ pub const LanguageModelUsage = struct {
 pub const ToolCall = struct {
     tool_call_id: []const u8,
     tool_name: []const u8,
+    /// Parsed arguments, or the raw text as a string if the model sent invalid JSON
     input: std.json.Value,
+    /// The provider runs this call itself
+    provider_executed: bool = false,
 };
 
 /// Tool result representation
@@ -69,6 +73,7 @@ pub const ReasoningPart = struct {
 };
 
 pub const FilePart = struct {
+    /// Raw bytes of the file, or its http(s) URL
     data: []const u8,
     mime_type: []const u8,
 };
@@ -129,6 +134,9 @@ pub const GenerateTextResult = struct {
     /// Warnings from the model
     warnings: ?[]const []const u8 = null,
 
+    /// Internal: owns everything the result refers to
+    _arena: ?std.heap.ArenaAllocator = null,
+
     /// Get the generated text, returning error if no content was generated
     pub fn getText(self: *const GenerateTextResult) ![]const u8 {
         if (self.text.len == 0 and self.finish_reason == .other) {
@@ -156,13 +164,9 @@ pub const GenerateTextResult = struct {
     /// Clean up resources allocated by generateText.
     /// Must be called when the result is no longer needed.
     pub fn deinit(self: *GenerateTextResult, allocator: std.mem.Allocator) void {
-        // Free owned strings in each step
-        for (self.steps) |step| {
-            allocator.free(step.text);
-            allocator.free(step.response.id);
-            allocator.free(step.response.model_id);
-        }
-        allocator.free(self.steps);
+        _ = allocator;
+        if (self._arena) |arena| arena.deinit();
+        self._arena = null;
     }
 };
 
@@ -203,6 +207,8 @@ pub const ToolDefinition = struct {
     name: []const u8,
     description: ?[]const u8 = null,
     parameters: std.json.Value,
+    /// Called with the arguments when the model uses the tool. The output is copied.
+    /// Without it, the call is returned to the caller in `tool_calls`.
     execute: ?*const fn (input: std.json.Value, context: ?*anyopaque) anyerror!std.json.Value = null,
 };
 
@@ -278,42 +284,18 @@ pub fn generateText(
     allocator: std.mem.Allocator,
     options: GenerateTextOptions,
 ) GenerateTextError!GenerateTextResult {
+    // Request-scoped data
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const arena_allocator = arena.allocator();
 
-    // Validate options
-    if (options.prompt == null and options.messages == null) {
-        return GenerateTextError.InvalidPrompt;
-    }
-    if (options.prompt != null and options.messages != null) {
-        return GenerateTextError.InvalidPrompt;
-    }
+    // Data the result refers to
+    var result_arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer result_arena.deinit();
+    const owned = result_arena.allocator();
 
-    // Build initial prompt
-    var messages = std.ArrayList(Message).empty;
-
-    if (options.system) |sys| {
-        messages.append(arena_allocator, .{
-            .role = .system,
-            .content = .{ .text = sys },
-        }) catch return GenerateTextError.OutOfMemory;
-    }
-
-    if (options.prompt) |p| {
-        messages.append(arena_allocator, .{
-            .role = .user,
-            .content = .{ .text = p },
-        }) catch return GenerateTextError.OutOfMemory;
-    } else if (options.messages) |msgs| {
-        for (msgs) |msg| {
-            messages.append(arena_allocator, msg) catch return GenerateTextError.OutOfMemory;
-        }
-    }
-
-    // Track steps - use caller's allocator since steps are returned to caller
+    var messages = try model_call.initialMessages(arena_allocator, options.system, options.prompt, options.messages);
     var steps = std.ArrayList(StepResult).empty;
-    errdefer steps.deinit(allocator);
     var total_usage = LanguageModelUsage{};
 
     // Multi-step loop
@@ -323,130 +305,48 @@ pub fn generateText(
         if (options.request_context) |ctx| {
             if (ctx.isDone()) return GenerateTextError.Cancelled;
         }
-        // Convert messages to provider-level prompt
-        var prompt_msgs = std.ArrayList(provider_types.LanguageModelV3Message).empty;
-        for (messages.items) |msg| {
-            switch (msg.content) {
-                .text => |text| {
-                    switch (msg.role) {
-                        .system => {
-                            prompt_msgs.append(arena_allocator, provider_types.language_model.systemMessage(text)) catch return GenerateTextError.OutOfMemory;
-                        },
-                        .user => {
-                            const m = provider_types.language_model.userTextMessage(arena_allocator, text) catch return GenerateTextError.OutOfMemory;
-                            prompt_msgs.append(arena_allocator, m) catch return GenerateTextError.OutOfMemory;
-                        },
-                        .assistant => {
-                            const m = provider_types.language_model.assistantTextMessage(arena_allocator, text) catch return GenerateTextError.OutOfMemory;
-                            prompt_msgs.append(arena_allocator, m) catch return GenerateTextError.OutOfMemory;
-                        },
-                        .tool => {},
-                    }
-                },
-                .parts => {},
-            }
-        }
 
-        // Build call options
-        const call_options = provider_types.LanguageModelV3CallOptions{
-            .prompt = prompt_msgs.items,
-            .max_output_tokens = options.settings.max_output_tokens,
-            .temperature = if (options.settings.temperature) |t| @as(f32, @floatCast(t)) else null,
-            .stop_sequences = options.settings.stop_sequences,
-            .top_p = if (options.settings.top_p) |p| @as(f32, @floatCast(p)) else null,
-            .top_k = options.settings.top_k,
-            .presence_penalty = if (options.settings.presence_penalty) |p| @as(f32, @floatCast(p)) else null,
-            .frequency_penalty = if (options.settings.frequency_penalty) |f| @as(f32, @floatCast(f)) else null,
-            .seed = if (options.settings.seed) |s| @as(i64, @intCast(s)) else null,
+        const call_options = try model_call.buildCallOptions(arena_allocator, messages.items, .{
+            .settings = options.settings,
+            .tools = options.tools,
+            .tool_choice = options.tool_choice,
             .error_diagnostic = options.error_diagnostic,
-        };
+        });
+        const generated = try model_call.generate(options.model, call_options, arena_allocator);
 
-        // Synchronous callback to capture result
-        const CallbackCtx = struct { result: ?LanguageModelV3.GenerateResult = null };
-        var cb_ctx = CallbackCtx{};
-
-        // Call model's doGenerate (use arena for provider temp allocations)
-        const ctx_ptr: *anyopaque = @ptrCast(&cb_ctx);
-        options.model.doGenerate(call_options, arena_allocator, struct {
-            fn onResult(ptr: ?*anyopaque, result: LanguageModelV3.GenerateResult) void {
-                const ctx: *CallbackCtx = @ptrCast(@alignCast(ptr.?));
-                ctx.result = result;
-            }
-        }.onResult, ctx_ptr);
-
-        // Handle result
-        const gen_success = switch (cb_ctx.result orelse return GenerateTextError.ModelError) {
-            .success => |s| s,
-            .failure => return GenerateTextError.ModelError,
-        };
-
-        // Extract text from content (first text part)
-        var generated_text: []const u8 = "";
-        for (gen_success.content) |content_item| {
-            switch (content_item) {
-                .text => |t| {
-                    generated_text = t.text;
-                    break;
-                },
-                else => {},
-            }
-        }
-
-        // Dupe result strings to base allocator so they outlive the arena
-        const owned_text = allocator.dupe(u8, generated_text) catch return GenerateTextError.OutOfMemory;
-        errdefer allocator.free(owned_text);
-
-        const raw_id = if (gen_success.response) |r| r.metadata.id orelse "" else "";
-        const owned_id = allocator.dupe(u8, raw_id) catch return GenerateTextError.OutOfMemory;
-        errdefer allocator.free(owned_id);
-
-        const raw_model_id = if (gen_success.response) |r| r.metadata.model_id orelse options.model.getModelId() else options.model.getModelId();
-        const owned_model_id = allocator.dupe(u8, raw_model_id) catch return GenerateTextError.OutOfMemory;
-        errdefer allocator.free(owned_model_id);
-
-        // Map finish reason
-        const finish_reason: FinishReason = switch (gen_success.finish_reason) {
-            .stop => .stop,
-            .length => .length,
-            .tool_calls => .tool_calls,
-            .content_filter => .content_filter,
-            .@"error" => .other,
-            .other => .other,
-            .unknown => .unknown,
-        };
+        const content = try model_call.copyContent(owned, generated.content);
+        const tool_calls = try model_call.selectParts(ToolCall, owned, content, "tool_call");
+        const provider_results = try model_call.selectParts(ToolResult, owned, content, "tool_result");
+        const round = try model_call.executeTools(owned, options.tools, options.context, tool_calls);
+        const reasoning = try model_call.joinText(owned, content, .reasoning);
+        const metadata: @FieldType(LanguageModelV3.ResponseInfo, "metadata") = if (generated.response) |r| r.metadata else .{};
 
         const step_result = StepResult{
-            .content = &[_]ContentPart{},
-            .text = owned_text,
-            .finish_reason = finish_reason,
-            .usage = .{
-                .input_tokens = gen_success.usage.input_tokens.total,
-                .output_tokens = gen_success.usage.output_tokens.total,
-            },
-            .tool_calls = &[_]ToolCall{},
-            .tool_results = &[_]ToolResult{},
+            .content = content,
+            .text = try model_call.joinText(owned, content, .text),
+            .reasoning_text = if (reasoning.len > 0) reasoning else null,
+            .finish_reason = model_call.mapFinishReason(generated.finish_reason),
+            .usage = model_call.mapUsage(generated.usage),
+            .tool_calls = tool_calls,
+            .tool_results = try std.mem.concat(owned, ToolResult, &.{ provider_results, round.results }),
             .response = .{
-                .id = owned_id,
-                .model_id = owned_model_id,
-                .timestamp = @import("provider").wallSeconds(),
+                .id = try owned.dupe(u8, metadata.id orelse ""),
+                .model_id = try owned.dupe(u8, metadata.model_id orelse options.model.getModelId()),
+                .timestamp = provider_types.wallSeconds(),
             },
+            .warnings = try model_call.describeWarnings(owned, generated.warnings),
         };
 
         total_usage = total_usage.add(step_result.usage);
-        steps.append(allocator, step_result) catch return GenerateTextError.OutOfMemory;
+        try steps.append(owned, step_result);
 
         // Call step callback if provided
         if (options.on_step_finish) |callback| {
             callback(step_result, options.callback_context);
         }
 
-        // Check if we should continue (tool calls present and not all resolved)
-        if (step_result.finish_reason != .tool_calls) {
-            break;
-        }
-
-        // Execute tools and add results to messages
-        // TODO: Implement tool execution
+        if (!round.can_continue) break;
+        try model_call.appendToolRound(arena_allocator, &messages, content, round.results);
     }
 
     const final_step = if (steps.items.len > 0) steps.items[steps.items.len - 1] else StepResult{
@@ -473,8 +373,9 @@ pub fn generateText(
         .usage = final_step.usage,
         .total_usage = total_usage,
         .response = final_step.response,
-        .steps = steps.toOwnedSlice(allocator) catch return GenerateTextError.OutOfMemory,
+        .steps = steps.items,
         .warnings = final_step.warnings,
+        ._arena = result_arena,
     };
 }
 

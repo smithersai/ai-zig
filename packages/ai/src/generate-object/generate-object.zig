@@ -1,6 +1,7 @@
 const std = @import("std");
 const provider_types = @import("provider");
 const generate_text = @import("../generate-text/generate-text.zig");
+const model_call = @import("../generate-text/model-call.zig");
 
 const LanguageModelV3 = provider_types.LanguageModelV3;
 const LanguageModelUsage = generate_text.LanguageModelUsage;
@@ -128,162 +129,95 @@ pub fn generateObject(
     defer arena.deinit();
     const arena_allocator = arena.allocator();
 
-    // Validate options
-    if (options.prompt == null and options.messages == null) {
-        return GenerateObjectError.InvalidPrompt;
-    }
-    if (options.prompt != null and options.messages != null) {
-        return GenerateObjectError.InvalidPrompt;
-    }
+    var call_options = try objectCallOptions(arena_allocator, options);
+    call_options.error_diagnostic = options.error_diagnostic;
+    const generated = try model_call.generate(options.model, call_options, arena_allocator);
 
-    // Build system prompt with schema instructions
-    var system_parts: std.Io.Writer.Allocating = .init(arena_allocator);
-    const writer = &system_parts.writer;
+    const content = try model_call.copyContent(arena_allocator, generated.content);
+    const raw_text = try model_call.joinText(arena_allocator, content, .text);
 
-    if (options.system) |sys| {
-        writer.writeAll(sys) catch return GenerateObjectError.OutOfMemory;
-        writer.writeAll("\n\n") catch return GenerateObjectError.OutOfMemory;
-    }
-
-    writer.writeAll("You must respond with a valid JSON object matching the following schema:\n") catch return GenerateObjectError.OutOfMemory;
-
-    // Serialize schema to JSON string (std.json.Stringify.valueAlloc exists in Zig 0.15+)
-    const schema_json = std.json.Stringify.valueAlloc(arena_allocator, options.schema.json_schema, .{}) catch return GenerateObjectError.OutOfMemory;
-    writer.writeAll(schema_json) catch return GenerateObjectError.OutOfMemory;
-
-    // Build prompt messages for the model
-    var prompt_msgs = std.ArrayList(provider_types.LanguageModelV3Message).empty;
-
-    // Add system message with schema instructions
-    prompt_msgs.append(arena_allocator, provider_types.language_model.systemMessage(system_parts.written())) catch return GenerateObjectError.OutOfMemory;
-
-    // Add user message
-    if (options.prompt) |prompt| {
-        const msg = provider_types.language_model.userTextMessage(arena_allocator, prompt) catch return GenerateObjectError.OutOfMemory;
-        prompt_msgs.append(arena_allocator, msg) catch return GenerateObjectError.OutOfMemory;
-    }
-
-    // Build call options
-    const call_options = provider_types.LanguageModelV3CallOptions{
-        .prompt = prompt_msgs.items,
-        .max_output_tokens = options.settings.max_output_tokens,
-        .temperature = if (options.settings.temperature) |t| @as(f32, @floatCast(t)) else null,
-        .top_p = if (options.settings.top_p) |t| @as(f32, @floatCast(t)) else null,
-        .seed = if (options.settings.seed) |s| @as(i64, @intCast(s)) else null,
-        .error_diagnostic = options.error_diagnostic,
+    // Parse JSON from model output. The parsed value also owns the strings of the result
+    const parsed = parseJsonOutput(allocator, raw_text) catch |err| return switch (err) {
+        error.OutOfMemory => GenerateObjectError.OutOfMemory,
+        else => GenerateObjectError.ParseError,
     };
+    errdefer parsed.deinit();
+    const owned = parsed.arena.allocator();
 
-    // Call model.doGenerate
-    const CallbackCtx = struct { result: ?LanguageModelV3.GenerateResult = null };
-    var cb_ctx = CallbackCtx{};
-    const ctx_ptr: *anyopaque = @ptrCast(&cb_ctx);
-
-    options.model.doGenerate(
-        call_options,
-        allocator,
-        struct {
-            fn onResult(ptr: ?*anyopaque, result: LanguageModelV3.GenerateResult) void {
-                const ctx: *CallbackCtx = @ptrCast(@alignCast(ptr.?));
-                ctx.result = result;
-            }
-        }.onResult,
-        ctx_ptr,
-    );
-
-    const gen_success = switch (cb_ctx.result orelse return GenerateObjectError.ModelError) {
-        .success => |s| s,
-        .failure => return GenerateObjectError.ModelError,
-    };
-
-    // Extract text from content
-    var raw_text: []const u8 = "";
-    for (gen_success.content) |content| {
-        switch (content) {
-            .text => |t| {
-                raw_text = t.text;
-                break;
-            },
-            else => {},
-        }
-    }
-
-    // Parse JSON from model output
-    const parsed = parseJsonOutput(allocator, raw_text) catch return GenerateObjectError.ParseError;
-
-    // Map usage
-    const usage = LanguageModelUsage{
-        .input_tokens = gen_success.usage.input_tokens.total,
-        .output_tokens = gen_success.usage.output_tokens.total,
-    };
-
+    const metadata: @FieldType(LanguageModelV3.ResponseInfo, "metadata") = if (generated.response) |r| r.metadata else .{};
     return GenerateObjectResult{
         .object = parsed.value,
         ._parsed = parsed,
-        .raw_text = raw_text,
-        .usage = usage,
-        .response = blk: {
-            const model_id = options.model.getModelId();
-            if (gen_success.response) |r| {
-                break :blk ResponseMetadata{
-                    .id = r.metadata.id orelse "",
-                    .model_id = r.metadata.model_id orelse model_id,
-                    .timestamp = r.metadata.timestamp orelse 0,
-                };
-            } else {
-                break :blk ResponseMetadata{
-                    .id = "",
-                    .model_id = model_id,
-                    .timestamp = 0,
-                };
-            }
+        .raw_text = try owned.dupe(u8, raw_text),
+        .usage = model_call.mapUsage(generated.usage),
+        .response = .{
+            .id = try owned.dupe(u8, metadata.id orelse ""),
+            .model_id = try owned.dupe(u8, metadata.model_id orelse options.model.getModelId()),
+            .timestamp = metadata.timestamp orelse 0,
         },
-        .warnings = null,
+        .warnings = try model_call.describeWarnings(owned, generated.warnings),
     };
 }
 
-/// Parse JSON from model output
+/// Build the model call for `generateObject` or `streamObject` options, with the
+/// schema instructions appended to the system prompt.
+pub fn objectCallOptions(
+    arena: std.mem.Allocator,
+    options: anytype,
+) model_call.PromptError!provider_types.LanguageModelV3CallOptions {
+    const schema_json = try std.json.Stringify.valueAlloc(arena, options.schema.json_schema, .{});
+    const system = try std.mem.concat(arena, u8, &.{
+        options.system orelse "",
+        if (options.system != null) "\n\n" else "",
+        "You must respond with a valid JSON object matching the following schema:\n",
+        schema_json,
+    });
+    const messages = try model_call.initialMessages(arena, system, options.prompt, options.messages);
+    return model_call.buildCallOptions(arena, messages.items, .{ .settings = options.settings });
+}
+
+/// Parse the first complete JSON object or array in model output, which may surround it with text
 pub fn parseJsonOutput(
     allocator: std.mem.Allocator,
     text: []const u8,
 ) !std.json.Parsed(std.json.Value) {
-    // Try to find JSON in the output
-    var json_start: ?usize = null;
-    var json_end: ?usize = null;
+    var found = false;
+    var pos: usize = 0;
+    while (std.mem.indexOfAnyPos(u8, text, pos, "{[")) |start| {
+        found = true;
+        // Output that was cut off must not be mistaken for one of its nested values
+        const end = jsonEnd(text, start) orelse break;
+        return std.json.parseFromSlice(std.json.Value, allocator, text[start..end], .{ .allocate = .alloc_always }) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            pos = end;
+            continue;
+        };
+    }
+    return if (found) error.InvalidJson else error.NoJsonFound;
+}
 
-    // Look for JSON object
-    for (text, 0..) |char, i| {
-        if (char == '{' and json_start == null) {
-            json_start = i;
-        }
-        if (char == '}') {
-            json_end = i + 1;
+/// End of the bracketed value starting at `start`, or null if it is incomplete
+fn jsonEnd(text: []const u8, start: usize) ?usize {
+    var depth: usize = 0;
+    var in_string = false;
+    var i = start;
+    while (i < text.len) : (i += 1) {
+        switch (text[i]) {
+            '\\' => if (in_string) {
+                i += 1;
+            },
+            '"' => in_string = !in_string,
+            '{', '[' => if (!in_string) {
+                depth += 1;
+            },
+            '}', ']' => if (!in_string) {
+                depth -= 1;
+                if (depth == 0) return i + 1;
+            },
+            else => {},
         }
     }
-
-    if (json_start == null or json_end == null) {
-        // Try to find JSON array
-        for (text, 0..) |char, i| {
-            if (char == '[' and json_start == null) {
-                json_start = i;
-            }
-            if (char == ']') {
-                json_end = i + 1;
-            }
-        }
-    }
-
-    if (json_start) |start| {
-        if (json_end) |end| {
-            if (end > start) {
-                const json_text = text[start..end];
-                return std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch {
-                    return error.InvalidJson;
-                };
-            }
-        }
-    }
-
-    return error.NoJsonFound;
+    return null;
 }
 
 /// Validate parsed object against schema (basic validation)

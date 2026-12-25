@@ -79,7 +79,7 @@ pub const LanguageModelV3FunctionTool = struct {
             cloned_examples = try allocator.alloc(InputExample, examples.len);
             for (examples, 0..) |example, i| {
                 cloned_examples.?[i] = .{
-                    .input = try example.input.clone(allocator),
+                    .input = try shared.cloneJsonObject(allocator, example.input),
                 };
             }
         }
@@ -91,7 +91,7 @@ pub const LanguageModelV3FunctionTool = struct {
             .input_schema = try self.input_schema.clone(allocator),
             .input_examples = cloned_examples,
             .strict = self.strict,
-            .provider_options = if (self.provider_options) |po| try po.clone(allocator) else null,
+            .provider_options = if (self.provider_options) |po| try shared.cloneProviderMetadata(allocator, po) else null,
         };
     }
 
@@ -101,13 +101,13 @@ pub const LanguageModelV3FunctionTool = struct {
         if (self.description) |d| allocator.free(d);
         self.input_schema.deinit(allocator);
         if (self.input_examples) |examples| {
-            for (examples) |*example| {
-                example.input.deinit();
+            for (examples) |example| {
+                shared.deinitJsonObject(allocator, example.input);
             }
             allocator.free(examples);
         }
         if (self.provider_options) |*po| {
-            po.deinit();
+            shared.deinitProviderMetadata(allocator, po);
         }
     }
 };

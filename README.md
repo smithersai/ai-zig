@@ -134,31 +134,37 @@ const result = try ai.streamText(allocator, .{
     .prompt = "Tell me a story",
     .callbacks = callbacks,
 });
-defer result.deinit();
+defer {
+    result.deinit();
+    allocator.destroy(result);
+}
 ```
 
 ## Tool Calling Example
 
 ```zig
-const tool = ai.Tool.create(.{
+const tool = ai.ToolDefinition{
     .name = "get_weather",
     .description = "Get the weather for a location",
-    .parameters = weather_schema,
+    .parameters = weather_schema, // JSON Schema as a std.json.Value
     .execute = struct {
-        fn f(input: std.json.Value, _: ai.ToolExecutionContext) !ai.ToolExecutionResult {
-            // Process weather request
-            return .{ .success = std.json.Value{ .string = "Sunny, 72°F" } };
+        fn f(input: std.json.Value, _: ?*anyopaque) anyerror!std.json.Value {
+            _ = input; // The arguments the model chose
+            return .{ .string = "Sunny, 72°F" };
         }
     }.f,
-});
+};
 
-const result = try ai.generateText(allocator, .{
+var result = try ai.generateText(allocator, .{
     .model = &model,
     .prompt = "What's the weather in San Francisco?",
-    .tools = &[_]ai.Tool{tool},
+    .tools = &.{tool},
     .max_steps = 5,
 });
+defer result.deinit(allocator);
 ```
+
+Tools run while steps remain, and their results are sent back to the model. A call to a tool without `execute` ends the loop and is returned in `result.tool_calls`. `streamText` accepts the same options.
 
 ## Embeddings Example
 

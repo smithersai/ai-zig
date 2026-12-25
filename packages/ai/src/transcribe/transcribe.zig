@@ -68,9 +68,8 @@ pub const TranscribeResult = struct {
     warnings: ?[]const []const u8 = null,
 
     pub fn deinit(self: *TranscribeResult, allocator: std.mem.Allocator) void {
-        _ = self;
-        _ = allocator;
-        // Arena allocator handles cleanup
+        if (self.segments) |segments| allocator.free(segments);
+        self.segments = null;
     }
 };
 
@@ -78,9 +77,9 @@ pub const TranscribeResult = struct {
 pub const AudioSource = union(enum) {
     /// Raw audio data
     data: AudioData,
-    /// URL to audio file
+    /// URL to audio file. Not downloaded: `transcribe` returns UnsupportedFormat
     url: []const u8,
-    /// File path
+    /// File path, relative to the working directory
     file: []const u8,
 };
 
@@ -174,31 +173,47 @@ pub fn transcribe(
         if (ctx.isDone()) return TranscribeError.Cancelled;
     }
 
+    var file_bytes: ?[]const u8 = null;
+    defer if (file_bytes) |bytes| allocator.free(bytes);
+
     // Validate input and extract audio data
     const audio_data: provider_types.TranscriptionModelV3CallOptions.AudioData = switch (options.audio) {
         .data => |d| blk: {
             if (d.data.len == 0) return TranscribeError.InvalidAudio;
             break :blk .{ .binary = d.data };
         },
-        .url => |u| blk: {
+        .url => |u| {
             if (u.len == 0) return TranscribeError.InvalidAudio;
-            break :blk .{ .binary = u }; // TODO: fetch URL
+            return TranscribeError.UnsupportedFormat;
         },
         .file => |f| blk: {
             if (f.len == 0) return TranscribeError.InvalidAudio;
-            break :blk .{ .binary = f }; // TODO: read file
+            const bytes = std.Io.Dir.cwd().readFileAlloc(
+                std.Io.Threaded.global_single_threaded.io(),
+                f,
+                allocator,
+                .unlimited,
+            ) catch |err| return switch (err) {
+                error.OutOfMemory => TranscribeError.OutOfMemory,
+                else => TranscribeError.InvalidAudio,
+            };
+            file_bytes = bytes;
+            if (bytes.len == 0) return TranscribeError.InvalidAudio;
+            break :blk .{ .binary = bytes };
         },
     };
 
     const media_type = switch (options.audio) {
         .data => |d| d.mime_type,
-        else => "audio/mpeg",
+        .file => |path| mediaTypeFromPath(path),
+        .url => unreachable,
     };
 
     // Build call options for the provider
     const call_options = provider_types.TranscriptionModelV3CallOptions{
         .audio = audio_data,
         .media_type = media_type,
+        .headers = options.headers,
         .error_diagnostic = options.error_diagnostic,
     };
 
@@ -224,8 +239,23 @@ pub fn transcribe(
         .failure => return TranscribeError.ModelError,
     };
 
+    var segments: ?[]const TranscriptionSegment = null;
+    if (gen_success.segments.len > 0) {
+        const converted = try allocator.alloc(TranscriptionSegment, gen_success.segments.len);
+        for (gen_success.segments, converted, 0..) |segment, *out, i| {
+            out.* = .{
+                .id = std.math.cast(u32, i),
+                .text = segment.text,
+                .start = segment.start_second,
+                .end = segment.end_second,
+            };
+        }
+        segments = converted;
+    }
+
     return TranscribeResult{
         .text = gen_success.text,
+        .segments = segments,
         .language = gen_success.language,
         .duration_seconds = gen_success.duration_in_seconds,
         .usage = .{
@@ -237,6 +267,23 @@ pub fn transcribe(
         },
         .warnings = null,
     };
+}
+
+fn mediaTypeFromPath(path: []const u8) []const u8 {
+    const types = [_]struct { []const u8, []const u8 }{
+        .{ ".wav", "audio/wav" },
+        .{ ".flac", "audio/flac" },
+        .{ ".ogg", "audio/ogg" },
+        .{ ".opus", "audio/ogg" },
+        .{ ".webm", "audio/webm" },
+        .{ ".m4a", "audio/mp4" },
+        .{ ".mp4", "audio/mp4" },
+        .{ ".aac", "audio/aac" },
+    };
+    for (types) |entry| {
+        if (std.ascii.endsWithIgnoreCase(path, entry[0])) return entry[1];
+    }
+    return "audio/mpeg";
 }
 
 /// Parse an SRT timestamp "HH:MM:SS,mmm" to seconds
@@ -392,10 +439,11 @@ test "transcribe returns text from mock provider" {
     var mock = MockTranscriptionModel{};
     var model = provider_types.asTranscriptionModel(MockTranscriptionModel, &mock);
 
-    const result = try transcribe(std.testing.allocator, .{
+    var result = try transcribe(std.testing.allocator, .{
         .model = &model,
         .audio = .{ .data = .{ .data = "fake_audio", .mime_type = "audio/mp3" } },
     });
+    defer result.deinit(std.testing.allocator);
 
     // Should have transcription text (currently returns empty - this test should FAIL)
     try std.testing.expectEqualStrings("Hello world How are you", result.text);

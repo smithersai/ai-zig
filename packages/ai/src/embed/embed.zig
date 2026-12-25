@@ -236,10 +236,14 @@ pub fn embedMany(
         }.cb,
         @ptrCast(&max_ctx),
     );
-    const max_per_call: usize = if (max_ctx.max) |m| @as(usize, m) else options.values.len;
+    const max_per_call: usize = if (max_ctx.max) |m| @max(1, m) else options.values.len;
 
     // Process in batches
     var all_embeddings = std.ArrayList(Embedding).empty;
+    errdefer {
+        for (all_embeddings.items) |embedding| allocator.free(embedding.values);
+        all_embeddings.deinit(allocator);
+    }
     var total_tokens: u64 = 0;
 
     var offset: usize = 0;
@@ -273,21 +277,25 @@ pub fn embedMany(
             .failure => return EmbedError.ModelError,
         };
 
+        // Free the provider-allocated embeddings once they are converted
+        defer {
+            for (embed_success.embeddings) |f32_values| allocator.free(f32_values);
+            allocator.free(embed_success.embeddings);
+        }
+
+        // Results are matched to values by position, so a missing one would shift the rest
+        if (embed_success.embeddings.len != batch.len) return EmbedError.ModelError;
+
         // Convert f32 embeddings to f64 and add to results
+        try all_embeddings.ensureUnusedCapacity(allocator, batch.len);
         for (embed_success.embeddings) |f32_values| {
-            const f64_values = allocator.alloc(f64, f32_values.len) catch return EmbedError.OutOfMemory;
-            for (f32_values, 0..) |v, i| {
-                f64_values[i] = @as(f64, @floatCast(v));
-            }
-            // Free the provider-allocated f32 values
-            allocator.free(f32_values);
-            all_embeddings.append(allocator, .{
+            const f64_values = try allocator.alloc(f64, f32_values.len);
+            for (f32_values, f64_values) |v, *out| out.* = v;
+            all_embeddings.appendAssumeCapacity(.{
                 .values = f64_values,
                 .index = all_embeddings.items.len,
-            }) catch return EmbedError.OutOfMemory;
+            });
         }
-        // Free the provider-allocated embeddings slice
-        allocator.free(embed_success.embeddings);
 
         if (embed_success.usage) |u| {
             total_tokens += u.tokens;

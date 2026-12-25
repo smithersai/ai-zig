@@ -29,6 +29,7 @@ pub const GeneratedImage = struct {
             const decoder = std.base64.standard.Decoder;
             const size = decoder.calcSizeForSlice(b64) catch return error.InvalidBase64;
             const buffer = try allocator.alloc(u8, size);
+            errdefer allocator.free(buffer);
             decoder.decode(buffer, b64) catch return error.InvalidBase64;
             return buffer;
         }
@@ -182,7 +183,15 @@ pub fn generateImage(
     const call_options = provider_types.ImageModelV3CallOptions{
         .prompt = options.prompt,
         .n = options.n,
-        .seed = if (options.seed) |s| @as(i64, @intCast(s)) else null,
+        .size = if (options.size) |size| blk: {
+            const dimensions = switch (size) {
+                .preset => |preset| getPresetDimensions(preset),
+                .custom => |custom| custom,
+            };
+            break :blk .{ .width = dimensions.width, .height = dimensions.height };
+        } else null,
+        .seed = @import("../generate-text/model-call.zig").toProviderSeed(options.seed),
+        .headers = options.headers,
         .error_diagnostic = options.error_diagnostic,
     };
 
@@ -209,23 +218,27 @@ pub fn generateImage(
     };
 
     // Convert provider images to ai-level GeneratedImage
-    const image_data = switch (gen_success.images) {
-        .base64 => |base64_images| base64_images,
-        .binary => return GenerateImageError.ModelError, // TODO: handle binary
+    const image_count = switch (gen_success.images) {
+        inline else => |data| data.len,
     };
-
-    const images = allocator.alloc(GeneratedImage, image_data.len) catch return GenerateImageError.OutOfMemory;
-    for (image_data, 0..) |b64, i| {
-        images[i] = .{
-            .base64 = b64,
-            .mime_type = "image/png",
-        };
+    const images = allocator.alloc(GeneratedImage, image_count) catch return GenerateImageError.OutOfMemory;
+    errdefer allocator.free(images);
+    switch (gen_success.images) {
+        .base64 => |encoded| for (encoded, images) |b64, *image| {
+            image.* = .{ .base64 = b64 };
+        },
+        .binary => |binary| for (binary, images, 0..) |bytes, *image, i| {
+            errdefer for (images[0..i]) |done| allocator.free(done.base64.?);
+            const encoder = std.base64.standard.Encoder;
+            const buffer = try allocator.alloc(u8, encoder.calcSize(bytes.len));
+            image.* = .{ .base64 = encoder.encode(buffer, bytes) };
+        },
     }
 
     return GenerateImageResult{
         .images = images,
         .usage = .{
-            .images = @as(u32, @intCast(image_data.len)),
+            .images = @as(u32, @intCast(images.len)),
         },
         .response = .{
             .model_id = gen_success.response.model_id,

@@ -27,6 +27,10 @@ pub const createProviderMetadata = shared_v3_provider_metadata.createProviderMet
 pub const getProviderData = shared_v3_provider_metadata.getProviderData;
 pub const setProviderData = shared_v3_provider_metadata.setProviderData;
 pub const mergeProviderMetadata = shared_v3_provider_metadata.mergeProviderMetadata;
+pub const cloneProviderMetadata = shared_v3_provider_metadata.cloneProviderMetadata;
+pub const deinitProviderMetadata = shared_v3_provider_metadata.deinitProviderMetadata;
+pub const cloneJsonObject = shared_v3_provider_metadata.cloneJsonObject;
+pub const deinitJsonObject = shared_v3_provider_metadata.deinitJsonObject;
 
 // Provider options utilities
 pub const createProviderOptions = shared_v3_provider_options.createProviderOptions;

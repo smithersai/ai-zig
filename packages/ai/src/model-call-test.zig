@@ -1,0 +1,568 @@
+//! Tests of the SDK functions against a model that plays back scripted replies.
+const std = @import("std");
+const provider_types = @import("provider");
+const ai = @import("index.zig");
+
+const testing = std.testing;
+const CallOptions = provider_types.LanguageModelV3CallOptions;
+const Content = provider_types.LanguageModelV3Content;
+const LanguageModelV3 = provider_types.LanguageModelV3;
+const LanguageModelV3Usage = provider_types.LanguageModelV3Usage;
+
+const ScriptedModel = struct {
+    const Self = @This();
+
+    replies: []const []const Content,
+    /// Inspects what the model was sent, given the index of the call
+    check: *const fn (call: usize, options: CallOptions) anyerror!void = noCheck,
+    check_error: ?anyerror = null,
+    calls: usize = 0,
+
+    fn noCheck(_: usize, _: CallOptions) anyerror!void {}
+
+    fn next(self: *Self, options: CallOptions) ?[]const Content {
+        self.check(self.calls, options) catch |err| {
+            if (self.check_error == null) self.check_error = err;
+        };
+        defer self.calls += 1;
+        return if (self.calls < self.replies.len) self.replies[self.calls] else null;
+    }
+
+    fn expectCalls(self: *const Self, count: usize) !void {
+        if (self.check_error) |err| return err;
+        try testing.expectEqual(count, self.calls);
+    }
+
+    pub fn getProvider(_: *const Self) []const u8 {
+        return "scripted";
+    }
+
+    pub fn getModelId(_: *const Self) []const u8 {
+        return "scripted-model";
+    }
+
+    pub fn getSupportedUrls(
+        _: *const Self,
+        allocator: std.mem.Allocator,
+        callback: *const fn (?*anyopaque, LanguageModelV3.SupportedUrlsResult) void,
+        ctx: ?*anyopaque,
+    ) void {
+        callback(ctx, .{ .success = std.StringHashMap([]const []const u8).init(allocator) });
+    }
+
+    fn finishReason(reply: []const Content) provider_types.LanguageModelV3FinishReason {
+        for (reply) |item| if (item == .tool_call) return .tool_calls;
+        return .stop;
+    }
+
+    pub fn doGenerate(
+        self: *Self,
+        options: CallOptions,
+        allocator: std.mem.Allocator,
+        callback: *const fn (?*anyopaque, LanguageModelV3.GenerateResult) void,
+        ctx: ?*anyopaque,
+    ) void {
+        const reply = self.next(options) orelse return callback(ctx, .{ .failure = error.OutOfReplies });
+        // Real providers allocate what they return
+        const content = allocator.alloc(Content, reply.len) catch |err| return callback(ctx, .{ .failure = err });
+        for (reply, content) |item, *copy| {
+            copy.* = item.clone(allocator) catch |err| return callback(ctx, .{ .failure = err });
+        }
+        callback(ctx, .{ .success = .{
+            .content = content,
+            .finish_reason = finishReason(reply),
+            .usage = LanguageModelV3Usage.initWithTotals(3, 5),
+        } });
+    }
+
+    pub fn doStream(self: *Self, options: CallOptions, allocator: std.mem.Allocator, callbacks: LanguageModelV3.StreamCallbacks) void {
+        const reply = self.next(options) orelse return callbacks.on_error(callbacks.ctx, error.OutOfReplies);
+        for (reply) |item| switch (item) {
+            .text => |text| for (0..text.text.len) |i| {
+                const delta = allocator.dupe(u8, text.text[i .. i + 1]) catch @panic("OOM in test");
+                callbacks.on_part(callbacks.ctx, provider_types.language_model.textDelta("0", delta));
+            },
+            .tool_call => |call| {
+                callbacks.on_part(callbacks.ctx, .{ .tool_input_start = .{ .id = call.tool_call_id, .tool_name = call.tool_name } });
+                callbacks.on_part(callbacks.ctx, .{ .tool_input_delta = .{ .id = call.tool_call_id, .delta = call.input } });
+                callbacks.on_part(callbacks.ctx, .{ .tool_input_end = .{ .id = call.tool_call_id } });
+                callbacks.on_part(callbacks.ctx, .{ .tool_call = call });
+            },
+            else => {},
+        };
+        callbacks.on_part(callbacks.ctx, .{ .finish = .{
+            .usage = LanguageModelV3Usage.initWithTotals(3, 5),
+            .finish_reason = finishReason(reply),
+        } });
+        callbacks.on_complete(callbacks.ctx, null);
+    }
+};
+
+fn textReply(comptime text: []const u8) []const Content {
+    return comptime &.{provider_types.language_model.textContent(text)};
+}
+
+/// Text a tool returns is only valid until its next call, so results must be copied
+var weather_buf: [64]u8 = undefined;
+
+fn weather(input: std.json.Value, context: ?*anyopaque) anyerror!std.json.Value {
+    const runs: *usize = @ptrCast(@alignCast(context.?));
+    runs.* += 1;
+    const city = input.object.get("city").?.string;
+    return .{ .string = try std.fmt.bufPrint(&weather_buf, "sunny in {s}", .{city}) };
+}
+
+const weather_tool = ai.ToolDefinition{
+    .name = "weather",
+    .description = "Look up the weather",
+    .parameters = .{ .object = .empty },
+    .execute = weather,
+};
+
+const weather_replies = [_][]const Content{
+    &.{
+        provider_types.language_model.textContent("Checking. "),
+        provider_types.language_model.toolCallContent("call-1", "weather", "{\"city\":\"Oslo\"}"),
+        provider_types.language_model.toolCallContent("call-2", "weather", "{\"city\":\"Rome\"}"),
+    },
+    &.{
+        provider_types.language_model.textContent("Oslo and Rome "),
+        provider_types.language_model.textContent("are sunny."),
+    },
+};
+
+fn checkWeatherCall(call: usize, options: CallOptions) anyerror!void {
+    try testing.expectEqual(1, options.tools.?.len);
+    try testing.expectEqualStrings("weather", options.tools.?[0].function.name);
+    try testing.expect(options.tool_choice.? == .auto);
+    if (call == 0) return testing.expectEqual(1, options.prompt.len);
+
+    try testing.expectEqual(3, options.prompt.len);
+    const said = options.prompt[1].content.assistant;
+    try testing.expectEqual(3, said.len);
+    try testing.expectEqualStrings("Oslo", said[1].tool_call.input.get("city").?.asString().?);
+    const results = options.prompt[2].content.tool;
+    try testing.expectEqual(2, results.len);
+    try testing.expectEqualStrings("call-1", results[0].tool_call_id);
+    try testing.expectEqualStrings("sunny in Oslo", results[0].output.text.value);
+    try testing.expectEqualStrings("sunny in Rome", results[1].output.text.value);
+}
+
+test "generateText runs tools and answers from their results" {
+    var scripted = ScriptedModel{ .replies = &weather_replies, .check = checkWeatherCall };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var runs: usize = 0;
+    var result = try ai.generateText(testing.allocator, .{
+        .model = &model,
+        .prompt = "Weather?",
+        .tools = &.{weather_tool},
+        .max_steps = 5,
+        .context = &runs,
+    });
+    defer result.deinit(testing.allocator);
+
+    try scripted.expectCalls(2);
+    try testing.expectEqual(2, runs);
+    try testing.expectEqualStrings("Oslo and Rome are sunny.", result.text);
+    try testing.expectEqual(2, result.steps.len);
+    try testing.expectEqualStrings("Checking. ", result.steps[0].text);
+    try testing.expectEqualStrings("sunny in Oslo", result.steps[0].tool_results[0].output.string);
+    try testing.expectEqual(6, result.total_usage.input_tokens.?);
+}
+
+test "generateText returns calls it cannot run" {
+    var scripted = ScriptedModel{ .replies = &.{
+        &.{provider_types.language_model.toolCallContent("call-1", "search", "{\"q\":")},
+    } };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var result = try ai.generateText(testing.allocator, .{
+        .model = &model,
+        .prompt = "Search",
+        .tools = &.{.{ .name = "search", .parameters = .{ .object = .empty } }},
+        .max_steps = 5,
+    });
+    defer result.deinit(testing.allocator);
+
+    try scripted.expectCalls(1);
+    try testing.expectEqual(ai.FinishReason.tool_calls, result.finish_reason);
+    try testing.expectEqualStrings("search", result.tool_calls[0].tool_name);
+    try testing.expectEqualStrings("{\"q\":", result.tool_calls[0].input.string);
+}
+
+test "generateText sends every message part" {
+    const Check = struct {
+        fn check(_: usize, options: CallOptions) anyerror!void {
+            try testing.expectEqual(3, options.prompt.len);
+            const user = options.prompt[0].content.user;
+            try testing.expectEqualStrings("What is this?", user[0].text.text);
+            try testing.expectEqualStrings("https://example.com/a.png", user[1].file.data.url);
+            try testing.expectEqualStrings("\x89PNG", user[2].file.data.binary);
+            try testing.expectEqualStrings("scan", options.prompt[1].content.assistant[0].tool_call.tool_name);
+            const output = options.prompt[2].content.tool[0].output;
+            try testing.expectEqual(7, output.json.value.asInteger().?);
+            try testing.expect(options.seed.? >= 0);
+        }
+    };
+    var scripted = ScriptedModel{ .replies = &.{textReply("A cat")}, .check = Check.check };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var result = try ai.generateText(testing.allocator, .{
+        .model = &model,
+        .messages = &.{
+            .{ .role = .user, .content = .{ .parts = &.{
+                .{ .text = .{ .text = "What is this?" } },
+                .{ .file = .{ .data = "https://example.com/a.png", .mime_type = "image/png" } },
+                .{ .file = .{ .data = "\x89PNG", .mime_type = "image/png" } },
+            } } },
+            .{ .role = .assistant, .content = .{ .parts = &.{
+                .{ .tool_call = .{ .tool_call_id = "1", .tool_name = "scan", .input = .{ .object = .empty } } },
+            } } },
+            .{ .role = .tool, .content = .{ .parts = &.{
+                .{ .tool_result = .{ .tool_call_id = "1", .tool_name = "scan", .output = .{ .integer = 7 } } },
+            } } },
+        },
+        .settings = .{ .seed = std.math.maxInt(u64) },
+    });
+    defer result.deinit(testing.allocator);
+    try scripted.expectCalls(1);
+
+    // A tool message needs to say which call it answers
+    try testing.expectError(error.InvalidPrompt, ai.generateText(testing.allocator, .{
+        .model = &model,
+        .messages = &.{.{ .role = .tool, .content = .{ .text = "7" } }},
+    }));
+}
+
+test "generateText frees earlier steps when a later one fails" {
+    var scripted = ScriptedModel{ .replies = weather_replies[0..1] };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var runs: usize = 0;
+    try testing.expectError(error.ModelError, ai.generateText(testing.allocator, .{
+        .model = &model,
+        .prompt = "Weather?",
+        .tools = &.{weather_tool},
+        .max_steps = 5,
+        .context = &runs,
+    }));
+    try scripted.expectCalls(2);
+}
+
+const StreamLog = struct {
+    text: std.ArrayList(u8) = .empty,
+    failure: ?anyerror = null,
+
+    fn deinit(self: *StreamLog) void {
+        self.text.deinit(testing.allocator);
+    }
+
+    fn print(ctx: ?*anyopaque, comptime format: []const u8, args: anytype) void {
+        const self: *StreamLog = @ptrCast(@alignCast(ctx.?));
+        self.text.print(testing.allocator, format, args) catch @panic("OOM in test");
+    }
+
+    fn onPart(part: ai.StreamPart, ctx: ?*anyopaque) void {
+        switch (part) {
+            .text_delta => |delta| print(ctx, "{s}", .{delta.text}),
+            .tool_call_start => |start| print(ctx, "<start {s}>", .{start.tool_name}),
+            .tool_call_delta => |delta| print(ctx, "<args {s}>", .{delta.args_delta}),
+            .tool_call_complete => |call| print(ctx, "<call {s}>", .{call.input.object.get("city").?.string}),
+            .tool_result => |result| print(ctx, "<result {s}>", .{result.output.string}),
+            .step_finish => |step| print(ctx, "<step {t}>", .{step.finish_reason}),
+            .finish => |finish| print(ctx, "<finish {d}>", .{finish.total_usage.output_tokens.?}),
+            else => {},
+        }
+    }
+
+    fn onObjectPart(part: ai.generate_object.ObjectStreamPart, ctx: ?*anyopaque) void {
+        switch (part) {
+            .partial => |delta| print(ctx, "{s}", .{delta.text}),
+            .object_update => print(ctx, "<object>", .{}),
+            .finish => |finish| print(ctx, "<finish {d}>", .{finish.usage.output_tokens.?}),
+            .@"error" => {},
+        }
+    }
+
+    fn onError(err: anyerror, ctx: ?*anyopaque) void {
+        const self: *StreamLog = @ptrCast(@alignCast(ctx.?));
+        self.failure = err;
+    }
+
+    fn onComplete(ctx: ?*anyopaque) void {
+        print(ctx, "<complete>", .{});
+    }
+};
+
+test "streamText runs tools and streams the answer" {
+    var scripted = ScriptedModel{ .replies = &weather_replies, .check = checkWeatherCall };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var runs: usize = 0;
+    var log: StreamLog = .{};
+    defer log.deinit();
+    const result = try ai.streamText(testing.allocator, .{
+        .model = &model,
+        .prompt = "Weather?",
+        .tools = &.{weather_tool},
+        .max_steps = 5,
+        .context = &runs,
+        .callbacks = .{ .on_part = StreamLog.onPart, .on_error = StreamLog.onError, .on_complete = StreamLog.onComplete, .context = &log },
+    });
+    defer {
+        result.deinit();
+        testing.allocator.destroy(result);
+    }
+
+    try scripted.expectCalls(2);
+    try testing.expectEqual(null, log.failure);
+    try testing.expectEqualStrings("Checking. " ++
+        "<start weather><args {\"city\":\"Oslo\"}><call Oslo>" ++
+        "<start weather><args {\"city\":\"Rome\"}><call Rome>" ++
+        "<result sunny in Oslo><result sunny in Rome><step tool_calls>" ++
+        "Oslo and Rome are sunny.<finish 10><complete>", log.text.items);
+    try testing.expectEqual(2, result.steps.items.len);
+    try testing.expectEqual(10, result.total_usage.output_tokens.?);
+    try testing.expectEqualStrings("Oslo", result.tool_calls.items[0].input.object.get("city").?.string);
+}
+
+test "generateObject uses messages and owns its text" {
+    const Check = struct {
+        fn check(_: usize, options: CallOptions) anyerror!void {
+            try testing.expectEqual(2, options.prompt.len);
+            try testing.expectEqualStrings("List users", options.prompt[1].content.user[0].text.text);
+            try testing.expectEqual(5, options.top_k.?);
+        }
+    };
+    var scripted = ScriptedModel{ .replies = &.{textReply("Here: [{\"n\":\"]\"},{\"n\":\"b\"}] ok")}, .check = Check.check };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var result = try ai.generateObject(testing.allocator, .{
+        .model = &model,
+        .schema = .{ .json_schema = .{ .object = .empty } },
+        .messages = &.{.{ .role = .user, .content = .{ .text = "List users" } }},
+        .settings = .{ .top_k = 5 },
+    });
+    defer result.deinit();
+    try scripted.expectCalls(1);
+    try testing.expectEqual(2, result.object.array.items.len);
+    try testing.expectEqualStrings("]", result.object.array.items[0].object.get("n").?.string);
+    try testing.expect(std.mem.startsWith(u8, result.raw_text, "Here: "));
+}
+
+test "generateObject rejects output that was cut off" {
+    var scripted = ScriptedModel{ .replies = &.{textReply("{\"a\":{\"b\":1},\"c\":")} };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    try testing.expectError(error.ParseError, ai.generateObject(testing.allocator, .{
+        .model = &model,
+        .schema = .{ .json_schema = .{ .object = .empty } },
+        .prompt = "Go",
+    }));
+}
+
+test "streamObject streams the model output" {
+    var scripted = ScriptedModel{ .replies = &.{ textReply("{\"a\":{}}"), textReply("no") } };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var log: StreamLog = .{};
+    defer log.deinit();
+    var options = ai.StreamObjectOptions{
+        .model = &model,
+        .schema = .{ .json_schema = .{ .object = .empty } },
+        .prompt = "Go",
+        .callbacks = .{ .on_part = StreamLog.onObjectPart, .on_error = StreamLog.onError, .on_complete = StreamLog.onComplete, .context = &log },
+    };
+    const result = try ai.streamObject(testing.allocator, options);
+    defer {
+        result.deinit();
+        testing.allocator.destroy(result);
+    }
+    try testing.expectEqualStrings("{\"a\":{}}<object><finish 5><complete>", log.text.items);
+    try testing.expect(result.is_complete);
+    try testing.expect(result.getObject().?.object.contains("a"));
+
+    // Output without an object is a failure, not an empty object
+    options.prompt = "Again";
+    const failed = try ai.streamObject(testing.allocator, options);
+    defer {
+        failed.deinit();
+        testing.allocator.destroy(failed);
+    }
+    try testing.expectEqual(error.ParseError, log.failure.?);
+    try testing.expectEqual(null, failed.getObject());
+    try scripted.expectCalls(2);
+}
+
+test "generateImage forwards the size and encodes binary images" {
+    const Mock = struct {
+        size: ?provider_types.ImageModelV3CallOptions.ImageSize = null,
+
+        const ImageModelV3 = provider_types.ImageModelV3;
+        pub fn getProvider(_: *const @This()) []const u8 {
+            return "mock";
+        }
+        pub fn getModelId(_: *const @This()) []const u8 {
+            return "mock-image";
+        }
+        pub fn getMaxImagesPerCall(_: *const @This(), callback: *const fn (?*anyopaque, ?u32) void, ctx: ?*anyopaque) void {
+            callback(ctx, null);
+        }
+        pub fn doGenerate(
+            self: *@This(),
+            options: provider_types.ImageModelV3CallOptions,
+            _: std.mem.Allocator,
+            callback: *const fn (?*anyopaque, ImageModelV3.GenerateResult) void,
+            ctx: ?*anyopaque,
+        ) void {
+            self.size = options.size;
+            callback(ctx, .{ .success = .{
+                .images = .{ .binary = &.{ "one", "two" } },
+                .response = .{ .timestamp = 0, .model_id = "mock-image" },
+            } });
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var mock: Mock = .{};
+    var model = provider_types.asImageModel(Mock, &mock);
+    const result = try ai.generateImage(arena.allocator(), .{
+        .model = &model,
+        .prompt = "A cat",
+        .size = .{ .preset = .wide },
+        .seed = std.math.maxInt(u64),
+    });
+    try testing.expectEqual(1792, mock.size.?.width);
+    try testing.expectEqual(1024, mock.size.?.height);
+    try testing.expectEqualStrings("two", try result.images[1].getData(arena.allocator()));
+
+    const malformed = ai.generate_image.GeneratedImage{ .base64 = "ab*d" };
+    try testing.expectError(error.InvalidBase64, malformed.getData(testing.allocator));
+}
+
+test "generateSpeech decodes base64 and streamSpeech delivers the audio" {
+    const Mock = struct {
+        const SpeechModelV3 = provider_types.SpeechModelV3;
+        pub fn getProvider(_: *const @This()) []const u8 {
+            return "mock";
+        }
+        pub fn getModelId(_: *const @This()) []const u8 {
+            return "mock-tts";
+        }
+        pub fn doGenerate(
+            _: *const @This(),
+            options: provider_types.SpeechModelV3CallOptions,
+            _: std.mem.Allocator,
+            callback: *const fn (?*anyopaque, SpeechModelV3.GenerateResult) void,
+            ctx: ?*anyopaque,
+        ) void {
+            if (!std.mem.eql(u8, options.output_format orelse "", "wav")) {
+                return callback(ctx, .{ .failure = error.WrongFormat });
+            }
+            callback(ctx, .{ .success = .{
+                .audio = .{ .base64 = "YXVkaW8=" },
+                .response = .{ .timestamp = 0, .model_id = "mock-tts" },
+            } });
+        }
+    };
+    var mock: Mock = .{};
+    var model = provider_types.asSpeechModel(Mock, &mock);
+    const result = try ai.generateSpeech(testing.allocator, .{ .model = &model, .text = "Hi", .format = .wav });
+    defer testing.allocator.free(result.audio.data);
+    try testing.expectEqualStrings("audio", result.audio.data);
+
+    const Chunks = struct {
+        fn onChunk(data: []const u8, ctx: ?*anyopaque) void {
+            StreamLog.print(ctx, "{s}", .{data});
+        }
+    };
+    var log: StreamLog = .{};
+    defer log.deinit();
+    try ai.generate_speech.streamSpeech(testing.allocator, .{
+        .model = &model,
+        .text = "Hi",
+        .format = .wav,
+        .callbacks = .{ .on_chunk = Chunks.onChunk, .on_error = StreamLog.onError, .on_complete = StreamLog.onComplete, .context = &log },
+    });
+    try testing.expectEqualStrings("audio<complete>", log.text.items);
+}
+
+test "transcribe reads files and returns segments" {
+    const Mock = struct {
+        audio_len: usize = 0,
+        media_type: []const u8 = "",
+
+        const TranscriptionModelV3 = provider_types.TranscriptionModelV3;
+        pub fn getProvider(_: *const @This()) []const u8 {
+            return "mock";
+        }
+        pub fn getModelId(_: *const @This()) []const u8 {
+            return "mock-stt";
+        }
+        pub fn doGenerate(
+            self: *@This(),
+            options: provider_types.TranscriptionModelV3CallOptions,
+            _: std.mem.Allocator,
+            callback: *const fn (?*anyopaque, TranscriptionModelV3.GenerateResult) void,
+            ctx: ?*anyopaque,
+        ) void {
+            self.audio_len = options.audio.binary.len;
+            self.media_type = options.media_type;
+            callback(ctx, .{ .success = .{
+                .text = "hello",
+                .segments = &.{.{ .text = "hello", .start_second = 0.5, .end_second = 1.5 }},
+                .response = .{ .timestamp = 0, .model_id = "mock-stt" },
+            } });
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "speech.wav", .data = "RIFF" });
+    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/speech.wav", .{tmp.sub_path});
+    defer testing.allocator.free(path);
+
+    var mock: Mock = .{};
+    var model = provider_types.asTranscriptionModel(Mock, &mock);
+    var result = try ai.transcribe(testing.allocator, .{ .model = &model, .audio = .{ .file = path } });
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(4, mock.audio_len);
+    try testing.expectEqualStrings("audio/wav", mock.media_type);
+    try testing.expectEqual(1.5, result.segments.?[0].end);
+
+    try testing.expectError(error.InvalidAudio, ai.transcribe(testing.allocator, .{ .model = &model, .audio = .{ .file = "missing.mp3" } }));
+    try testing.expectError(error.UnsupportedFormat, ai.transcribe(testing.allocator, .{ .model = &model, .audio = .{ .url = "https://example.com/a.mp3" } }));
+}
+
+test "embedMany frees finished batches and rejects missing embeddings" {
+    const Mock = struct {
+        calls: usize = 0,
+        missing: usize = 0,
+
+        const EmbeddingModelV3 = provider_types.EmbeddingModelV3;
+        pub fn getProvider(_: *const @This()) []const u8 {
+            return "mock";
+        }
+        pub fn getModelId(_: *const @This()) []const u8 {
+            return "mock-embed";
+        }
+        pub fn getMaxEmbeddingsPerCall(_: *const @This(), callback: *const fn (?*anyopaque, ?u32) void, ctx: ?*anyopaque) void {
+            callback(ctx, 2);
+        }
+        pub fn getSupportsParallelCalls(_: *const @This(), callback: *const fn (?*anyopaque, bool) void, ctx: ?*anyopaque) void {
+            callback(ctx, false);
+        }
+        pub fn doEmbed(
+            self: *@This(),
+            options: provider_types.EmbeddingModelCallOptions,
+            allocator: std.mem.Allocator,
+            callback: *const fn (?*anyopaque, EmbeddingModelV3.EmbedResult) void,
+            ctx: ?*anyopaque,
+        ) void {
+            self.calls += 1;
+            if (self.calls == 2) return callback(ctx, .{ .failure = error.Unavailable });
+            const embeddings = allocator.alloc([]const f32, options.values.len - self.missing) catch @panic("OOM in test");
+            for (embeddings) |*embedding| embedding.* = allocator.dupe(f32, &.{ 1, 2 }) catch @panic("OOM in test");
+            callback(ctx, .{ .success = .{ .embeddings = embeddings } });
+        }
+    };
+    var mock: Mock = .{};
+    var model = provider_types.asEmbeddingModel(Mock, &mock);
+    try testing.expectError(error.ModelError, ai.embedMany(testing.allocator, .{ .model = &model, .values = &.{ "a", "b", "c" } }));
+    try testing.expectEqual(2, mock.calls);
+
+    mock = .{ .missing = 1 };
+    try testing.expectError(error.ModelError, ai.embedMany(testing.allocator, .{ .model = &model, .values = &.{ "a", "b" } }));
+}

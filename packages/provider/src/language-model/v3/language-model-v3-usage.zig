@@ -1,4 +1,5 @@
 const std = @import("std");
+const shared = @import("../../shared/v3/index.zig");
 const json_value = @import("../../json-value/index.zig");
 
 /// Usage information for a language model call.
@@ -79,14 +80,14 @@ pub const LanguageModelV3Usage = struct {
         return .{
             .input_tokens = self.input_tokens,
             .output_tokens = self.output_tokens,
-            .raw = if (self.raw) |r| try r.clone(allocator) else null,
+            .raw = if (self.raw) |r| try shared.cloneJsonObject(allocator, r) else null,
         };
     }
 
     /// Free memory allocated for raw data
     pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
         if (self.raw) |*r| {
-            r.deinit(allocator);
+            shared.deinitJsonObject(allocator, r.*);
         }
     }
 };

@@ -36,6 +36,8 @@ pub const FinishReason = generate_text.FinishReason;
 pub const LanguageModelUsage = generate_text.LanguageModelUsage;
 pub const ToolCall = generate_text.ToolCall;
 pub const ToolResult = generate_text.ToolResult;
+pub const ToolDefinition = generate_text.ToolDefinition;
+pub const ToolChoice = generate_text.ToolChoice;
 pub const ContentPart = generate_text.ContentPart;
 pub const Message = generate_text.Message;
 pub const MessageRole = generate_text.MessageRole;
@@ -156,6 +158,7 @@ pub fn createId(allocator: std.mem.Allocator, prefix: []const u8) ![]const u8 {
 test {
     // Run tests for all submodules
     std.testing.refAllDecls(@This());
+    _ = @import("model-call-test.zig");
 }
 
 test "generateId creates unique IDs" {

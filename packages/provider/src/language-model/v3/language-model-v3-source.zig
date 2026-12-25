@@ -128,7 +128,7 @@ pub const LanguageModelV3Source = struct {
             .source_type = self.source_type,
             .id = try allocator.dupe(u8, self.id),
             .data = cloned_data,
-            .provider_metadata = if (self.provider_metadata) |pm| try pm.clone(allocator) else null,
+            .provider_metadata = if (self.provider_metadata) |pm| try shared.cloneProviderMetadata(allocator, pm) else null,
         };
     }
 
@@ -149,7 +149,7 @@ pub const LanguageModelV3Source = struct {
         }
 
         if (self.provider_metadata) |*pm| {
-            pm.deinit();
+            shared.deinitProviderMetadata(allocator, pm);
         }
     }
 };
