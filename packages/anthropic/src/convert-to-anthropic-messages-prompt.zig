@@ -111,6 +111,14 @@ pub fn convertToAnthropicMessagesPrompt(
                             });
                         },
                         .tool_call => |tc| {
+                            // Sent as `tool_use`, the API would expect a result from the caller
+                            if (tc.provider_executed) {
+                                try warnings.append(allocator, shared.SharedV3Warning.unsupportedFeature(
+                                    "provider-executed tool calls in the prompt",
+                                    "left out of the request",
+                                ));
+                                continue;
+                            }
                             try content_parts.append(allocator, .{
                                 .tool_use = .{
                                     .type = "tool_use",
@@ -135,6 +143,8 @@ pub fn convertToAnthropicMessagesPrompt(
                     }
                 }
 
+                // The API rejects a message without content
+                if (content_parts.items.len == 0) continue;
                 try messages.append(allocator, .{
                     .role = "assistant",
                     .content = try content_parts.toOwnedSlice(allocator),

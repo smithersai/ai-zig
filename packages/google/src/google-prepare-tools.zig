@@ -140,7 +140,8 @@ pub fn prepareTools(
         for (tools_list) |tool| {
             switch (tool) {
                 .provider => |prov| {
-                    if (std.mem.eql(u8, prov.name, "google.google_search")) {
+                    const id = if (std.mem.startsWith(u8, prov.id, "google.")) prov.id else prov.name;
+                    if (std.mem.eql(u8, id, "google.google_search")) {
                         if (is_gemini_2_or_newer) {
                             try provider_tools.append(allocator, .{ .google_search = .{} });
                         } else if (supports_dynamic_retrieval) {
@@ -154,7 +155,7 @@ pub fn prepareTools(
                                 .google_search_retrieval = .{},
                             });
                         }
-                    } else if (std.mem.eql(u8, prov.name, "google.enterprise_web_search")) {
+                    } else if (std.mem.eql(u8, id, "google.enterprise_web_search")) {
                         if (is_gemini_2_or_newer) {
                             try provider_tools.append(allocator, .{ .enterprise_web_search = .{} });
                         } else {
@@ -164,7 +165,7 @@ pub fn prepareTools(
                                 },
                             });
                         }
-                    } else if (std.mem.eql(u8, prov.name, "google.url_context")) {
+                    } else if (std.mem.eql(u8, id, "google.url_context")) {
                         if (is_gemini_2_or_newer) {
                             try provider_tools.append(allocator, .{ .url_context = .{} });
                         } else {
@@ -174,7 +175,7 @@ pub fn prepareTools(
                                 },
                             });
                         }
-                    } else if (std.mem.eql(u8, prov.name, "google.code_execution")) {
+                    } else if (std.mem.eql(u8, id, "google.code_execution")) {
                         if (is_gemini_2_or_newer) {
                             try provider_tools.append(allocator, .{ .code_execution = .{} });
                         } else {
@@ -184,7 +185,7 @@ pub fn prepareTools(
                                 },
                             });
                         }
-                    } else if (std.mem.eql(u8, prov.name, "google.file_search")) {
+                    } else if (std.mem.eql(u8, id, "google.file_search")) {
                         if (supports_file_search) {
                             try provider_tools.append(allocator, .{ .file_search = .{} });
                         } else {
@@ -194,7 +195,7 @@ pub fn prepareTools(
                                 },
                             });
                         }
-                    } else if (std.mem.eql(u8, prov.name, "google.google_maps")) {
+                    } else if (std.mem.eql(u8, id, "google.google_maps")) {
                         if (is_gemini_2_or_newer) {
                             try provider_tools.append(allocator, .{ .google_maps = .{} });
                         } else {

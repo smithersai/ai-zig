@@ -55,7 +55,7 @@ pub fn prepareTools(
                     valid_count += 1;
                 },
                 .provider => |prov| {
-                    // Handle Anthropic provider tools
+                    // The request has no entry for provider tools, so each one is reported
                     if (std.mem.startsWith(u8, prov.name, "anthropic.")) {
                         // Computer use tool
                         if (std.mem.indexOf(u8, prov.name, "computer") != null) {
@@ -77,6 +77,13 @@ pub fn prepareTools(
                         if (std.mem.indexOf(u8, prov.name, "bash") != null) {
                             try betas.put("computer-use-2024-10-22", {});
                         }
+                    }
+                    if (std.mem.startsWith(u8, prov.name, "anthropic.") or std.mem.startsWith(u8, prov.id, "anthropic.")) {
+                        try warnings.append(allocator, shared.SharedV3Warning.otherWarning(try std.fmt.allocPrint(
+                            allocator,
+                            "Anthropic tool '{s}' was not sent, since this provider does not support it",
+                            .{prov.name},
+                        )));
                     } else {
                         try warnings.append(allocator, shared.SharedV3Warning.otherWarning(try std.fmt.allocPrint(
                             allocator,

@@ -64,7 +64,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
         const request_allocator = arena.allocator();
 
         // Build the request
-        const request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
+        const request = self.buildRequest(request_allocator, call_options) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -79,7 +79,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
             return;
         };
 
-        const response_body = self.config.postJson(request_allocator, url, request_body, call_options.headers, call_options.error_diagnostic) catch |err| {
+        const response_body = self.config.postJson(request_allocator, url, request.body, call_options.headers, call_options.error_diagnostic) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -178,7 +178,10 @@ pub const GoogleGenerativeAILanguageModel = struct {
             .content = content.toOwnedSlice(result_allocator) catch &[_]lm.LanguageModelV3Content{},
             .finish_reason = finish_reason,
             .usage = usage,
-            .warnings = &[_]shared.SharedV3Warning{},
+            .warnings = shared.SharedV3Warning.cloneSlice(result_allocator, request.warnings) catch |err| {
+                callback(callback_context, .{ .failure = err });
+                return;
+            },
         };
 
         callback(callback_context, .{ .success = result });
@@ -287,7 +290,11 @@ pub const GoogleGenerativeAILanguageModel = struct {
             "{s}/models/{s}:streamGenerateContent?alt=sse",
             .{ self.config.base_url, self.getModelPath() },
         );
-        const body = try self.buildRequestBody(request_allocator, call_options);
+        const request = try self.buildRequest(request_allocator, call_options);
+        callbacks.on_part(callbacks.ctx, .{ .stream_start = .{
+            .warnings = try shared.SharedV3Warning.cloneSlice(result_allocator, request.warnings),
+        } });
+        const body = request.body;
         var state = StreamState{ .callbacks = callbacks, .result_allocator = result_allocator };
         try provider_utils.postEventStream(self.config.http_client orelse return error.NoHttpClient, request_allocator, .{
             .url = url,
@@ -300,13 +307,19 @@ pub const GoogleGenerativeAILanguageModel = struct {
         state.finish();
     }
 
+    const PreparedRequest = struct {
+        body: std.json.Value,
+        warnings: []const shared.SharedV3Warning,
+    };
+
     /// Build the request body for the API call
-    fn buildRequestBody(
+    fn buildRequest(
         self: *const Self,
         allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
-    ) !std.json.Value {
+    ) !PreparedRequest {
         var body = std.json.ObjectMap.empty;
+        var warnings = std.ArrayList(shared.SharedV3Warning).empty;
 
         // Convert messages
         const is_gemma = options_mod.isGemmaModel(self.model_id);
@@ -400,6 +413,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
             call_options.tool_choice,
             self.model_id,
         );
+        try warnings.appendSlice(allocator, tools_result.tool_warnings);
 
         if (tools_result.function_declarations) |decls| {
             var tools_array = std.json.Array.init(allocator);
@@ -422,25 +436,25 @@ pub const GoogleGenerativeAILanguageModel = struct {
         if (tools_result.provider_tools) |prov_tools| {
             var tools_array = std.json.Array.init(allocator);
             for (prov_tools) |prov_tool| {
+                const field = switch (prov_tool) {
+                    .google_search => "googleSearch",
+                    .code_execution => "codeExecution",
+                    .url_context => "urlContext",
+                    .google_maps => "googleMaps",
+                    // No request format is implemented for these
+                    .google_search_retrieval, .enterprise_web_search, .file_search, .vertex_rag_store => {
+                        try warnings.append(allocator, .{ .unsupported = .{
+                            .feature = try std.fmt.allocPrint(allocator, "provider-defined tool google.{t}", .{prov_tool}),
+                            .details = "not supported",
+                        } });
+                        continue;
+                    },
+                };
                 var tool_obj = std.json.ObjectMap.empty;
-                switch (prov_tool) {
-                    .google_search => {
-                        try tool_obj.put(allocator, "googleSearch", .{ .object = std.json.ObjectMap.empty });
-                    },
-                    .code_execution => {
-                        try tool_obj.put(allocator, "codeExecution", .{ .object = std.json.ObjectMap.empty });
-                    },
-                    .url_context => {
-                        try tool_obj.put(allocator, "urlContext", .{ .object = std.json.ObjectMap.empty });
-                    },
-                    .google_maps => {
-                        try tool_obj.put(allocator, "googleMaps", .{ .object = std.json.ObjectMap.empty });
-                    },
-                    else => {},
-                }
+                try tool_obj.put(allocator, field, .{ .object = std.json.ObjectMap.empty });
                 try tools_array.append(.{ .object = tool_obj });
             }
-            try body.put(allocator, "tools", .{ .array = tools_array });
+            if (tools_array.items.len > 0) try body.put(allocator, "tools", .{ .array = tools_array });
         }
 
         if (tools_result.tool_config) |tc| {
@@ -490,7 +504,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
             }
         }
 
-        return .{ .object = body };
+        return .{ .body = .{ .object = body }, .warnings = warnings.items };
     }
 
     /// Get supported URLs (stub implementation)
@@ -568,4 +582,73 @@ test "Google response parsing integration" {
     try std.testing.expect(response.usageMetadata != null);
     try std.testing.expectEqual(@as(u64, 10), response.usageMetadata.?.promptTokenCount.?);
     try std.testing.expectEqual(@as(u64, 5), response.usageMetadata.?.candidatesTokenCount.?);
+}
+
+/// Keeps the warnings of a generated or streamed response
+const WarningLog = struct {
+    warnings: []const shared.SharedV3Warning = &.{},
+    failure: ?anyerror = null,
+
+    fn callbacks(self: *WarningLog) lm.LanguageModelV3.StreamCallbacks {
+        return .{ .on_part = onPart, .on_error = onError, .on_complete = onComplete, .ctx = self };
+    }
+
+    fn onResult(ctx: ?*anyopaque, result: lm.LanguageModelV3.GenerateResult) void {
+        const self: *WarningLog = @ptrCast(@alignCast(ctx.?));
+        switch (result) {
+            .success => |success| self.warnings = success.warnings,
+            .failure => |err| self.failure = err,
+        }
+    }
+
+    fn onPart(ctx: ?*anyopaque, part: lm.LanguageModelV3StreamPart) void {
+        const self: *WarningLog = @ptrCast(@alignCast(ctx.?));
+        if (part == .stream_start) self.warnings = part.stream_start.warnings;
+    }
+
+    fn onError(ctx: ?*anyopaque, err: anyerror) void {
+        const self: *WarningLog = @ptrCast(@alignCast(ctx.?));
+        self.failure = err;
+    }
+
+    fn onComplete(_: ?*anyopaque, _: ?lm.LanguageModelV3.StreamCompleteInfo) void {}
+};
+
+test "tools that are not sent are reported" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mock = provider_utils.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.setResponse(.{ .body =
+        \\{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}]}
+    });
+    mock.setStreamingChunks(&.{"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\n"});
+    const tools = [_]lm.LanguageModelV3CallOptions.Tool{
+        .{ .provider = .{ .id = "google.google_search", .name = "search", .args = .init(a) } },
+        .{ .provider = .{ .id = "google.file_search", .name = "google.file_search", .args = .init(a) } },
+        .{ .provider = .{ .id = "openai.web_search", .name = "web_search", .args = .init(a) } },
+    };
+    // The storage stays mapped, so a warning that still points into it reads zeros.
+    const storage = try a.alloc(u8, 256 * 1024);
+    for ([_]bool{ false, true }) |stream| {
+        var requests = std.heap.FixedBufferAllocator.init(storage);
+        var model = GoogleGenerativeAILanguageModel.init(requests.allocator(), "gemini-2.5-flash", .{ .http_client = mock.asInterface() });
+        var log: WarningLog = .{};
+        const options: lm.LanguageModelV3CallOptions = .{ .prompt = &.{}, .tools = &tools };
+        if (stream) {
+            model.asLanguageModel().doStream(options, a, log.callbacks());
+        } else {
+            model.asLanguageModel().doGenerate(options, a, WarningLog.onResult, &log);
+        }
+        @memset(storage, 0);
+        try std.testing.expectEqual(null, log.failure);
+        const body = try std.json.parseFromSliceLeaky(std.json.Value, a, mock.lastRequest().?.body.?, .{});
+        try std.testing.expectEqual(2, log.warnings.len);
+        try std.testing.expectEqualStrings("provider-defined tool web_search", log.warnings[0].unsupported.feature);
+        try std.testing.expectEqualStrings("provider-defined tool google.file_search", log.warnings[1].unsupported.feature);
+        const sent = body.object.get("tools").?.array.items;
+        try std.testing.expectEqual(1, sent.len);
+        try std.testing.expect(sent[0].object.contains("googleSearch"));
+    }
 }

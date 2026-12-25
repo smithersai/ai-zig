@@ -53,7 +53,7 @@ pub const MistralChatLanguageModel = struct {
         const request_allocator = arena.allocator();
 
         // Build the request body
-        const request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
+        const request = self.buildRequest(request_allocator, call_options) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -68,7 +68,7 @@ pub const MistralChatLanguageModel = struct {
         };
 
         // Get headers
-        const response_body = self.config.postJson(request_allocator, url, request_body, call_options.headers, call_options.error_diagnostic) catch |err| {
+        const response_body = self.config.postJson(request_allocator, url, request.body, call_options.headers, call_options.error_diagnostic) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -124,6 +124,10 @@ pub const MistralChatLanguageModel = struct {
             .content = content_list.toOwnedSlice(result_allocator) catch &[_]lm.LanguageModelV3Content{},
             .finish_reason = finish_reason,
             .usage = lm.LanguageModelV3Usage.initWithTotals(input_tokens, output_tokens),
+            .warnings = shared.SharedV3Warning.cloneSlice(result_allocator, request.warnings) catch |err| {
+                callback(callback_context, .{ .failure = err });
+                return;
+            },
         } });
     }
 
@@ -239,7 +243,11 @@ pub const MistralChatLanguageModel = struct {
         callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) !void {
         const url = try config_mod.buildChatCompletionsUrl(request_allocator, self.config.base_url);
-        var body = try self.buildRequestBody(request_allocator, call_options);
+        const request = try self.buildRequest(request_allocator, call_options);
+        callbacks.on_part(callbacks.ctx, .{ .stream_start = .{
+            .warnings = try shared.SharedV3Warning.cloneSlice(result_allocator, request.warnings),
+        } });
+        var body = request.body;
         try body.object.put(request_allocator, "stream", .{ .bool = true });
         var state = StreamState{ .callbacks = callbacks, .result_allocator = result_allocator };
         try provider_utils.postEventStream(self.config.http_client orelse return error.NoHttpClient, request_allocator, .{
@@ -253,13 +261,19 @@ pub const MistralChatLanguageModel = struct {
         state.finish();
     }
 
+    const PreparedRequest = struct {
+        body: std.json.Value,
+        warnings: []const shared.SharedV3Warning,
+    };
+
     /// Build the request body for the chat completions API
-    fn buildRequestBody(
+    fn buildRequest(
         self: *const Self,
         allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
-    ) !std.json.Value {
+    ) !PreparedRequest {
         var body = std.json.ObjectMap.empty;
+        var warnings = std.ArrayList(shared.SharedV3Warning).empty;
 
         // Add model ID
         try body.put(allocator, "model", .{ .string = self.model_id });
@@ -423,16 +437,17 @@ pub const MistralChatLanguageModel = struct {
         // Add tools if present
         if (call_options.tools) |tools| {
             const prepared = try prepare_tools.prepareTools(allocator, tools, call_options.tool_choice);
+            try warnings.appendSlice(allocator, prepared.warnings);
             if (prepared.tools) |t| {
                 const tools_json = try prepare_tools.serializeToolsToJson(allocator, t);
                 try body.put(allocator, "tools", tools_json);
-            }
-            if (prepared.tool_choice) |tc| {
-                try body.put(allocator, "tool_choice", .{ .string = tc.toString() });
+                if (prepared.tool_choice) |tc| {
+                    try body.put(allocator, "tool_choice", .{ .string = tc.toString() });
+                }
             }
         }
 
-        return .{ .object = body };
+        return .{ .body = .{ .object = body }, .warnings = warnings.items };
     }
 
     /// Get supported URLs (stub implementation)
@@ -463,4 +478,69 @@ test "MistralChatLanguageModel init" {
 
     try std.testing.expectEqualStrings("mistral-large-latest", model.getModelId());
     try std.testing.expectEqualStrings("mistral", model.getProvider());
+}
+
+/// Keeps the warnings of a generated or streamed response
+const WarningLog = struct {
+    warnings: []const shared.SharedV3Warning = &.{},
+    failure: ?anyerror = null,
+
+    fn callbacks(self: *WarningLog) lm.LanguageModelV3.StreamCallbacks {
+        return .{ .on_part = onPart, .on_error = onError, .on_complete = onComplete, .ctx = self };
+    }
+
+    fn onResult(ctx: ?*anyopaque, result: lm.LanguageModelV3.GenerateResult) void {
+        const self: *WarningLog = @ptrCast(@alignCast(ctx.?));
+        switch (result) {
+            .success => |success| self.warnings = success.warnings,
+            .failure => |err| self.failure = err,
+        }
+    }
+
+    fn onPart(ctx: ?*anyopaque, part: lm.LanguageModelV3StreamPart) void {
+        const self: *WarningLog = @ptrCast(@alignCast(ctx.?));
+        if (part == .stream_start) self.warnings = part.stream_start.warnings;
+    }
+
+    fn onError(ctx: ?*anyopaque, err: anyerror) void {
+        const self: *WarningLog = @ptrCast(@alignCast(ctx.?));
+        self.failure = err;
+    }
+
+    fn onComplete(_: ?*anyopaque, _: ?lm.LanguageModelV3.StreamCompleteInfo) void {}
+};
+
+test "a tool that is not sent is reported" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mock = provider_utils.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.setResponse(.{ .body =
+        \\{"id":"1","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
+    });
+    mock.setStreamingChunks(&.{"data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n"});
+    const tools = [_]lm.LanguageModelV3CallOptions.Tool{
+        .{ .provider = .{ .id = "openai.web_search", .name = "web_search", .args = .init(a) } },
+    };
+    // The storage stays mapped, so a warning that still points into it reads zeros.
+    const storage = try a.alloc(u8, 256 * 1024);
+    for ([_]bool{ false, true }) |stream| {
+        var requests = std.heap.FixedBufferAllocator.init(storage);
+        var model = MistralChatLanguageModel.init(requests.allocator(), "mistral-large-latest", .{ .base_url = "https://fixture.invalid/v1", .http_client = mock.asInterface() });
+        var log: WarningLog = .{};
+        const options: lm.LanguageModelV3CallOptions = .{ .prompt = &.{}, .tools = &tools, .tool_choice = .required };
+        if (stream) {
+            model.asLanguageModel().doStream(options, a, log.callbacks());
+        } else {
+            model.asLanguageModel().doGenerate(options, a, WarningLog.onResult, &log);
+        }
+        @memset(storage, 0);
+        try std.testing.expectEqual(null, log.failure);
+        const body = try std.json.parseFromSliceLeaky(std.json.Value, a, mock.lastRequest().?.body.?, .{});
+        try std.testing.expectEqual(1, log.warnings.len);
+        try std.testing.expectEqualStrings("provider-defined tool openai.web_search", log.warnings[0].unsupported.feature);
+        try std.testing.expect(!body.object.contains("tools"));
+        try std.testing.expect(!body.object.contains("tool_choice"));
+    }
 }

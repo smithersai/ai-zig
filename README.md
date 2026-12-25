@@ -336,7 +336,7 @@ try std.testing.expectEqualStrings("POST", req.method.toString());
 - **Memory Safety**: Improved allocator passing to `getHeaders()` functions
 - **Google/Vertex HTTP**: Implemented full HTTP layer for Google and Vertex providers (language, embedding, image models)
 - **Response Types**: Added proper response parsing types for Google and Vertex APIs
-- **Anthropic API**: Updated to API version `2024-06-01`
+- **Anthropic API**: Updated to API version `2023-06-01`
 - **Compliance Tests**: Added comprehensive tests for OpenAI, Anthropic, Azure, Google, and Vertex providers
 
 ## Contributing

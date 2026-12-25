@@ -157,7 +157,8 @@ pub const AnthropicMessagesLanguageModel = struct {
             .top_k = call_options.top_k,
             .stop_sequences = call_options.stop_sequences,
             .tools = tools_result.tools,
-            .tool_choice = tools_result.tool_choice,
+            // The API rejects a tool choice without tools
+            .tool_choice = if (tools_result.tools != null) tools_result.tool_choice else null,
             .stream = stream,
         };
 
@@ -406,7 +407,17 @@ const ContentBlock = struct {
     thinking: []const u8 = "",
     input: std.json.Value = .null,
 
-    const Kind = enum { text, thinking, redacted_thinking, tool_use, server_tool_use };
+    const Kind = enum {
+        text,
+        thinking,
+        redacted_thinking,
+        tool_use,
+        server_tool_use,
+
+        fn isTool(self: Kind) bool {
+            return self == .tool_use or self == .server_tool_use;
+        }
+    };
 
     fn kind(self: ContentBlock) ?Kind {
         return std.meta.stringToEnum(Kind, self.type);
@@ -480,7 +491,7 @@ const StreamState = struct {
                     self.emit(.{ .text_delta = .{ .id = block.id, .delta = delta.text } });
                 } else if (std.mem.eql(u8, delta.type, "thinking_delta")) {
                     self.emit(.{ .reasoning_delta = .{ .id = block.id, .delta = delta.thinking } });
-                } else if (std.mem.eql(u8, delta.type, "input_json_delta") and block.kind == .tool_use) {
+                } else if (std.mem.eql(u8, delta.type, "input_json_delta") and block.kind.isTool()) {
                     try block.input.appendSlice(self.result_allocator, delta.partial_json);
                     self.emit(.{ .tool_input_delta = .{ .id = block.id, .delta = delta.partial_json } });
                 }
@@ -491,15 +502,19 @@ const StreamState = struct {
                 switch (block.kind) {
                     .text => self.emit(.{ .text_end = .{ .id = block.id } }),
                     .thinking => self.emit(.{ .reasoning_end = .{ .id = block.id } }),
-                    .tool_use => {
+                    .tool_use, .server_tool_use => {
                         self.emit(.{ .tool_input_end = .{ .id = block.id } });
-                        self.emit(.{ .tool_call = .{
-                            .tool_call_id = block.id,
-                            .tool_name = block.tool_name,
-                            .input = if (block.input.items.len > 0) block.input.items else "{}",
-                        } });
+                        self.emit(.{
+                            .tool_call = .{
+                                .tool_call_id = block.id,
+                                .tool_name = block.tool_name,
+                                .input = if (block.input.items.len > 0) block.input.items else "{}",
+                                // Anthropic runs server tools itself
+                                .provider_executed = block.kind == .server_tool_use,
+                            },
+                        });
                     },
-                    .redacted_thinking, .server_tool_use => {},
+                    .redacted_thinking => {},
                 }
             },
             .message_delta => {
@@ -522,13 +537,17 @@ const StreamState = struct {
 
     fn startBlock(self: *StreamState, index: u32, block: ContentBlock) !void {
         const kind = block.kind() orelse return;
-        const id = if (kind == .tool_use) block.id else try std.fmt.allocPrint(self.result_allocator, "{d}", .{index});
+        const id = if (kind.isTool()) block.id else try std.fmt.allocPrint(self.result_allocator, "{d}", .{index});
         try self.content_blocks.put(index, .{ .id = id, .kind = kind, .tool_name = block.name });
         switch (kind) {
             .text => self.emit(.{ .text_start = .{ .id = id } }),
             .thinking => self.emit(.{ .reasoning_start = .{ .id = id } }),
-            .tool_use => self.emit(.{ .tool_input_start = .{ .id = id, .tool_name = block.name } }),
-            .redacted_thinking, .server_tool_use => {},
+            .tool_use, .server_tool_use => self.emit(.{ .tool_input_start = .{
+                .id = id,
+                .tool_name = block.name,
+                .provider_executed = kind == .server_tool_use,
+            } }),
+            .redacted_thinking => {},
         }
     }
 
@@ -568,7 +587,7 @@ test "AnthropicMessagesLanguageModel basic" {
 }
 
 test "Anthropic API version constant" {
-    try std.testing.expectEqualStrings("2024-06-01", config_mod.anthropic_version);
+    try std.testing.expectEqualStrings("2023-06-01", config_mod.anthropic_version);
 }
 
 test "Anthropic stop reason mapping" {

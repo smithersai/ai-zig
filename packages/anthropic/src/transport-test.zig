@@ -15,6 +15,7 @@ const FixtureClient = struct {
     allocator: std.mem.Allocator,
     body: []const u8,
     sent_headers: []const Client.Header = &.{},
+    sent_body: []const u8 = "",
     buffer: [61]u8 = undefined,
 
     const vtable: Client.VTable = .{ .request = send, .requestStreaming = stream, .cancel = null };
@@ -62,6 +63,7 @@ const FixtureClient = struct {
             .value = self.allocator.dupe(u8, header.value) catch @panic("OOM"),
         };
         self.sent_headers = headers;
+        self.sent_body = self.allocator.dupe(u8, request.body orelse "") catch @panic("OOM");
     }
 };
 
@@ -229,7 +231,7 @@ test "stream ignores unknown blocks, deltas and events" {
     try testing.expectEqual(2, log.parts.items[5].finish.usage.output_tokens.total.?);
 }
 
-test "recorded streams with server tools and MCP blocks keep their text" {
+test "recorded streams keep their text and mark tools that Anthropic ran" {
     inline for (.{ "anthropic-mcp.1", "anthropic-web-search-tool.1", "anthropic-web-fetch-tool.1" }) |name| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
@@ -237,10 +239,19 @@ test "recorded streams with server tools and MCP blocks keep their text" {
         const chunks = @embedFile("__fixtures__/" ++ name ++ ".chunks.txt");
 
         var expected = std.ArrayList(u8).empty;
+        var expected_calls = std.ArrayList(u8).empty;
+        var in_server_tool = false;
         var lines = std.mem.tokenizeAny(u8, chunks, "\r\n");
         while (lines.next()) |line| {
             const event = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
+            if (event.object.get("content_block")) |block| {
+                in_server_tool = std.mem.eql(u8, block.object.get("type").?.string, "server_tool_use");
+                if (in_server_tool) try expected_calls.print(a, "\n{s} {s} ", .{ block.object.get("id").?.string, block.object.get("name").?.string });
+            }
             const delta = event.object.get("delta") orelse continue;
+            if (delta.object.get("partial_json")) |part| {
+                if (in_server_tool) try expected_calls.appendSlice(a, part.string);
+            }
             if (delta.object.get("text")) |part| try expected.appendSlice(a, part.string);
         }
 
@@ -252,13 +263,70 @@ test "recorded streams with server tools and MCP blocks keep their text" {
         try testing.expectEqual(null, log.failure);
         try testing.expectEqual(1, log.completed);
         var text = std.ArrayList(u8).empty;
+        var calls = std.ArrayList(u8).empty;
         for (log.parts.items) |part| switch (part) {
             .text_delta => |delta| try text.appendSlice(a, delta.delta),
-            .@"error", .tool_call, .tool_input_start, .tool_input_delta, .tool_input_end => return error.UnexpectedPart,
+            .tool_input_start => |start| try testing.expect(start.provider_executed),
+            .tool_call => |call| {
+                try testing.expect(call.provider_executed);
+                try calls.print(a, "\n{s} {s} {s}", .{ call.tool_call_id, call.tool_name, call.input });
+            },
+            .@"error" => return error.UnexpectedPart,
             else => {},
         };
         try testing.expect(text.items.len > 0);
         try testing.expectEqualStrings(expected.items, text.items);
+        // MCP calls are a different block kind, which is still skipped
+        try testing.expectEqual(!std.mem.startsWith(u8, name, "anthropic-mcp"), calls.items.len > 0);
+        try testing.expectEqualStrings(expected_calls.items, calls.items);
         try testing.expectEqual(.stop, log.parts.getLast().finish.finish_reason);
     }
+}
+
+test "Anthropic tools are reported and leave no tool choice behind" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools = [_]Tool{
+        .{ .provider = .{ .id = "anthropic.web_search_20250305", .name = "anthropic.web_search", .args = .init(a) } },
+        .{ .provider = .{ .id = "anthropic.bash_20250124", .name = "bash", .args = .init(a) } },
+    };
+    var client: FixtureClient = .{ .allocator = a, .body = "{}" };
+    var model = client.model(testing.allocator);
+    var result: ?GenerateResult = null;
+    model.asLanguageModel().doGenerate(.{ .prompt = &.{}, .tools = &tools, .tool_choice = .required }, a, saveResult, &result);
+
+    const warnings = result.?.success.warnings;
+    try testing.expectEqual(tools.len, warnings.len);
+    try testing.expectEqualStrings("Anthropic tool 'anthropic.web_search' was not sent, since this provider does not support it", warnings[0].other.message);
+    try testing.expectEqualStrings("Anthropic tool 'bash' was not sent, since this provider does not support it", warnings[1].other.message);
+    const sent = try std.json.parseFromSliceLeaky(std.json.Value, a, client.sent_body, .{});
+    try testing.expect(!sent.object.contains("tools"));
+    try testing.expect(!sent.object.contains("tool_choice"));
+}
+
+test "a call that Anthropic ran is not sent back as a client tool call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var client: FixtureClient = .{ .allocator = a, .body = "{}" };
+    var model = client.model(testing.allocator);
+    var result: ?GenerateResult = null;
+    model.asLanguageModel().doGenerate(.{ .prompt = &.{
+        .{ .role = .assistant, .content = .{ .assistant = &.{
+            .{ .tool_call = .{ .tool_call_id = "srvtoolu_1", .tool_name = "web_search", .input = .{ .object = .init(a) }, .provider_executed = true } },
+        } } },
+        .{ .role = .assistant, .content = .{ .assistant = &.{
+            .{ .tool_call = .{ .tool_call_id = "srvtoolu_2", .tool_name = "web_search", .input = .{ .object = .init(a) }, .provider_executed = true } },
+            .{ .tool_call = .{ .tool_call_id = "toolu_1", .tool_name = "lookup", .input = .{ .object = .init(a) } } },
+        } } },
+    } }, a, saveResult, &result);
+
+    try testing.expectEqual(2, result.?.success.warnings.len);
+    const sent = try std.json.parseFromSliceLeaky(std.json.Value, a, client.sent_body, .{});
+    const messages = sent.object.get("messages").?.array.items;
+    try testing.expectEqual(1, messages.len);
+    const content = messages[0].object.get("content").?.array.items;
+    try testing.expectEqual(1, content.len);
+    try testing.expectEqualStrings("toolu_1", content[0].object.get("id").?.string);
 }
