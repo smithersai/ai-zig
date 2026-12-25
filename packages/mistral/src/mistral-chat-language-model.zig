@@ -47,104 +47,94 @@ pub const MistralChatLanguageModel = struct {
         callback: *const fn (?*anyopaque, lm.LanguageModelV3.GenerateResult) void,
         callback_context: ?*anyopaque,
     ) void {
-        // Use arena for request processing
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        // Build the request body
-        const request = self.buildRequest(request_allocator, call_options) catch |err| {
+        const success = self.doGenerateInternal(arena.allocator(), result_allocator, call_options) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
-
-        // Build URL
-        const url = config_mod.buildChatCompletionsUrl(
-            request_allocator,
-            self.config.base_url,
-        ) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        // Get headers
-        const response_body = self.config.postJson(request_allocator, url, request.body, call_options.headers, call_options.error_diagnostic) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        // Parse response JSON
-        const parsed = std.json.parseFromSlice(std.json.Value, request_allocator, response_body, .{}) catch {
-            callback(callback_context, .{ .failure = error.InvalidResponse });
-            return;
-        };
-        const root = parsed.value;
-
-        // Extract content from choices[0].message.content
-        var content_list = std.ArrayList(lm.LanguageModelV3Content).empty;
-        if (root.object.get("choices")) |choices_val| {
-            if (choices_val.array.items.len > 0) {
-                const choice = choices_val.array.items[0];
-                if (choice.object.get("message")) |message| {
-                    if (message.object.get("content")) |content_val| {
-                        if (content_val == .string) {
-                            content_list.append(result_allocator, .{ .text = .{ .text = content_val.string } }) catch {};
-                        }
-                    }
-                }
-            }
-        }
-
-        // Extract usage
-        var input_tokens: u64 = 0;
-        var output_tokens: u64 = 0;
-        if (root.object.get("usage")) |usage_val| {
-            if (usage_val.object.get("prompt_tokens")) |pt| {
-                if (pt == .integer) input_tokens = @intCast(pt.integer);
-            }
-            if (usage_val.object.get("completion_tokens")) |ct| {
-                if (ct == .integer) output_tokens = @intCast(ct.integer);
-            }
-        }
-
-        // Extract finish reason
-        var finish_reason: lm.LanguageModelV3FinishReason = .stop;
-        if (root.object.get("choices")) |choices_val| {
-            if (choices_val.array.items.len > 0) {
-                const choice = choices_val.array.items[0];
-                if (choice.object.get("finish_reason")) |fr| {
-                    if (fr == .string) {
-                        finish_reason = map_finish.mapMistralFinishReason(fr.string);
-                    }
-                }
-            }
-        }
-
-        callback(callback_context, .{ .success = .{
-            .content = content_list.toOwnedSlice(result_allocator) catch &[_]lm.LanguageModelV3Content{},
-            .finish_reason = finish_reason,
-            .usage = lm.LanguageModelV3Usage.initWithTotals(input_tokens, output_tokens),
-            .warnings = shared.SharedV3Warning.cloneSlice(result_allocator, request.warnings) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            },
-        } });
+        callback(callback_context, .{ .success = success });
     }
+
+    fn doGenerateInternal(
+        self: *const Self,
+        request_allocator: std.mem.Allocator,
+        result_allocator: std.mem.Allocator,
+        call_options: lm.LanguageModelV3CallOptions,
+    ) !lm.LanguageModelV3.GenerateSuccess {
+        const request = try self.buildRequest(request_allocator, call_options);
+        const url = try config_mod.buildChatCompletionsUrl(request_allocator, self.config.base_url);
+        const response_body = try self.config.postJson(request_allocator, url, request.body, call_options.headers, call_options.error_diagnostic);
+        const response = std.json.parseFromSliceLeaky(ChatResponse, request_allocator, response_body, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return error.InvalidResponse;
+        };
+
+        // The response lives in the request arena, so the result needs its own copies
+        var content = std.ArrayList(lm.LanguageModelV3Content).empty;
+        var finish_reason: lm.LanguageModelV3FinishReason = .stop;
+        if (response.choices.len > 0) {
+            const choice = response.choices[0];
+            if (choice.message.content) |value| {
+                if (value == .string and value.string.len > 0) {
+                    try content.append(result_allocator, .{ .text = .{ .text = try result_allocator.dupe(u8, value.string) } });
+                }
+            }
+            for (choice.message.tool_calls orelse &.{}) |call| {
+                try content.append(result_allocator, .{ .tool_call = try call.copy(result_allocator) });
+            }
+            if (choice.finish_reason) |reason| finish_reason = map_finish.mapMistralFinishReason(reason);
+        }
+
+        const usage = response.usage orelse Usage{};
+        return .{
+            .content = try content.toOwnedSlice(result_allocator),
+            .finish_reason = finish_reason,
+            .usage = lm.LanguageModelV3Usage.initWithTotals(usage.prompt_tokens, usage.completion_tokens),
+            .warnings = try shared.SharedV3Warning.cloneSlice(result_allocator, request.warnings),
+        };
+    }
+
+    const Usage = struct { prompt_tokens: u64 = 0, completion_tokens: u64 = 0 };
+
+    /// The message of a response, or the part of it in one stream chunk
+    const Message = struct { content: ?std.json.Value = null, tool_calls: ?[]const ToolCall = null };
+
+    /// Each tool call arrives complete, also in a stream
+    const ToolCall = struct {
+        id: ?[]const u8 = null,
+        /// Arguments are either a JSON string or an object
+        function: struct { name: []const u8, arguments: std.json.Value = .{ .string = "{}" } },
+
+        /// Copy the call into `allocator`, with a generated ID if it has none
+        fn copy(self: ToolCall, allocator: std.mem.Allocator) !lm.LanguageModelV3ToolCall {
+            return .{
+                .tool_call_id = if (self.id) |id| try allocator.dupe(u8, id) else try provider_utils.generateId(allocator),
+                .tool_name = try allocator.dupe(u8, self.function.name),
+                .input = switch (self.function.arguments) {
+                    .string => |text| try allocator.dupe(u8, text),
+                    else => |value| try std.json.Stringify.valueAlloc(allocator, value, .{}),
+                },
+            };
+        }
+    };
+
+    /// Non-streaming response
+    const ChatResponse = struct {
+        choices: []const Choice = &.{},
+        usage: ?Usage = null,
+
+        const Choice = struct { message: Message = .{}, finish_reason: ?[]const u8 = null };
+    };
 
     /// Stream state for SSE parsing (OpenAI-compatible format)
     const StreamChunk = struct {
         choices: []const Choice = &.{},
-        usage: ?struct { prompt_tokens: u64 = 0, completion_tokens: u64 = 0 } = null,
+        usage: ?Usage = null,
 
-        const Choice = struct {
-            delta: struct { content: ?std.json.Value = null, tool_calls: ?[]const ToolCall = null } = .{},
-            finish_reason: ?[]const u8 = null,
-        };
-        const ToolCall = struct {
-            id: ?[]const u8 = null,
-            /// Arguments are either a JSON string or an object
-            function: struct { name: []const u8, arguments: std.json.Value = .{ .string = "{}" } },
-        };
+        const Choice = struct { delta: Message = .{}, finish_reason: ?[]const u8 = null };
     };
 
     const StreamState = struct {
@@ -209,13 +199,9 @@ pub const MistralChatLanguageModel = struct {
             if (choice.delta.content) |content| {
                 if (content == .string) self.emitText(content.string);
             }
-            // Each tool call arrives complete in one chunk
             for (choice.delta.tool_calls orelse &.{}) |call| {
-                const input = switch (call.function.arguments) {
-                    .string => |text| text,
-                    else => |value| try std.json.Stringify.valueAlloc(self.result_allocator, value, .{}),
-                };
-                self.emitToolCall(call.id orelse try provider_utils.generateId(self.result_allocator), call.function.name, input);
+                const tool_call = try call.copy(self.result_allocator);
+                self.emitToolCall(tool_call.tool_call_id, tool_call.tool_name, tool_call.input);
             }
             if (choice.finish_reason) |reason| self.finish_reason = map_finish.mapMistralFinishReason(reason);
         }
@@ -543,4 +529,70 @@ test "a tool that is not sent is reported" {
         try std.testing.expect(!body.object.contains("tools"));
         try std.testing.expect(!body.object.contains("tool_choice"));
     }
+}
+
+/// Keeps the outcome of one `doGenerate` call
+const GenerateLog = struct {
+    result: ?lm.LanguageModelV3.GenerateResult = null,
+
+    fn onResult(ctx: ?*anyopaque, result: lm.LanguageModelV3.GenerateResult) void {
+        const self: *GenerateLog = @ptrCast(@alignCast(ctx.?));
+        self.result = result;
+    }
+};
+
+/// Generate from a mocked response body, then wipe the memory the request used
+fn generateFrom(arena: std.mem.Allocator, body: []const u8) !lm.LanguageModelV3.GenerateResult {
+    var mock = provider_utils.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.setResponse(.{ .body = body });
+    // The storage stays mapped, so a result that still points into it reads zeros.
+    const storage = try arena.alloc(u8, 256 * 1024);
+    var requests = std.heap.FixedBufferAllocator.init(storage);
+    var model = MistralChatLanguageModel.init(requests.allocator(), "mistral-large-latest", .{ .base_url = "https://fixture.invalid/v1", .http_client = mock.asInterface() });
+    const prompt = [_]lm.LanguageModelV3Message{try lm.userTextMessage(arena, "Weather?")};
+    var log = GenerateLog{};
+    model.asLanguageModel().doGenerate(.{ .prompt = &prompt }, arena, GenerateLog.onResult, &log);
+    @memset(storage, 0);
+    return log.result orelse error.NoResult;
+}
+
+test "generated text outlives the request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try generateFrom(arena.allocator(),
+        \\{"id":"1","choices":[{"index":0,"message":{"role":"assistant","content":"Hello","tool_calls":null},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+    );
+    try std.testing.expectEqual(1, result.success.content.len);
+    try std.testing.expectEqualStrings("Hello", result.success.content[0].text.text);
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.stop, result.success.finish_reason);
+    try std.testing.expectEqual(3, result.success.usage.input_tokens.total.?);
+    try std.testing.expectEqual(2, result.success.usage.output_tokens.total.?);
+}
+
+test "generated tool calls are returned" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try generateFrom(arena.allocator(),
+        \\{"id":"1","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[
+        \\{"id":"call-1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Oslo\"}"}},
+        \\{"function":{"name":"time","arguments":{"zone":"CET"}}}
+        \\]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+    );
+    const content = result.success.content;
+    try std.testing.expectEqual(lm.LanguageModelV3FinishReason.tool_calls, result.success.finish_reason);
+    try std.testing.expectEqual(2, content.len);
+    try std.testing.expectEqualStrings("call-1", content[0].tool_call.tool_call_id);
+    try std.testing.expectEqualStrings("weather", content[0].tool_call.tool_name);
+    try std.testing.expectEqualStrings("{\"city\":\"Oslo\"}", content[0].tool_call.input);
+    try std.testing.expect(content[1].tool_call.tool_call_id.len > 0);
+    try std.testing.expectEqualStrings("time", content[1].tool_call.tool_name);
+    try std.testing.expectEqualStrings("{\"zone\":\"CET\"}", content[1].tool_call.input);
+}
+
+test "a generated response of the wrong shape fails" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try generateFrom(arena.allocator(), "[]");
+    try std.testing.expectEqual(error.InvalidResponse, result.failure);
 }

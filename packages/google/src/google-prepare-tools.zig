@@ -271,7 +271,7 @@ pub fn prepareTools(
             .tool => |t| .{
                 .function_calling_config = .{
                     .mode = .any,
-                    .allowed_function_names = &[_][]const u8{t.tool_name},
+                    .allowed_function_names = try allocator.dupe([]const u8, &.{t.tool_name}),
                 },
             },
         };
@@ -295,6 +295,11 @@ pub fn freePrepareToolsResult(allocator: std.mem.Allocator, result: *PrepareTool
     }
     if (result.provider_tools) |tools| {
         allocator.free(tools);
+    }
+    if (result.tool_config) |tool_config| {
+        if (tool_config.function_calling_config) |config| {
+            if (config.allowed_function_names) |names| allocator.free(names);
+        }
     }
     allocator.free(result.tool_warnings);
 }
@@ -332,4 +337,30 @@ test "prepareTools with function tool" {
     try std.testing.expect(result.function_declarations != null);
     try std.testing.expectEqual(@as(usize, 1), result.function_declarations.?.len);
     try std.testing.expectEqualStrings("search", result.function_declarations.?[0].name);
+}
+
+/// Reuse the stack that an earlier call left behind
+noinline fn overwriteStack() void {
+    var frame: [16 * 1024]u8 = undefined;
+    @memset(&frame, 0xaa);
+    std.mem.doNotOptimizeAway(&frame);
+}
+
+test "prepareTools keeps the name of a forced tool" {
+    const allocator = std.testing.allocator;
+    const tools = [_]lm.LanguageModelV3CallOptions.Tool{
+        .{ .function = .{ .name = "search", .input_schema = .{ .object = json_value.JsonObject.init(allocator) } } },
+    };
+
+    var result = try prepareTools(allocator, &tools, .{ .tool = .{ .tool_name = "search" } }, "gemini-2.0-flash");
+    defer freePrepareToolsResult(allocator, &result);
+    overwriteStack();
+
+    const config = result.tool_config.?.function_calling_config.?;
+    try std.testing.expectEqual(ToolConfig.FunctionCallingConfig.Mode.any, config.mode);
+    const names = config.allowed_function_names.?;
+    try std.testing.expectEqual(1, names.len);
+    // Check the length first, because printing a dangling name can crash
+    try std.testing.expectEqual("search".len, names[0].len);
+    try std.testing.expectEqualStrings("search", names[0]);
 }

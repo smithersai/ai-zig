@@ -652,3 +652,31 @@ test "tools that are not sent are reported" {
         try std.testing.expect(sent[0].object.contains("googleSearch"));
     }
 }
+
+test "a forced tool is named in the request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mock = provider_utils.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.setResponse(.{ .body = "{\"candidates\":[]}" });
+    const tools = [_]lm.LanguageModelV3CallOptions.Tool{
+        .{ .function = .{ .name = "weather", .input_schema = .{ .object = .init(a) } } },
+    };
+    const prompt = [_]lm.LanguageModelV3Message{try lm.userTextMessage(a, "Weather?")};
+    var model = GoogleGenerativeAILanguageModel.init(std.testing.allocator, "gemini-2.5-flash", .{ .http_client = mock.asInterface() });
+    var log = WarningLog{};
+    model.asLanguageModel().doGenerate(.{
+        .prompt = &prompt,
+        .tools = &tools,
+        .tool_choice = .{ .tool = .{ .tool_name = "weather" } },
+    }, a, WarningLog.onResult, &log);
+
+    try std.testing.expectEqual(null, log.failure);
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, a, mock.lastRequest().?.body.?, .{});
+    const config = body.object.get("toolConfig").?.object.get("functionCallingConfig").?.object;
+    try std.testing.expectEqualStrings("ANY", config.get("mode").?.string);
+    const names = config.get("allowedFunctionNames").?.array.items;
+    try std.testing.expectEqual(1, names.len);
+    try std.testing.expectEqualStrings("weather", names[0].string);
+}
