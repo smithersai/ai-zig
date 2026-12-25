@@ -525,7 +525,7 @@ const StreamState = struct {
         const function = delta.function orelse return;
         const arguments = function.arguments orelse return;
         if (arguments.len == 0) return;
-        try tool_call.arguments.appendSlice(self.request_allocator, arguments);
+        try tool_call.arguments.appendSlice(self.result_allocator, arguments);
         self.emit(.{ .tool_input_delta = .{ .id = tool_call.id, .delta = arguments } });
     }
 

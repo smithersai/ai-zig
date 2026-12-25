@@ -68,86 +68,8 @@ pub const MistralChatLanguageModel = struct {
         };
 
         // Get headers
-        var headers = std.StringHashMap([]const u8).init(request_allocator);
-        if (self.config.headers_fn) |headers_fn| {
-            headers = headers_fn(&self.config, request_allocator) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            };
-        }
-
-        // Serialize request body
-        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
-        std.json.Stringify.value(request_body, .{}, &body_buffer.writer) catch |err| {
+        const response_body = self.config.postJson(request_allocator, url, request_body, call_options.headers, call_options.error_diagnostic) catch |err| {
             callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        // Get HTTP client
-        const http_client = self.config.http_client orelse {
-            // No HTTP client - return placeholder for testing
-            callback(callback_context, .{ .success = .{
-                .content = &[_]lm.LanguageModelV3Content{},
-                .finish_reason = .stop,
-                .usage = lm.LanguageModelV3Usage.initWithTotals(0, 0),
-            } });
-            return;
-        };
-
-        // Convert headers to slice
-        headers.put("Content-Type", "application/json") catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-        var header_list = std.ArrayList(provider_utils.HttpClient.Header).empty;
-        var header_iter = headers.iterator();
-        while (header_iter.next()) |entry| {
-            header_list.append(request_allocator, .{
-                .name = entry.key_ptr.*,
-                .value = entry.value_ptr.*,
-            }) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            };
-        }
-
-        // Synchronous HTTP response capture
-        const ResponseCtx = struct {
-            response_body: ?[]const u8 = null,
-            response_error: ?provider_utils.HttpClient.HttpError = null,
-        };
-        var response_ctx = ResponseCtx{};
-
-        http_client.request(
-            .{
-                .method = .POST,
-                .url = url,
-                .headers = header_list.items,
-                .body = body_buffer.written(),
-            },
-            request_allocator,
-            struct {
-                fn onResponse(ctx: ?*anyopaque, response: provider_utils.HttpClient.Response) void {
-                    const rctx: *ResponseCtx = @ptrCast(@alignCast(ctx.?));
-                    rctx.response_body = response.body;
-                }
-            }.onResponse,
-            struct {
-                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpClient.HttpError) void {
-                    const rctx: *ResponseCtx = @ptrCast(@alignCast(ctx.?));
-                    rctx.response_error = err;
-                }
-            }.onError,
-            &response_ctx,
-        );
-
-        if (response_ctx.response_error != null) {
-            callback(callback_context, .{ .failure = error.HttpRequestFailed });
-            return;
-        }
-
-        const response_body = response_ctx.response_body orelse {
-            callback(callback_context, .{ .failure = error.NoResponse });
             return;
         };
 
@@ -206,241 +128,129 @@ pub const MistralChatLanguageModel = struct {
     }
 
     /// Stream state for SSE parsing (OpenAI-compatible format)
+    const StreamChunk = struct {
+        choices: []const Choice = &.{},
+        usage: ?struct { prompt_tokens: u64 = 0, completion_tokens: u64 = 0 } = null,
+
+        const Choice = struct {
+            delta: struct { content: ?std.json.Value = null, tool_calls: ?[]const ToolCall = null } = .{},
+            finish_reason: ?[]const u8 = null,
+        };
+        const ToolCall = struct {
+            id: ?[]const u8 = null,
+            /// Arguments are either a JSON string or an object
+            function: struct { name: []const u8, arguments: std.json.Value = .{ .string = "{}" } },
+        };
+    };
+
     const StreamState = struct {
         callbacks: lm.LanguageModelV3.StreamCallbacks,
+        /// Allocates what the emitted parts refer to
         result_allocator: std.mem.Allocator,
-        request_allocator: std.mem.Allocator,
         is_text_active: bool = false,
         finish_reason: lm.LanguageModelV3FinishReason = .unknown,
         usage: lm.LanguageModelV3Usage = lm.LanguageModelV3Usage.init(),
-        partial_line: std.ArrayList(u8),
+        failure: ?anyerror = null,
 
-        fn init(
-            callbacks: lm.LanguageModelV3.StreamCallbacks,
-            result_allocator: std.mem.Allocator,
-            request_allocator: std.mem.Allocator,
-        ) StreamState {
-            return .{
-                .callbacks = callbacks,
-                .result_allocator = result_allocator,
-                .request_allocator = request_allocator,
-                .partial_line = std.ArrayList(u8).empty,
+        fn onEvent(ctx: ?*anyopaque, event: provider_utils.EventSourceParser.Event) void {
+            const self: *StreamState = @ptrCast(@alignCast(ctx.?));
+            if (self.failure != null) return;
+            self.processData(event.data) catch |err| {
+                self.failure = err;
             };
         }
 
-        fn processChunk(self: *StreamState, chunk: []const u8) void {
-            self.partial_line.appendSlice(self.request_allocator, chunk) catch return;
-
-            while (std.mem.indexOf(u8, self.partial_line.items, "\n")) |newline_pos| {
-                const line = self.partial_line.items[0..newline_pos];
-                self.processLine(line);
-
-                const remaining = self.partial_line.items[newline_pos + 1 ..];
-                std.mem.copyForwards(u8, self.partial_line.items[0..remaining.len], remaining);
-                self.partial_line.shrinkRetainingCapacity(remaining.len);
-            }
+        fn emit(self: *StreamState, part: lm.LanguageModelV3StreamPart) void {
+            self.callbacks.on_part(self.callbacks.ctx, part);
         }
 
-        fn processLine(self: *StreamState, line: []const u8) void {
-            const trimmed = std.mem.trim(u8, line, " \r\n");
-            if (trimmed.len == 0) return;
-
-            if (std.mem.startsWith(u8, trimmed, "data: ")) {
-                const json_data = trimmed[6..];
-
-                // Skip [DONE] marker
-                if (std.mem.eql(u8, json_data, "[DONE]")) return;
-
-                // Parse JSON
-                const parsed = std.json.parseFromSlice(
-                    std.json.Value,
-                    self.request_allocator,
-                    json_data,
-                    .{},
-                ) catch return;
-                const root = parsed.value;
-
-                // Extract delta content from choices[0].delta
-                if (root.object.get("choices")) |choices_val| {
-                    if (choices_val.array.items.len > 0) {
-                        const choice = choices_val.array.items[0];
-
-                        if (choice.object.get("delta")) |delta| {
-                            if (delta.object.get("content")) |content_val| {
-                                if (content_val == .string and content_val.string.len > 0) {
-                                    if (!self.is_text_active) {
-                                        self.callbacks.on_part(self.callbacks.ctx, .{
-                                            .text_start = .{ .id = "text-0" },
-                                        });
-                                        self.is_text_active = true;
-                                    }
-                                    const text_copy = self.result_allocator.dupe(u8, content_val.string) catch return;
-                                    self.callbacks.on_part(self.callbacks.ctx, .{
-                                        .text_delta = .{ .id = "text-0", .delta = text_copy },
-                                    });
-                                }
-                            }
-                        }
-
-                        if (choice.object.get("finish_reason")) |fr| {
-                            if (fr == .string) {
-                                self.finish_reason = map_finish.mapMistralFinishReason(fr.string);
-                            }
-                        }
-                    }
-                }
-
-                // Extract usage
-                if (root.object.get("usage")) |usage_val| {
-                    if (usage_val.object.get("prompt_tokens")) |pt| {
-                        if (pt == .integer) self.usage.input_tokens.total = @intCast(pt.integer);
-                    }
-                    if (usage_val.object.get("completion_tokens")) |ct| {
-                        if (ct == .integer) self.usage.output_tokens.total = @intCast(ct.integer);
-                    }
-                }
+        fn emitText(self: *StreamState, text: []const u8) void {
+            if (text.len == 0) return;
+            if (!self.is_text_active) {
+                self.is_text_active = true;
+                self.emit(.{ .text_start = .{ .id = "text-0" } });
             }
+            self.emit(.{ .text_delta = .{ .id = "text-0", .delta = text } });
+        }
+
+        fn emitToolCall(self: *StreamState, id: []const u8, name: []const u8, input: []const u8) void {
+            self.emit(.{ .tool_input_start = .{ .id = id, .tool_name = name } });
+            self.emit(.{ .tool_input_delta = .{ .id = id, .delta = input } });
+            self.emit(.{ .tool_input_end = .{ .id = id } });
+            self.emit(.{ .tool_call = .{ .tool_call_id = id, .tool_name = name, .input = input } });
         }
 
         fn finish(self: *StreamState) void {
-            if (self.is_text_active) {
-                self.callbacks.on_part(self.callbacks.ctx, .{ .text_end = .{ .id = "text-0" } });
-            }
-
-            self.callbacks.on_part(self.callbacks.ctx, .{
-                .finish = .{
-                    .finish_reason = self.finish_reason,
-                    .usage = self.usage,
-                },
-            });
-
+            if (self.is_text_active) self.emit(.{ .text_end = .{ .id = "text-0" } });
+            self.emit(.{ .finish = .{ .finish_reason = self.finish_reason, .usage = self.usage } });
             self.callbacks.on_complete(self.callbacks.ctx, null);
+        }
+
+        fn processData(self: *StreamState, data: []const u8) !void {
+            const chunk = std.json.parseFromSliceLeaky(StreamChunk, self.result_allocator, data, .{
+                .ignore_unknown_fields = true,
+                .allocate = .alloc_always,
+            }) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                self.emit(.{ .@"error" = .{ .err = err, .message = "Failed to parse SSE chunk JSON" } });
+                return;
+            };
+
+            if (chunk.usage) |usage| {
+                self.usage.input_tokens.total = usage.prompt_tokens;
+                self.usage.output_tokens.total = usage.completion_tokens;
+            }
+            if (chunk.choices.len == 0) return;
+            const choice = chunk.choices[0];
+            if (choice.delta.content) |content| {
+                if (content == .string) self.emitText(content.string);
+            }
+            // Each tool call arrives complete in one chunk
+            for (choice.delta.tool_calls orelse &.{}) |call| {
+                const input = switch (call.function.arguments) {
+                    .string => |text| text,
+                    else => |value| try std.json.Stringify.valueAlloc(self.result_allocator, value, .{}),
+                };
+                self.emitToolCall(call.id orelse try provider_utils.generateId(self.result_allocator), call.function.name, input);
+            }
+            if (choice.finish_reason) |reason| self.finish_reason = map_finish.mapMistralFinishReason(reason);
         }
     };
 
-    /// Stream content
+    /// Stream a response
     pub fn doStream(
         self: *const Self,
         call_options: lm.LanguageModelV3CallOptions,
         result_allocator: std.mem.Allocator,
         callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) void {
-        // Use arena for request processing
         var arena = std.heap.ArenaAllocator.init(self.allocator);
-        const request_allocator = arena.allocator();
-
-        // Build the request body with streaming enabled
-        var request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
+        defer arena.deinit();
+        self.doStreamInternal(arena.allocator(), result_allocator, call_options, callbacks) catch |err| {
             callbacks.on_error(callbacks.ctx, err);
-            arena.deinit();
-            return;
         };
+    }
 
-        // Add stream flag
-        if (request_body == .object) {
-            request_body.object.put("stream", .{ .bool = true }) catch |err| {
-                callbacks.on_error(callbacks.ctx, err);
-                arena.deinit();
-                return;
-            };
-        }
-
-        // Build URL
-        const url = config_mod.buildChatCompletionsUrl(
-            request_allocator,
-            self.config.base_url,
-        ) catch |err| {
-            callbacks.on_error(callbacks.ctx, err);
-            arena.deinit();
-            return;
-        };
-
-        // Get headers
-        var headers = std.StringHashMap([]const u8).init(request_allocator);
-        if (self.config.headers_fn) |headers_fn| {
-            headers = headers_fn(&self.config, request_allocator) catch |err| {
-                callbacks.on_error(callbacks.ctx, err);
-                arena.deinit();
-                return;
-            };
-        }
-
-        headers.put("Content-Type", "application/json") catch |err| {
-            callbacks.on_error(callbacks.ctx, err);
-            arena.deinit();
-            return;
-        };
-
-        // Serialize request body
-        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
-        std.json.Stringify.value(request_body, .{}, &body_buffer.writer) catch |err| {
-            callbacks.on_error(callbacks.ctx, err);
-            arena.deinit();
-            return;
-        };
-
-        // Get HTTP client
-        const http_client = self.config.http_client orelse {
-            // No HTTP client - emit empty completion
-            callbacks.on_part(callbacks.ctx, .{
-                .finish = .{
-                    .finish_reason = .stop,
-                    .usage = lm.LanguageModelV3Usage.init(),
-                },
-            });
-            callbacks.on_complete(callbacks.ctx, null);
-            arena.deinit();
-            return;
-        };
-
-        // Convert headers to slice
-        var header_list = std.ArrayList(provider_utils.HttpClient.Header).empty;
-        var header_iter = headers.iterator();
-        while (header_iter.next()) |entry| {
-            header_list.append(request_allocator, .{
-                .name = entry.key_ptr.*,
-                .value = entry.value_ptr.*,
-            }) catch |err| {
-                callbacks.on_error(callbacks.ctx, err);
-                arena.deinit();
-                return;
-            };
-        }
-
-        // Create stream state
-        var stream_state = StreamState.init(callbacks, result_allocator, request_allocator);
-
-        // Make streaming HTTP request
-        http_client.requestStreaming(
-            .{
-                .method = .POST,
-                .url = url,
-                .headers = header_list.items,
-                .body = body_buffer.written(),
-            },
-            request_allocator,
-            .{
-                .on_chunk = struct {
-                    fn onChunk(ctx: ?*anyopaque, chunk: []const u8) void {
-                        const state: *StreamState = @ptrCast(@alignCast(ctx.?));
-                        state.processChunk(chunk);
-                    }
-                }.onChunk,
-                .on_complete = struct {
-                    fn onComplete(ctx: ?*anyopaque) void {
-                        const state: *StreamState = @ptrCast(@alignCast(ctx.?));
-                        state.finish();
-                    }
-                }.onComplete,
-                .on_error = struct {
-                    fn onError(ctx: ?*anyopaque, _: provider_utils.HttpClient.HttpError) void {
-                        const state: *StreamState = @ptrCast(@alignCast(ctx.?));
-                        state.callbacks.on_error(state.callbacks.ctx, error.HttpRequestFailed);
-                    }
-                }.onError,
-                .ctx = &stream_state,
-            },
-        );
+    fn doStreamInternal(
+        self: *const Self,
+        request_allocator: std.mem.Allocator,
+        result_allocator: std.mem.Allocator,
+        call_options: lm.LanguageModelV3CallOptions,
+        callbacks: lm.LanguageModelV3.StreamCallbacks,
+    ) !void {
+        const url = try config_mod.buildChatCompletionsUrl(request_allocator, self.config.base_url);
+        var body = try self.buildRequestBody(request_allocator, call_options);
+        try body.object.put(request_allocator, "stream", .{ .bool = true });
+        var state = StreamState{ .callbacks = callbacks, .result_allocator = result_allocator };
+        try provider_utils.postEventStream(self.config.http_client orelse return error.NoHttpClient, request_allocator, .{
+            .url = url,
+            .headers = try self.config.requestHeaders(request_allocator, call_options.headers),
+            .body = try std.json.Stringify.valueAlloc(request_allocator, body, .{}),
+            .provider = self.config.provider,
+            .diagnostic = call_options.error_diagnostic,
+        }, StreamState.onEvent, &state);
+        if (state.failure) |err| return err;
+        state.finish();
     }
 
     /// Build the request body for the chat completions API
@@ -492,7 +302,8 @@ pub const MistralChatLanguageModel = struct {
                                     try content.append(.{ .object = text_obj });
                                 },
                                 .file => |f| {
-                                    if (f.media_type) |mt| {
+                                    {
+                                        const mt = f.media_type;
                                         if (std.mem.startsWith(u8, mt, "image/")) {
                                             var image_obj = std.json.ObjectMap.empty;
                                             try image_obj.put(allocator, "type", .{ .string = "image_url" });
@@ -552,7 +363,7 @@ pub const MistralChatLanguageModel = struct {
 
                                 var func = std.json.ObjectMap.empty;
                                 try func.put(allocator, "name", .{ .string = tc.tool_name });
-                                try func.put(allocator, "arguments", .{ .string = tc.input });
+                                try func.put(allocator, "arguments", .{ .string = try std.json.Stringify.valueAlloc(allocator, tc.input, .{}) });
                                 try tool_call.put(allocator, "function", .{ .object = func });
 
                                 try tool_calls.append(.{ .object = tool_call });

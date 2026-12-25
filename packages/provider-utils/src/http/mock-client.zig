@@ -61,6 +61,14 @@ pub const MockHttpClient = struct {
         url: []const u8,
         headers: []const client_mod.HttpClient.Header,
         body: ?[]const u8,
+
+        /// Value of a header, matched without regard to case
+        pub fn header(self: RecordedRequest, name: []const u8) ?[]const u8 {
+            for (self.headers) |entry| {
+                if (std.ascii.eqlIgnoreCase(entry.name, name)) return entry.value;
+            }
+            return null;
+        }
     };
 
     /// Initialize a new mock HTTP client

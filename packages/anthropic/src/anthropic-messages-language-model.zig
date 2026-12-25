@@ -71,12 +71,21 @@ pub const AnthropicMessagesLanguageModel = struct {
         callback(context, .{ .success = result });
     }
 
-    fn doGenerateInternal(
+    const PreparedCall = struct {
+        http_client: provider_utils.HttpClient,
+        url: []const u8,
+        headers: std.StringHashMap([]const u8),
+        body: []const u8,
+        warnings: []const shared.SharedV3Warning,
+    };
+
+    /// Build the HTTP request for a call. Everything is allocated from the request arena.
+    fn prepareCall(
         self: *const Self,
         request_allocator: std.mem.Allocator,
-        result_allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
-    ) !GenerateResultOk {
+        stream: bool,
+    ) !PreparedCall {
         var all_warnings = std.ArrayList(shared.SharedV3Warning).empty;
         var all_betas = std.StringHashMap(void).init(request_allocator);
 
@@ -149,7 +158,7 @@ pub const AnthropicMessagesLanguageModel = struct {
             .stop_sequences = call_options.stop_sequences,
             .tools = tools_result.tools,
             .tool_choice = tools_result.tool_choice,
-            .stream = false,
+            .stream = stream,
         };
 
         // Build URL
@@ -157,6 +166,7 @@ pub const AnthropicMessagesLanguageModel = struct {
 
         // Get headers
         var headers = try self.config.getHeaders(request_allocator);
+        if (headers.get("anthropic-beta")) |configured| try all_betas.put(configured, {});
 
         // Add beta header if needed
         if (all_betas.count() > 0) {
@@ -173,142 +183,58 @@ pub const AnthropicMessagesLanguageModel = struct {
             try headers.put("anthropic-beta", try beta_list.toOwnedSlice(request_allocator));
         }
 
-        if (call_options.headers) |user_headers| {
-            var hiter = user_headers.iterator();
-            while (hiter.next()) |entry| {
-                try headers.put(entry.key_ptr.*, entry.value_ptr.*);
-            }
-        }
+        if (call_options.headers) |user_headers| try provider_utils.mergeHeaders(&headers, user_headers);
 
-        // Make HTTP request
-        const http_client = self.config.http_client orelse return error.NoHttpClient;
-
-        // Serialize request body
-        const body = try serializeRequest(request_allocator, request);
-
-        // Make the request
-        const HttpCallCtx = struct {
-            response: ?provider_utils.HttpResponse = null,
-            http_error: ?provider_utils.HttpError = null,
+        return .{
+            .http_client = self.config.http_client orelse return error.NoHttpClient,
+            .url = url,
+            .headers = headers,
+            .body = try serializeRequest(request_allocator, request),
+            .warnings = all_warnings.items,
         };
-        var call_ctx = HttpCallCtx{};
+    }
 
-        try http_client.post(
-            url,
-            headers,
-            body,
+    fn doGenerateInternal(
+        self: *const Self,
+        request_allocator: std.mem.Allocator,
+        result_allocator: std.mem.Allocator,
+        call_options: lm.LanguageModelV3CallOptions,
+    ) !GenerateResultOk {
+        const call = try self.prepareCall(request_allocator, call_options, false);
+        const response_body = try provider_utils.postForBody(
+            call.http_client,
+            call.url,
+            call.headers,
+            call.body,
             request_allocator,
-            struct {
-                fn onResponse(ctx: ?*anyopaque, resp: provider_utils.HttpResponse) void {
-                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
-                    c.response = resp;
-                }
-            }.onResponse,
-            struct {
-                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
-                    const c: *HttpCallCtx = @ptrCast(@alignCast(ctx.?));
-                    c.http_error = err;
-                }
-            }.onError,
-            @as(?*anyopaque, @ptrCast(&call_ctx)),
+            self.config.provider,
+            call_options.error_diagnostic,
         );
-
-        if (call_ctx.http_error) |http_err| {
-            if (call_options.error_diagnostic) |diag| {
-                diag.provider = self.config.provider;
-                diag.kind = .network;
-                diag.setMessage(http_err.message);
-                if (http_err.status_code) |code| {
-                    diag.status_code = code;
-                    diag.classifyStatus();
-                }
-            }
-            return error.ApiCallError;
-        }
-        const http_response = call_ctx.response orelse return error.NoResponse;
-        if (!http_response.isSuccess()) {
-            if (call_options.error_diagnostic) |diag| {
-                diag.provider = self.config.provider;
-                diag.populateFromResponse(http_response.status_code, http_response.body);
-            }
-            return error.ApiCallError;
-        }
-        const response_body = http_response.body;
-
-        // Parse response
-        const parsed = std.json.parseFromSlice(api.AnthropicMessagesResponse, request_allocator, response_body, .{}) catch {
-            return error.InvalidResponse;
+        const response = std.json.parseFromSliceLeaky(Message, result_allocator, response_body, parse_options) catch |err| {
+            return if (err == error.OutOfMemory) err else error.InvalidResponse;
         };
-        const response = parsed.value;
 
-        // Extract content
         var content = std.ArrayList(lm.LanguageModelV3Content).empty;
-
         for (response.content) |block| {
-            switch (block) {
-                .text => |text| {
-                    const text_copy = try result_allocator.dupe(u8, text.text);
-                    try content.append(result_allocator, .{
-                        .text = .{
-                            .text = text_copy,
-                        },
-                    });
-                },
-                .thinking => |thinking| {
-                    try content.append(result_allocator, .{
-                        .reasoning = .{
-                            .text = try result_allocator.dupe(u8, thinking.thinking),
-                        },
-                    });
-                },
-                .redacted_thinking => {
-                    try content.append(result_allocator, .{
-                        .reasoning = .{
-                            .text = "",
-                        },
-                    });
-                },
-                .tool_use => |tc| {
-                    try content.append(result_allocator, .{
-                        .tool_call = .{
-                            .tool_call_id = try result_allocator.dupe(u8, tc.id),
-                            .tool_name = try result_allocator.dupe(u8, tc.name),
-                            .input = try tc.input.clone(result_allocator),
-                        },
-                    });
-                },
-                .server_tool_use => |tc| {
-                    try content.append(result_allocator, .{
-                        .tool_call = .{
-                            .tool_call_id = try result_allocator.dupe(u8, tc.id),
-                            .tool_name = try result_allocator.dupe(u8, tc.name),
-                            .input = try tc.input.clone(result_allocator),
-                        },
-                    });
-                },
-                else => {},
+            switch (block.kind() orelse continue) {
+                .text => try content.append(result_allocator, .{ .text = .{ .text = block.text } }),
+                .thinking => try content.append(result_allocator, .{ .reasoning = .{ .text = block.thinking } }),
+                .redacted_thinking => try content.append(result_allocator, .{ .reasoning = .{ .text = "" } }),
+                .tool_use, .server_tool_use => try content.append(result_allocator, .{ .tool_call = .{
+                    .tool_call_id = block.id,
+                    .tool_name = block.name,
+                    .input = if (block.input == .null) "{}" else try std.json.Stringify.valueAlloc(result_allocator, block.input, .{}),
+                } }),
             }
-        }
-
-        // Convert usage
-        const usage = api.convertAnthropicMessagesUsage(response.usage);
-
-        // Get finish reason
-        const finish_reason = map_stop.mapAnthropicStopReason(response.stop_reason, false);
-
-        // Clone warnings to result allocator
-        var result_warnings = try result_allocator.alloc(shared.SharedV3Warning, all_warnings.items.len);
-        for (all_warnings.items, 0..) |w, i| {
-            result_warnings[i] = w;
         }
 
         return .{
             .content = try content.toOwnedSlice(result_allocator),
-            .finish_reason = finish_reason,
-            .usage = usage,
-            .warnings = result_warnings,
-            .response_id = if (response.id.len > 0) try result_allocator.dupe(u8, response.id) else null,
-            .model_id = if (response.model.len > 0) try result_allocator.dupe(u8, response.model) else null,
+            .finish_reason = map_stop.mapAnthropicStopReason(response.stop_reason, false),
+            .usage = if (response.usage) |usage| api.convertAnthropicMessagesUsage(usage) else lm.LanguageModelV3Usage.init(),
+            .warnings = try result_allocator.dupe(shared.SharedV3Warning, call.warnings),
+            .response_id = if (response.id.len > 0) response.id else null,
+            .model_id = if (response.model.len > 0) response.model else null,
         };
     }
 
@@ -336,119 +262,25 @@ pub const AnthropicMessagesLanguageModel = struct {
         call_options: lm.LanguageModelV3CallOptions,
         callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) !void {
-        var all_warnings = std.ArrayList(shared.SharedV3Warning).empty;
+        const call = try self.prepareCall(request_allocator, call_options, true);
+        callbacks.on_part(callbacks.ctx, .{ .stream_start = .{
+            .warnings = try result_allocator.dupe(shared.SharedV3Warning, call.warnings),
+        } });
 
-        // Check for unsupported features (same as doGenerate)
-        if (call_options.frequency_penalty != null) {
-            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("frequencyPenalty", null));
-        }
-        if (call_options.presence_penalty != null) {
-            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("presencePenalty", null));
-        }
-        if (call_options.seed != null) {
-            try all_warnings.append(request_allocator, shared.SharedV3Warning.unsupportedFeature("seed", null));
-        }
-
-        // Clamp temperature
-        var temperature = call_options.temperature;
-        if (temperature) |t| {
-            if (t > 1.0) temperature = 1.0;
-            if (t < 0.0) temperature = 0.0;
-        }
-
-        // Get model capabilities
-        const capabilities = options_mod.getModelCapabilities(self.model_id);
-        const max_tokens = call_options.max_output_tokens orelse capabilities.max_output_tokens;
-
-        // Convert messages
-        const convert_result = try convert.convertToAnthropicMessagesPrompt(request_allocator, .{
-            .prompt = call_options.prompt,
-            .send_reasoning = true,
-        });
-        try all_warnings.appendSlice(request_allocator, convert_result.warnings);
-
-        // Prepare tools
-        const tools_result = try prepare_tools.prepareTools(request_allocator, .{
-            .tools = call_options.tools,
-            .tool_choice = call_options.tool_choice,
-        });
-        try all_warnings.appendSlice(request_allocator, tools_result.tool_warnings);
-
-        // Emit stream start
-        const warnings_copy = try result_allocator.alloc(shared.SharedV3Warning, all_warnings.items.len);
-        for (all_warnings.items, 0..) |w, i| {
-            warnings_copy[i] = w;
-        }
-        callbacks.on_part(callbacks.ctx, .{ .stream_start = .{ .warnings = warnings_copy } });
-
-        // Build request body with streaming enabled
-        const request = api.AnthropicMessagesRequest{
-            .model = self.model_id,
-            .messages = convert_result.messages,
-            .max_tokens = max_tokens,
-            .system = convert_result.system,
-            .temperature = temperature,
-            .top_p = call_options.top_p,
-            .top_k = call_options.top_k,
-            .stop_sequences = call_options.stop_sequences,
-            .tools = tools_result.tools,
-            .tool_choice = tools_result.tool_choice,
-            .stream = true,
-        };
-
-        // Build URL
-        const url = try self.config.buildUrl(request_allocator, "/messages", self.model_id);
-
-        // Get headers
-        var headers = try self.config.getHeaders(request_allocator);
-        if (call_options.headers) |user_headers| {
-            var iter = user_headers.iterator();
-            while (iter.next()) |entry| {
-                try headers.put(entry.key_ptr.*, entry.value_ptr.*);
-            }
-        }
-
-        // Make HTTP request
-        const http_client = self.config.http_client orelse return error.NoHttpClient;
-
-        // Serialize request body
-        const body = try serializeRequest(request_allocator, request);
-
-        // Stream state
-        var stream_state = StreamState{
+        var state = StreamState{
             .callbacks = callbacks,
             .result_allocator = result_allocator,
             .content_blocks = std.AutoHashMap(u32, ContentBlockState).init(request_allocator),
-            .finish_reason = .unknown,
         };
-
-        // Make the streaming request
-        http_client.postStream(url, headers, body, request_allocator, struct {
-            fn onChunk(ctx: *anyopaque, chunk: []const u8) void {
-                const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.processChunk(chunk) catch |err| {
-                    state.callbacks.on_error(state.callbacks.ctx, err);
-                };
-            }
-            fn onComplete(ctx: *anyopaque) void {
-                const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.finish();
-            }
-            fn onError(ctx: *anyopaque, err: anyerror) void {
-                const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.callbacks.on_error(state.callbacks.ctx, err);
-            }
-        }.onChunk, struct {
-            fn onComplete(ctx: *anyopaque) void {
-                const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.finish();
-            }
-        }.onComplete, struct {
-            fn onError(ctx: *anyopaque, err: anyerror) void {
-                const state = @as(*StreamState, @ptrCast(@alignCast(ctx)));
-                state.callbacks.on_error(state.callbacks.ctx, err);
-            }
-        }.onError, &stream_state);
+        try provider_utils.postEventStream(call.http_client, request_allocator, .{
+            .url = call.url,
+            .headers = call.headers,
+            .body = call.body,
+            .provider = self.config.provider,
+            .diagnostic = call_options.error_diagnostic,
+        }, StreamState.onEvent, &state);
+        if (state.failure) |err| return err;
+        state.finish();
     }
 
     /// Convert to LanguageModelV3 interface
@@ -497,7 +329,19 @@ pub const AnthropicMessagesLanguageModel = struct {
         context: ?*anyopaque,
     ) void {
         const self: *Self = @ptrCast(@alignCast(impl));
-        self.doGenerate(options, allocator, callback, context);
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const result = self.doGenerateInternal(arena.allocator(), allocator, options) catch |err| {
+            callback(context, .{ .failure = err });
+            return;
+        };
+        callback(context, .{ .success = .{
+            .content = result.content,
+            .finish_reason = result.finish_reason,
+            .usage = result.usage,
+            .warnings = result.warnings,
+            .response = .{ .metadata = .{ .id = result.response_id, .model_id = result.model_id } },
+        } });
     }
 
     fn doStreamVtable(
@@ -526,221 +370,167 @@ pub const GenerateResultOk = struct {
     model_id: ?[]const u8 = null,
 };
 
-/// State for tracking content blocks during streaming
-const ContentBlockState = struct {
-    block_type: BlockType,
-    tool_call_id: ?[]const u8 = null,
-    tool_name: ?[]const u8 = null,
-    input: std.ArrayList(u8),
+const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
 
-    const BlockType = enum {
-        text,
-        thinking,
-        tool_use,
-    };
+const Usage = @FieldType(api.AnthropicMessagesResponse, "usage");
+
+const Message = struct {
+    id: []const u8 = "",
+    model: []const u8 = "",
+    content: []const ContentBlock = &.{},
+    stop_reason: ?[]const u8 = null,
+    usage: ?Usage = null,
+};
+
+/// The fields of every content block kind, told apart by `type`
+const ContentBlock = struct {
+    type: []const u8,
+    id: []const u8 = "",
+    name: []const u8 = "",
+    text: []const u8 = "",
+    thinking: []const u8 = "",
+    input: std.json.Value = .null,
+
+    const Kind = enum { text, thinking, redacted_thinking, tool_use, server_tool_use };
+
+    fn kind(self: ContentBlock) ?Kind {
+        return std.meta.stringToEnum(Kind, self.type);
+    }
+};
+
+const StreamEvent = struct {
+    type: []const u8,
+    index: u32 = 0,
+    message: ?Message = null,
+    content_block: ?ContentBlock = null,
+    delta: ?struct {
+        type: []const u8 = "",
+        text: []const u8 = "",
+        thinking: []const u8 = "",
+        partial_json: []const u8 = "",
+        stop_reason: ?[]const u8 = null,
+    } = null,
+    usage: ?struct { output_tokens: ?u64 = null } = null,
+    @"error": ?struct { message: []const u8 = "" } = null,
+};
+
+/// State for tracking a content block during streaming
+const ContentBlockState = struct {
+    id: []const u8,
+    kind: ContentBlock.Kind,
+    tool_name: []const u8 = "",
+    input: std.ArrayList(u8) = .empty,
 };
 
 /// State for stream processing
 const StreamState = struct {
     callbacks: lm.LanguageModelV3.StreamCallbacks,
+    /// Allocates what the emitted parts refer to
     result_allocator: std.mem.Allocator,
     content_blocks: std.AutoHashMap(u32, ContentBlockState),
-    finish_reason: lm.LanguageModelV3FinishReason,
-    usage: ?lm.LanguageModelV3Usage = null,
+    finish_reason: lm.LanguageModelV3FinishReason = .unknown,
+    usage: ?Usage = null,
+    failure: ?anyerror = null,
 
-    fn processChunk(self: *StreamState, chunk_data: []const u8) !void {
-        // Parse SSE chunk (event: type\ndata: {...})
-        var lines = std.mem.splitSequence(u8, chunk_data, "\n");
-        var event_type: ?[]const u8 = null;
+    fn onEvent(ctx: ?*anyopaque, event: provider_utils.EventSourceParser.Event) void {
+        const self: *StreamState = @ptrCast(@alignCast(ctx.?));
+        if (self.failure != null) return;
+        self.processEvent(event.data) catch |err| {
+            self.failure = err;
+        };
+    }
 
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "event: ")) {
-                event_type = line[7..];
-            } else if (std.mem.startsWith(u8, line, "data: ")) {
-                const json_data = line[6..];
+    fn emit(self: *StreamState, part: lm.LanguageModelV3StreamPart) void {
+        self.callbacks.on_part(self.callbacks.ctx, part);
+    }
 
-                const parsed = std.json.parseFromSlice(api.AnthropicMessagesChunk, self.result_allocator, json_data, .{}) catch |err| {
-                    // Report JSON parse error to caller but continue processing subsequent chunks
-                    self.callbacks.on_part(self.callbacks.ctx, .{
-                        .@"error" = .{ .err = err, .message = "Failed to parse SSE chunk JSON" },
-                    });
-                    continue;
-                };
-                const chunk = parsed.value;
-
-                try self.processAnthropicChunk(chunk, event_type);
-            }
+    fn processEvent(self: *StreamState, data: []const u8) !void {
+        const event = std.json.parseFromSliceLeaky(StreamEvent, self.result_allocator, data, parse_options) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            self.emit(.{ .@"error" = .{ .err = err, .message = "Failed to parse SSE chunk JSON" } });
+            return;
+        };
+        const Kind = enum { message_start, content_block_start, content_block_delta, content_block_stop, message_delta, @"error" };
+        switch (std.meta.stringToEnum(Kind, event.type) orelse return) {
+            .message_start => {
+                const message = event.message orelse return;
+                self.usage = message.usage;
+                self.emit(.{ .response_metadata = .{ .id = message.id, .model_id = message.model } });
+            },
+            .content_block_start => try self.startBlock(event.index, event.content_block orelse return),
+            .content_block_delta => {
+                const block = self.content_blocks.getPtr(event.index) orelse return;
+                const delta = event.delta orelse return;
+                if (std.mem.eql(u8, delta.type, "text_delta")) {
+                    self.emit(.{ .text_delta = .{ .id = block.id, .delta = delta.text } });
+                } else if (std.mem.eql(u8, delta.type, "thinking_delta")) {
+                    self.emit(.{ .reasoning_delta = .{ .id = block.id, .delta = delta.thinking } });
+                } else if (std.mem.eql(u8, delta.type, "input_json_delta") and block.kind == .tool_use) {
+                    try block.input.appendSlice(self.result_allocator, delta.partial_json);
+                    self.emit(.{ .tool_input_delta = .{ .id = block.id, .delta = delta.partial_json } });
+                }
+            },
+            .content_block_stop => {
+                const entry = self.content_blocks.fetchRemove(event.index) orelse return;
+                const block = entry.value;
+                switch (block.kind) {
+                    .text => self.emit(.{ .text_end = .{ .id = block.id } }),
+                    .thinking => self.emit(.{ .reasoning_end = .{ .id = block.id } }),
+                    .tool_use => {
+                        self.emit(.{ .tool_input_end = .{ .id = block.id } });
+                        self.emit(.{ .tool_call = .{
+                            .tool_call_id = block.id,
+                            .tool_name = block.tool_name,
+                            .input = if (block.input.items.len > 0) block.input.items else "{}",
+                        } });
+                    },
+                    .redacted_thinking, .server_tool_use => {},
+                }
+            },
+            .message_delta => {
+                if (event.delta) |delta| {
+                    if (delta.stop_reason) |reason| self.finish_reason = map_stop.mapAnthropicStopReason(reason, false);
+                }
+                // The count is cumulative
+                if (event.usage) |usage| {
+                    if (self.usage) |*total| {
+                        if (usage.output_tokens) |count| total.output_tokens = @intCast(count);
+                    }
+                }
+            },
+            .@"error" => {
+                self.finish_reason = .@"error";
+                self.emit(.{ .@"error" = .{ .err = error.ApiError, .message = if (event.@"error") |err| err.message else null } });
+            },
         }
     }
 
-    fn processAnthropicChunk(self: *StreamState, chunk: api.AnthropicMessagesChunk, event_type: ?[]const u8) !void {
-        const chunk_type = event_type orelse chunk.type;
-
-        if (std.mem.eql(u8, chunk_type, "message_start")) {
-            if (chunk.message) |msg| {
-                self.callbacks.on_part(self.callbacks.ctx, .{
-                    .response_metadata = .{
-                        .id = msg.id,
-                        .model_id = msg.model,
-                    },
-                });
-            }
-        } else if (std.mem.eql(u8, chunk_type, "content_block_start")) {
-            const index = chunk.index orelse return;
-
-            if (chunk.content_block) |block| {
-                switch (block) {
-                    .text => {
-                        try self.content_blocks.put(index, .{
-                            .block_type = .text,
-                            .input = std.ArrayList(u8).empty,
-                        });
-                        self.callbacks.on_part(self.callbacks.ctx, .{
-                            .text_start = .{ .id = try std.fmt.allocPrint(self.result_allocator, "{d}", .{index}) },
-                        });
-                    },
-                    .thinking => {
-                        try self.content_blocks.put(index, .{
-                            .block_type = .thinking,
-                            .input = std.ArrayList(u8).empty,
-                        });
-                        self.callbacks.on_part(self.callbacks.ctx, .{
-                            .reasoning_start = .{ .id = try std.fmt.allocPrint(self.result_allocator, "{d}", .{index}) },
-                        });
-                    },
-                    .tool_use => |tu| {
-                        try self.content_blocks.put(index, .{
-                            .block_type = .tool_use,
-                            .tool_call_id = tu.id,
-                            .tool_name = tu.name,
-                            .input = std.ArrayList(u8).empty,
-                        });
-                        self.callbacks.on_part(self.callbacks.ctx, .{
-                            .tool_input_start = .{
-                                .id = tu.id,
-                                .tool_name = tu.name,
-                            },
-                        });
-                    },
-                    else => {},
-                }
-            }
-        } else if (std.mem.eql(u8, chunk_type, "content_block_delta")) {
-            const index = chunk.index orelse return;
-
-            if (chunk.delta) |delta| {
-                switch (delta) {
-                    .text_delta => |td| {
-                        self.callbacks.on_part(self.callbacks.ctx, .{
-                            .text_delta = .{
-                                .id = try std.fmt.allocPrint(self.result_allocator, "{d}", .{index}),
-                                .delta = td.text,
-                            },
-                        });
-                    },
-                    .thinking_delta => |td| {
-                        self.callbacks.on_part(self.callbacks.ctx, .{
-                            .reasoning_delta = .{
-                                .id = try std.fmt.allocPrint(self.result_allocator, "{d}", .{index}),
-                                .delta = td.thinking,
-                            },
-                        });
-                    },
-                    .input_json_delta => |jd| {
-                        if (self.content_blocks.get(index)) |block| {
-                            if (block.block_type == .tool_use) {
-                                self.callbacks.on_part(self.callbacks.ctx, .{
-                                    .tool_input_delta = .{
-                                        .id = block.tool_call_id orelse "",
-                                        .delta = jd.partial_json,
-                                    },
-                                });
-                            }
-                        }
-                    },
-                    else => {},
-                }
-            }
-        } else if (std.mem.eql(u8, chunk_type, "content_block_stop")) {
-            const index = chunk.index orelse return;
-
-            if (self.content_blocks.get(index)) |block| {
-                const id = try std.fmt.allocPrint(self.result_allocator, "{d}", .{index});
-
-                switch (block.block_type) {
-                    .text => {
-                        self.callbacks.on_part(self.callbacks.ctx, .{ .text_end = .{ .id = id } });
-                    },
-                    .thinking => {
-                        self.callbacks.on_part(self.callbacks.ctx, .{ .reasoning_end = .{ .id = id } });
-                    },
-                    .tool_use => {
-                        self.callbacks.on_part(self.callbacks.ctx, .{
-                            .tool_input_end = .{ .id = block.tool_call_id orelse "" },
-                        });
-
-                        // Emit tool call
-                        self.callbacks.on_part(self.callbacks.ctx, .{
-                            .tool_call = .{
-                                .tool_call_id = block.tool_call_id orelse "",
-                                .tool_name = block.tool_name orelse "",
-                                .input = json_value.JsonValue.parse(self.result_allocator, block.input.items) catch .{ .object = json_value.JsonObject.init(self.result_allocator) },
-                            },
-                        });
-                    },
-                }
-
-                _ = self.content_blocks.remove(index);
-            }
-        } else if (std.mem.eql(u8, chunk_type, "message_delta")) {
-            if (chunk.delta) |delta| {
-                switch (delta) {
-                    .message_delta => |md| {
-                        self.finish_reason = map_stop.mapAnthropicStopReason(md.stop_reason, false);
-                    },
-                    else => {},
-                }
-            }
-
-            if (chunk.usage) |usage| {
-                self.usage = .{
-                    .input_tokens = .{},
-                    .output_tokens = .{ .total = usage.output_tokens },
-                };
-            }
-        } else if (std.mem.eql(u8, chunk_type, "message_stop")) {
-            // Message complete
-        } else if (std.mem.eql(u8, chunk_type, "error")) {
-            if (chunk.@"error") |err| {
-                self.finish_reason = .@"error";
-                self.callbacks.on_part(self.callbacks.ctx, .{
-                    .@"error" = .{
-                        .error_value = .{ .message = err.message },
-                    },
-                });
-            }
+    fn startBlock(self: *StreamState, index: u32, block: ContentBlock) !void {
+        const kind = block.kind() orelse return;
+        const id = if (kind == .tool_use) block.id else try std.fmt.allocPrint(self.result_allocator, "{d}", .{index});
+        try self.content_blocks.put(index, .{ .id = id, .kind = kind, .tool_name = block.name });
+        switch (kind) {
+            .text => self.emit(.{ .text_start = .{ .id = id } }),
+            .thinking => self.emit(.{ .reasoning_start = .{ .id = id } }),
+            .tool_use => self.emit(.{ .tool_input_start = .{ .id = id, .tool_name = block.name } }),
+            .redacted_thinking, .server_tool_use => {},
         }
     }
 
     fn finish(self: *StreamState) void {
-        // Emit finish
-        self.callbacks.on_part(self.callbacks.ctx, .{
-            .finish = .{
-                .finish_reason = self.finish_reason,
-                .usage = self.usage orelse lm.LanguageModelV3Usage.init(),
-            },
-        });
-
-        // Call complete callback
+        self.emit(.{ .finish = .{
+            .finish_reason = self.finish_reason,
+            .usage = if (self.usage) |usage| api.convertAnthropicMessagesUsage(usage) else lm.LanguageModelV3Usage.init(),
+        } });
         self.callbacks.on_complete(self.callbacks.ctx, null);
     }
 };
 
 /// Serialize request to JSON
 fn serializeRequest(allocator: std.mem.Allocator, request: api.AnthropicMessagesRequest) ![]const u8 {
-    var out: std.io.Writer.Allocating = .init(allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    try std.json.Stringify.value(request, .{}, &out.writer);
+    try std.json.Stringify.value(request, .{ .emit_null_optional_fields = false }, &out.writer);
     return out.toOwnedSlice();
 }
 

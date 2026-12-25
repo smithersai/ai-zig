@@ -509,3 +509,9 @@ test "CerebrasProvider languageModel passes correct provider name" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "requests use the configured API key and headers" {
+    try provider_utils.provider_testing.expectConfiguredHeaders(createCerebrasWithSettings,
+        \\{"id":"r1","object":"chat.completion","created":1,"model":"served","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
+    , "Authorization", "Bearer configured-key");
+}

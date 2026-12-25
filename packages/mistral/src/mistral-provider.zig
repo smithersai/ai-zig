@@ -232,3 +232,18 @@ test "MistralProvider embedding model" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "requests use the configured API key and headers" {
+    try provider_utils.provider_testing.expectConfiguredHeaders(createMistralWithSettings,
+        \\{"id":"r1","object":"chat.completion","created":1,"model":"served","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
+    , "Authorization", "Bearer configured-key");
+}
+
+test "streaming delivers split text, tool calls and the finish reason" {
+    try provider_utils.provider_testing.expectWeatherStream(createMistralWithSettings, &.{
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n",
+        "\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"con",
+        "tent\":\"lo\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Oslo\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n",
+    });
+}

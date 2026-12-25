@@ -49,6 +49,8 @@ pub const AzureOpenAIProvider = struct {
     /// Models handed out through `asProvider`, freed by `deinit`
     owned_models: provider_utils.OwnedModels = .{},
     settings: AzureOpenAIProviderSettings,
+    /// Base URL built from the resource name, freed by `deinit`
+    owned_base_url: ?[]const u8 = null,
     config: config_mod.AzureOpenAIConfig,
 
     pub const specification_version = "v3";
@@ -56,14 +58,16 @@ pub const AzureOpenAIProvider = struct {
     /// Create a new Azure OpenAI provider
     pub fn init(allocator: std.mem.Allocator, settings: AzureOpenAIProviderSettings) Self {
         // Build base URL
-        const base_url = settings.base_url orelse blk: {
+        const owned_base_url: ?[]const u8 = if (settings.base_url != null) null else blk: {
             const resource_name = settings.resource_name orelse getResourceNameFromEnv() orelse "default";
-            break :blk config_mod.buildBaseUrlFromResourceName(allocator, resource_name) catch "https://azure.openai.com/openai";
+            break :blk config_mod.buildBaseUrlFromResourceName(allocator, resource_name) catch null;
         };
+        const base_url = settings.base_url orelse owned_base_url orelse "https://azure.openai.com/openai";
 
         return .{
             .allocator = allocator,
             .settings = settings,
+            .owned_base_url = owned_base_url,
             .config = .{
                 .provider = "azure",
                 .base_url = base_url,
@@ -81,11 +85,7 @@ pub const AzureOpenAIProvider = struct {
     /// Deinitialize the provider
     pub fn deinit(self: *Self) void {
         self.owned_models.deinit();
-        // Free base_url if it was allocated (when settings.base_url was null)
-        if (self.settings.base_url == null) {
-            // base_url was allocated by buildBaseUrlFromResourceName
-            self.allocator.free(self.config.base_url);
-        }
+        if (self.owned_base_url) |url| self.allocator.free(url);
     }
 
     /// Get the provider name
@@ -793,3 +793,66 @@ test "Azure config URL construction" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "requests use the configured URL style, API version, key and headers" {
+    const cases = [_]struct { settings: AzureOpenAIProviderSettings, url: []const u8 }{
+        .{
+            .settings = .{ .resource_name = "team" },
+            .url = "https://team.openai.azure.com/openai/v1/chat/completions?api-version=v1",
+        },
+        .{
+            .settings = .{ .resource_name = "team", .api_version = "2024-10-21", .use_deployment_based_urls = true },
+            .url = "https://team.openai.azure.com/openai/deployments/deployment-1/chat/completions?api-version=2024-10-21",
+        },
+        .{
+            .settings = .{ .base_url = "https://proxy.invalid/openai/v1" },
+            .url = "https://proxy.invalid/openai/v1/chat/completions?api-version=v1",
+        },
+    };
+    var headers = std.StringHashMap([]const u8).init(std.testing.allocator);
+    defer headers.deinit();
+    try headers.put("X-Team", "docs");
+    for (cases) |case| {
+        var client = provider_utils.MockHttpClient.init(std.testing.allocator);
+        defer client.deinit();
+        client.setResponse(.{ .body =
+            \\{"id":"r1","object":"chat.completion","created":1,"model":"served","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
+        });
+        var settings = case.settings;
+        settings.api_key = "configured-key";
+        settings.headers = headers;
+        settings.http_client = client.asInterface();
+        var provider = createAzureWithSettings(std.testing.allocator, settings);
+        defer provider.deinit();
+        try provider_utils.provider_testing.generate(provider.asProvider(), "deployment-1");
+
+        const request = client.lastRequest() orelse return error.NoRequest;
+        try std.testing.expectEqualStrings(case.url, request.url);
+        try std.testing.expectEqualStrings("configured-key", request.header("api-key") orelse return error.NoApiKey);
+        try std.testing.expectEqualStrings("docs", request.header("X-Team") orelse return error.NoCustomHeader);
+    }
+}
+
+test "every Azure model kind builds deployment URLs" {
+    var provider = createAzureWithSettings(std.testing.allocator, .{
+        .resource_name = "team",
+        .api_version = "2024-10-21",
+        .use_deployment_based_urls = true,
+    });
+    defer provider.deinit();
+    const configs = [_]openai_config.OpenAIConfig{
+        provider.embeddingModel("d").config, provider.imageModel("d").config,
+        provider.speechModel("d").config,    provider.transcriptionModel("d").config,
+    };
+    for (configs) |config| {
+        const url = try config.buildUrl(std.testing.allocator, "/path", "d");
+        defer std.testing.allocator.free(url);
+        try std.testing.expectEqualStrings("https://team.openai.azure.com/openai/deployments/d/path?api-version=2024-10-21", url);
+    }
+}
+
+test "a provider whose base URL could not be allocated deinitializes" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var provider = createAzureWithSettings(failing.allocator(), .{ .resource_name = "team" });
+    provider.deinit();
+}

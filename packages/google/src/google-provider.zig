@@ -280,3 +280,18 @@ test "GoogleGenerativeAIProvider image model" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "requests use the configured API key and headers" {
+    try provider_utils.provider_testing.expectConfiguredHeaders(createGoogleGenerativeAIWithSettings,
+        \\{"candidates":[{"content":{"role":"model","parts":[{"text":"Hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}
+    , "x-goog-api-key", "configured-key");
+}
+
+test "streaming delivers split text, tool calls and the finish reason" {
+    try provider_utils.provider_testing.expectWeatherStream(createGoogleGenerativeAIWithSettings, &.{
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}\r\n\r",
+        "\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"te",
+        "xt\":\"lo\"}]}}]}\r\n\r\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"weather\",\"args\":{\"city\":\"Oslo\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2}}\r\n\r\n",
+    });
+}

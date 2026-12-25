@@ -344,3 +344,16 @@ test "GroqProvider multiple models can be created from same provider" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "model headers use the configured API key and headers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var custom = std.StringHashMap([]const u8).init(arena.allocator());
+    try custom.put("X-Team", "docs");
+    var provider = createGroqWithSettings(std.testing.allocator, .{ .api_key = "configured-key", .headers = custom });
+    defer provider.deinit();
+    const model = provider.languageModel("model-1");
+    const headers = try model.config.headers_fn.?(&model.config, arena.allocator());
+    try std.testing.expectEqualStrings("Bearer configured-key", headers.get("Authorization") orelse return error.NoApiKey);
+    try std.testing.expectEqualStrings("docs", headers.get("X-Team") orelse return error.NoCustomHeader);
+}
