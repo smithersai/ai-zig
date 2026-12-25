@@ -43,6 +43,7 @@ pub const GoogleVertexProvider = struct {
     allocator: std.mem.Allocator,
     settings: GoogleVertexProviderSettings,
     base_url: []const u8,
+    owned_base_url: ?[]const u8 = null,
     api_key: ?[]const u8,
 
     pub const specification_version = "v3";
@@ -57,27 +58,24 @@ pub const GoogleVertexProvider = struct {
         const location = settings.location orelse getLocationFromEnv() orelse "us-central1";
 
         // Build base URL
-        const base_url = settings.base_url orelse blk: {
-            if (api_key != null) {
-                break :blk config_mod.express_mode_base_url;
-            }
-            // For non-express mode, we need to build the URL
-            // This would normally be done with the project/location
-            break :blk buildDefaultBaseUrl(allocator, project, location) catch config_mod.express_mode_base_url;
-        };
+        const owned_base_url = if (settings.base_url == null and api_key == null)
+            buildDefaultBaseUrl(allocator, project, location) catch null
+        else
+            null;
 
         return .{
             .allocator = allocator,
             .settings = settings,
-            .base_url = base_url,
+            .base_url = settings.base_url orelse owned_base_url orelse config_mod.express_mode_base_url,
+            .owned_base_url = owned_base_url,
             .api_key = api_key,
         };
     }
 
-    /// Deinitialize the provider
+    /// Models borrow the provider's URL. Deinitialize the provider after its models.
     pub fn deinit(self: *Self) void {
-        _ = self;
-        // Clean up any allocated resources
+        if (self.owned_base_url) |url| self.allocator.free(url);
+        self.owned_base_url = null;
     }
 
     /// Get the provider name
@@ -320,3 +318,18 @@ test "GoogleVertexProvider image model" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "GoogleVertexProvider borrows a caller-provided base URL" {
+    const url = "https://example.invalid";
+    var provider = GoogleVertexProvider.init(std.testing.allocator, .{ .base_url = url });
+    defer provider.deinit();
+    try std.testing.expectEqualStrings(url, provider.base_url);
+    try std.testing.expect(provider.owned_base_url == null);
+}
+
+test "GoogleVertexProvider borrows the express mode URL" {
+    var provider = GoogleVertexProvider.init(std.testing.allocator, .{ .api_key = "test" });
+    defer provider.deinit();
+    try std.testing.expectEqualStrings(config_mod.express_mode_base_url, provider.base_url);
+    try std.testing.expect(provider.owned_base_url == null);
+}

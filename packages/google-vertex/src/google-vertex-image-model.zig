@@ -466,5 +466,12 @@ test "GoogleVertexImageModel init" {
     );
 
     try std.testing.expectEqualStrings("imagen-3.0-generate-001", model.getModelId());
-    try std.testing.expectEqual(@as(u32, 4), model.getMaxImagesPerCall());
+    var limit: ?u32 = null;
+    model.getMaxImagesPerCall(struct {
+        fn capture(ctx: ?*anyopaque, value: ?u32) void {
+            const result: *?u32 = @ptrCast(@alignCast(ctx.?));
+            result.* = value;
+        }
+    }.capture, &limit);
+    try std.testing.expectEqual(@as(?u32, 4), limit);
 }

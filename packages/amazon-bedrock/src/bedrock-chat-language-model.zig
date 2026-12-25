@@ -1,6 +1,6 @@
 const std = @import("std");
-const lm = @import("../../provider/src/language-model/v3/index.zig");
-const shared = @import("../../provider/src/shared/v3/index.zig");
+const lm = @import("provider").language_model;
+const shared = @import("provider").shared;
 const provider_utils = @import("provider-utils");
 
 const config_mod = @import("bedrock-config.zig");
@@ -68,9 +68,8 @@ pub const BedrockChatLanguageModel = struct {
         };
 
         // Get headers
-        var headers = std.StringHashMap([]const u8).init(request_allocator);
         if (self.config.headers_fn) |headers_fn| {
-            headers = headers_fn(&self.config, request_allocator) catch |err| {
+            _ = headers_fn(&self.config, request_allocator) catch |err| {
                 callback(null, err, callback_context);
                 return;
             };
@@ -84,7 +83,6 @@ pub const BedrockChatLanguageModel = struct {
         };
 
         _ = url;
-        _ = headers;
 
         // For now, return placeholder result
         const result = lm.LanguageModelV3.GenerateResult{

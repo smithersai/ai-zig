@@ -1,6 +1,6 @@
 const std = @import("std");
 const provider_utils = @import("provider-utils");
-const provider_v3 = @import("../../provider/src/provider/v3/index.zig");
+const provider_v3 = @import("provider").provider;
 
 const config_mod = @import("deepseek-config.zig");
 const chat_model = @import("deepseek-chat-language-model.zig");
