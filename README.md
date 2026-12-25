@@ -99,6 +99,10 @@ pub fn main() !void {
 }
 ```
 
+### OpenAI-compatible adapter
+
+Pass an HTTP client in `OpenAICompatibleConfig.http_client` to send chat and embedding requests. The client must finish its callbacks before returning. The caller owns the returned content, response metadata and embedding vectors through the result allocator. Per-call headers override configured headers regardless of case. Missing clients report `NoHttpClient`. This adapter reports `UnsupportedStreaming` through the error callback until it supports server-sent events.
+
 ## Streaming Example
 
 ```zig

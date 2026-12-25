@@ -25,5 +25,6 @@ pub const embed_model = @import("openai-compatible-embedding-model.zig");
 pub const OpenAICompatibleEmbeddingModel = embed_model.OpenAICompatibleEmbeddingModel;
 
 test {
+    _ = @import("transport-test.zig");
     @import("std").testing.refAllDecls(@This());
 }

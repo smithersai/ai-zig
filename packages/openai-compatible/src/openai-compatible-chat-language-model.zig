@@ -1,6 +1,6 @@
 const std = @import("std");
 const lm = @import("provider").language_model;
-const shared = @import("provider").shared;
+const postJson = @import("transport.zig").postJson;
 const provider_utils = @import("provider-utils");
 
 const config_mod = @import("openai-compatible-config.zig");
@@ -41,73 +41,88 @@ pub const OpenAICompatibleChatLanguageModel = struct {
         callback: *const fn (?*anyopaque, lm.LanguageModelV3.GenerateResult) void,
         callback_context: ?*anyopaque,
     ) void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        const request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
+        const result = self.generate(call_options, result_allocator) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
-
-        const url = config_mod.buildChatCompletionsUrl(
-            request_allocator,
-            self.config.base_url,
-        ) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        _ = url;
-        _ = request_body;
-
-        _ = result_allocator;
-        callback(callback_context, .{
-            .success = .{
-                .content = &[_]lm.LanguageModelV3Content{},
-                .finish_reason = .stop,
-                .usage = lm.LanguageModelV3Usage.init(),
-                .warnings = &[_]shared.SharedV3Warning{},
-            },
-        });
+        callback(callback_context, .{ .success = result });
     }
 
-    pub fn doStream(
-        self: *Self,
-        call_options: lm.LanguageModelV3CallOptions,
-        result_allocator: std.mem.Allocator,
-        callbacks: lm.LanguageModelV3.StreamCallbacks,
-    ) void {
+    fn generate(self: *Self, options: lm.LanguageModelV3CallOptions, allocator: std.mem.Allocator) !lm.LanguageModelV3.GenerateSuccess {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        var request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
-            callbacks.on_error(callbacks.ctx, err);
-            return;
-        };
-
-        if (request_body == .object) {
-            var obj = &request_body.object;
-            obj.put(request_allocator, "stream", .{ .bool = true }) catch |err| {
-                callbacks.on_error(callbacks.ctx, err);
-                return;
-            };
-        }
-
-        _ = result_allocator;
-
-        callbacks.on_part(callbacks.ctx, .{ .stream_start = .{ .warnings = &[_]shared.SharedV3Warning{} } });
-        callbacks.on_part(callbacks.ctx, .{
-            .finish = .{
-                .finish_reason = .stop,
-                .usage = .{
-                    .input_tokens = .{ .total = 0 },
-                    .output_tokens = .{ .total = 0 },
+        const scratch = arena.allocator();
+        const ToolCall = struct { id: []const u8, function: struct { name: []const u8, arguments: []const u8 } };
+        const Response = struct {
+            id: ?[]const u8 = null,
+            model: ?[]const u8 = null,
+            choices: []const struct {
+                finish_reason: ?[]const u8 = null,
+                message: struct {
+                    content: ?[]const u8 = null,
+                    tool_calls: ?[]const ToolCall = null,
                 },
             },
-        });
-        callbacks.on_complete(callbacks.ctx, null);
+            usage: ?struct { prompt_tokens: ?u64 = null, completion_tokens: ?u64 = null } = null,
+        };
+        const url = try config_mod.buildChatCompletionsUrl(scratch, self.config.base_url);
+        const body = try self.buildRequestBody(scratch, options);
+        const response = try postJson(Response, scratch, &self.config, url, body, options.headers, options.error_diagnostic);
+        if (response.choices.len == 0) return error.InvalidResponse;
+        const choice = response.choices[0];
+        const calls = choice.message.tool_calls orelse &.{};
+        const text = choice.message.content;
+        const count = calls.len + @as(usize, @intFromBool(text != null));
+        if (count == 0) return error.InvalidResponse;
+
+        const content = try allocator.alloc(lm.LanguageModelV3Content, count);
+        var filled: usize = 0;
+        errdefer {
+            for (content[0..filled]) |*part| part.deinit(allocator);
+            allocator.free(content);
+        }
+        if (text) |value| {
+            content[filled] = .{ .text = .{ .text = try allocator.dupe(u8, value) } };
+            filled += 1;
+        }
+        for (calls) |call| {
+            const id = try allocator.dupe(u8, call.id);
+            errdefer allocator.free(id);
+            const name = try allocator.dupe(u8, call.function.name);
+            errdefer allocator.free(name);
+            content[filled] = .{ .tool_call = .{
+                .tool_call_id = id,
+                .tool_name = name,
+                .input = try allocator.dupe(u8, call.function.arguments),
+            } };
+            filled += 1;
+        }
+
+        const id = if (response.id) |s| try allocator.dupe(u8, s) else null;
+        errdefer if (id) |s| allocator.free(s);
+        const model = if (response.model) |s| try allocator.dupe(u8, s) else null;
+        const finish = choice.finish_reason orelse "";
+        return .{
+            .content = content,
+            .finish_reason = if (std.mem.eql(u8, finish, "tool_calls"))
+                .tool_calls
+            else if (std.mem.eql(u8, finish, "content_filter"))
+                .content_filter
+            else
+                lm.LanguageModelV3FinishReason.fromString(finish),
+            .usage = if (response.usage) |u| lm.LanguageModelV3Usage.initWithTotals(u.prompt_tokens, u.completion_tokens) else lm.LanguageModelV3Usage.init(),
+            .response = .{ .metadata = .{ .id = id, .model_id = model } },
+        };
+    }
+
+    /// This adapter does not yet decode server-sent events.
+    pub fn doStream(
+        _: *Self,
+        _: lm.LanguageModelV3CallOptions,
+        _: std.mem.Allocator,
+        callbacks: lm.LanguageModelV3.StreamCallbacks,
+    ) void {
+        callbacks.on_error(callbacks.ctx, error.UnsupportedStreaming);
     }
 
     fn buildRequestBody(

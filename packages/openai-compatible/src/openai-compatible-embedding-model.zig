@@ -1,6 +1,6 @@
 const std = @import("std");
 const embedding = @import("provider").embedding_model;
-const shared = @import("provider").shared;
+const postJson = @import("transport.zig").postJson;
 const provider_utils = @import("provider-utils");
 
 const config_mod = @import("openai-compatible-config.zig");
@@ -61,68 +61,46 @@ pub const OpenAICompatibleEmbeddingModel = struct {
         callback: *const fn (?*anyopaque, embedding.EmbeddingModelV3.EmbedResult) void,
         callback_context: ?*anyopaque,
     ) void {
+        const result = self.embed(options, result_allocator) catch |err| {
+            callback(callback_context, .{ .failure = err });
+            return;
+        };
+        callback(callback_context, .{ .success = result });
+    }
+
+    fn embed(self: *Self, options: embedding.EmbeddingModelCallOptions, allocator: std.mem.Allocator) !embedding.EmbeddingModelV3.EmbedSuccess {
+        const count = options.values.len;
+        if (count > max_embeddings_per_call) return error.TooManyEmbeddingValues;
+        if (count == 0) return .{ .embeddings = &.{} };
+
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        const values = options.values;
-
-        if (values.len > max_embeddings_per_call) {
-            callback(callback_context, .{ .failure = error.TooManyEmbeddingValues });
-            return;
+        const scratch = arena.allocator();
+        const Response = struct {
+            data: []const struct { index: usize, embedding: []const f32 },
+            usage: ?struct { prompt_tokens: ?u64 = null, total_tokens: ?u64 = null } = null,
+        };
+        const url = try config_mod.buildEmbeddingsUrl(scratch, self.config.base_url);
+        const response = try postJson(Response, scratch, &self.config, url, .{ .model = self.model_id, .input = options.values }, options.headers, options.error_diagnostic);
+        if (response.data.len != count) return error.InvalidResponse;
+        const dimensions = response.data[0].embedding.len;
+        if (dimensions == 0) return error.InvalidResponse;
+        const vectors = try allocator.alloc(embedding.EmbeddingModelV3Embedding, count);
+        @memset(vectors, &.{});
+        errdefer {
+            for (vectors) |vector| allocator.free(vector);
+            allocator.free(vectors);
         }
-
-        const url = config_mod.buildEmbeddingsUrl(
-            request_allocator,
-            self.config.base_url,
-        ) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        var body = std.json.ObjectMap.empty;
-        body.put(request_allocator, "model", .{ .string = self.model_id }) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        var input = std.json.Array.init(request_allocator);
-        for (values) |value| {
-            input.append(.{ .string = value }) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            };
+        for (response.data) |row| {
+            if (row.index >= count or vectors[row.index].len != 0 or row.embedding.len != dimensions) return error.InvalidResponse;
+            for (row.embedding) |value| if (!std.math.isFinite(value)) return error.InvalidResponse;
+            vectors[row.index] = try allocator.dupe(f32, row.embedding);
         }
-        body.put(request_allocator, "input", .{ .array = input }) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
+        const tokens = if (response.usage) |u| u.prompt_tokens orelse u.total_tokens else null;
+        return .{
+            .embeddings = vectors,
+            .usage = if (tokens) |n| .{ .tokens = n } else null,
         };
-
-        _ = url;
-
-        const embeddings_array = result_allocator.alloc(embedding.EmbeddingModelV3Embedding, values.len) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        const dimensions: usize = 1536;
-        for (embeddings_array, 0..) |*emb, i| {
-            _ = i;
-            const embedding_values = result_allocator.alloc(f32, dimensions) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            };
-            @memset(embedding_values, 0.0);
-            emb.* = embedding_values;
-        }
-
-        callback(callback_context, .{
-            .success = .{
-                .embeddings = embeddings_array,
-                .usage = null,
-                .warnings = &[_]shared.SharedV3Warning{},
-            },
-        });
     }
 
     pub fn asEmbeddingModel(self: *Self) embedding.EmbeddingModelV3 {
