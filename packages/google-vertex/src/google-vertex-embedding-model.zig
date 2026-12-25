@@ -175,7 +175,7 @@ pub const GoogleVertexEmbeddingModel = struct {
 
         // Serialize request body
         var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
-        std.json.Stringify.value(.{ .object = body }, .{}, &body_buffer.writer) catch |err| {
+        std.json.Stringify.value(std.json.Value{ .object = body }, .{}, &body_buffer.writer) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -260,7 +260,7 @@ pub const GoogleVertexEmbeddingModel = struct {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
-                        embed_list.append(result_allocator, .{ .embedding = .{ .float = values_copy } }) catch |err| {
+                        embed_list.append(result_allocator, values_copy) catch |err| {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
