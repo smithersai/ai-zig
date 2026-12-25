@@ -1,0 +1,48 @@
+[
+{"id":"d1","q":"What happened with the Corvane bridge?","sources":[
+ [1,"Transport ministry","The Corvane bridge reopened on 4 May 2025 after repairs costing $27.5 million. The speed limit was lowered to 60 km/h."],
+ [2,"Daily Ledger","About 23,000 vehicles cross the Corvane bridge each day. Engineers found no further cracks."]],
+ "claims":[
+ ["ok","The Corvane bridge reopened on 4 May 2025.[1]"],
+ ["ok","Repairs cost $27.5 million.[1]"],
+ ["number","Repairs cost $72.5 million.[1]"],
+ ["polarity","The speed limit was raised to 60 km/h.[1]"],
+ ["ok","Roughly 23,000 vehicles use it daily.[2]"],
+ ["polarity","Engineers found further cracks.[2]"],
+ ["swap","The speed limit was lowered to 60 km/h.[2]"],
+ ["dangling","Tolls will be introduced next year.[9]"]]},
+{"id":"d2","q":"How is Ambry coffee output?","sources":[
+ [1,"Growers association","Ambry coffee output rose 8 percent to 1.4 million bags in 2024. Robusta made up a quarter of the crop."],
+ [2,"Export board","Ambry exported coffee to 41 countries. Shipments to Norvia were suspended in October."]],
+ "claims":[
+ ["ok","Ambry's coffee output rose 8% to 1.4 million bags in 2024.[1]"],
+ ["ok","Production increased to 1,400,000 bags.[1]"],
+ ["polarity","Output fell 8% in 2024.[1]"],
+ ["ok","Coffee went to 41 countries.[2]"],
+ ["number","Coffee was exported to 14 countries.[2]"],
+ ["entity","Shipments to Estrava were suspended in October.[2]"],
+ ["fabricated","Farmers received new subsidies for irrigation.[1]"]]},
+{"id":"d3","q":"What does the Fennick study show?","sources":[
+ [2,"Fennick trial summary","The trial enrolled 1,204 adults. Patients taking the drug slept 34 minutes longer than the placebo group. No serious side effects were reported."],
+ [3,"Commentary","Independent researchers said the follow-up period of six weeks was too short."]],
+ "claims":[
+ ["ok","The trial enrolled about 1,200 adults.[2]"],
+ ["ok","Patients on the drug slept 34 minutes longer than those on placebo.[2]"],
+ ["polarity","Patients taking the drug slept 34 minutes less than the placebo group.[2]"],
+ ["ok","No serious side effects were reported.[2]"],
+ ["polarity","Serious side effects were reported.[2]"],
+ ["ok","Outside researchers said the six-week follow-up was too short.[3]"],
+ ["number","The follow-up period was 16 weeks.[3]"],
+ ["swap","The trial enrolled 1,204 adults.[3]"]]},
+{"id":"d4","q":"When does the Ostrel museum open?","sources":[
+ [1,"Museum site","The Ostrel museum opens at 10 am from Tuesday to Sunday and is closed on Mondays. Admission is free for children under 12."],
+ [2,"City guide","The Ostrel museum houses the largest collection of river maps in the region."]],
+ "claims":[
+ ["ok","The museum opens at 10 am Tuesday to Sunday.[1]"],
+ ["number","Admission is free for children under 16.[1]"],
+ ["ok","It is closed on Mondays.[1]"],
+ ["polarity","It is open on Mondays.[1]"],
+ ["ok","It has the region's largest collection of river maps.[2]"],
+ ["polarity","It houses the smallest collection of river maps in the region.[2]"],
+ ["entity","Curator Lena Voss leads the museum.[1]"]]}
+]
