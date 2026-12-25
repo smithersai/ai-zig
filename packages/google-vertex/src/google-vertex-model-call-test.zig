@@ -17,6 +17,7 @@ const base_url = "https://vertex.invalid/v1";
 const TestHttpClient = struct {
     arena: std.heap.ArenaAllocator,
     response_body: []const u8,
+    status_code: u16 = 200,
     request_count: usize = 0,
     method: ?provider_utils.HttpClient.Method = null,
     url: []const u8 = "",
@@ -82,7 +83,7 @@ const TestHttpClient = struct {
 
         // The response lives only as long as the request, as with a real client.
         const body = allocator.dupe(u8, self.response_body) catch return;
-        on_response(ctx, .{ .status_code = 200, .headers = &.{}, .body = body });
+        on_response(ctx, .{ .status_code = self.status_code, .headers = &.{}, .body = body });
     }
 
     fn requestStreaming(
@@ -456,4 +457,25 @@ const provider_interface_tests = if (@hasField(@import("google").config.GoogleGe
 
 test {
     _ = provider_interface_tests;
+}
+
+test "Vertex prediction models reject non-success HTTP responses before parsing" {
+    var client = TestHttpClient.init("{}");
+    defer client.deinit();
+    var provider = vertex.createVertexWithSettings(testing.allocator, .{
+        .base_url = base_url,
+        .http_client = client.asInterface(),
+    });
+    defer provider.deinit();
+    var model = provider.embeddingModel("text-embedding-004");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    for ([_]u16{ 302, 401, 429, 503 }) |status| {
+        client.status_code = status;
+        const embedded = try embed(model.asEmbeddingModel(), arena.allocator(), .{ .values = &.{"example"} });
+        try testing.expectEqual(@as(anyerror, error.HttpRequestFailed), embedded.failure);
+        const generated = try generateImage(&client, arena.allocator(), .{ .prompt = "a red fox" });
+        try testing.expectEqual(@as(anyerror, error.HttpRequestFailed), generated.failure);
+    }
 }

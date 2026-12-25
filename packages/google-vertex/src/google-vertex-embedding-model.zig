@@ -201,7 +201,7 @@ pub const GoogleVertexEmbeddingModel = struct {
         // Create context for callback
         const ResponseContext = struct {
             response_body: ?[]const u8 = null,
-            response_error: ?provider_utils.HttpError = null,
+            failed: bool = false,
         };
         var response_ctx = ResponseContext{};
 
@@ -217,20 +217,21 @@ pub const GoogleVertexEmbeddingModel = struct {
             struct {
                 fn onResponse(ctx: ?*anyopaque, response: provider_utils.HttpResponse) void {
                     const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
+                    rctx.failed = !response.isSuccess();
                     rctx.response_body = response.body;
                 }
             }.onResponse,
             struct {
-                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
+                fn onError(ctx: ?*anyopaque, _: provider_utils.HttpError) void {
                     const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
-                    rctx.response_error = err;
+                    rctx.failed = true;
                 }
             }.onError,
             &response_ctx,
         );
 
         // Check for errors
-        if (response_ctx.response_error != null) {
+        if (response_ctx.failed) {
             callback(callback_context, .{ .failure = error.HttpRequestFailed });
             return;
         }
