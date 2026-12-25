@@ -5,6 +5,8 @@
 const std = @import("std");
 const embedding = @import("provider").embedding_model;
 const image = @import("provider").image_model;
+const json_value = @import("provider").json_value;
+const shared = @import("provider").shared;
 const provider_utils = @import("provider-utils");
 const vertex = @import("google-vertex-provider.zig");
 
@@ -19,6 +21,7 @@ const TestHttpClient = struct {
     method: ?provider_utils.HttpClient.Method = null,
     url: []const u8 = "",
     body: []const u8 = "",
+    headers: []const provider_utils.HttpHeader = &.{},
 
     const Self = @This();
 
@@ -35,6 +38,17 @@ const TestHttpClient = struct {
 
     fn asInterface(self: *Self) provider_utils.HttpClient {
         return .{ .vtable = &vtable, .impl = self };
+    }
+
+    /// Expect exactly one header with this name, ignoring case
+    fn expectHeader(self: *const Self, name: []const u8, expected: []const u8) !void {
+        var found: ?[]const u8 = null;
+        for (self.headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, name)) continue;
+            try testing.expect(found == null);
+            found = header.value;
+        }
+        try testing.expectEqualStrings(expected, found orelse return error.MissingHeader);
     }
 
     const vtable = provider_utils.HttpClient.VTable{
@@ -57,6 +71,14 @@ const TestHttpClient = struct {
         self.method = req.method;
         self.url = arena.dupe(u8, req.url) catch return;
         self.body = arena.dupe(u8, req.body orelse "") catch return;
+        const headers = arena.alloc(provider_utils.HttpHeader, req.headers.len) catch return;
+        for (headers, req.headers) |*copy, sent| {
+            copy.* = .{
+                .name = arena.dupe(u8, sent.name) catch return,
+                .value = arena.dupe(u8, sent.value) catch return,
+            };
+        }
+        self.headers = headers;
 
         // The response lives only as long as the request, as with a real client.
         const body = allocator.dupe(u8, self.response_body) catch return;
@@ -245,4 +267,193 @@ test "Vertex image model rejects URL references before sending a request" {
         try testing.expectEqual(@as(anyerror, error.UnsupportedImageUrl), result.failure);
         try testing.expectEqual(@as(usize, 0), client.request_count);
     }
+}
+
+fn embed(
+    model: embedding.EmbeddingModelV3,
+    result_allocator: std.mem.Allocator,
+    options: embedding.EmbeddingModelCallOptions,
+) !embedding.EmbeddingModelV3.EmbedResult {
+    var capture = Capture(embedding.EmbeddingModelV3.EmbedResult){};
+    model.doEmbed(options, result_allocator, @TypeOf(capture).onResult, &capture);
+    try testing.expectEqual(@as(usize, 1), capture.calls);
+    return capture.result.?;
+}
+
+fn providerOptions(allocator: std.mem.Allocator, name: []const u8, json: []const u8) !shared.SharedV3ProviderOptions {
+    var options = shared.SharedV3ProviderOptions.init(allocator);
+    try options.put(name, (try json_value.JsonValue.parse(allocator, json)).object);
+    return options;
+}
+
+test "Vertex models send the API key, then settings headers, then call headers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var client = TestHttpClient.init("{\"predictions\":[]}");
+    defer client.deinit();
+
+    var settings_headers = std.StringHashMap([]const u8).init(allocator);
+    try settings_headers.put("X-Team", "settings");
+    try settings_headers.put("X-Trace", "settings");
+    var call_headers = std.StringHashMap([]const u8).init(allocator);
+    try call_headers.put("x-trace", "call");
+
+    var provider = vertex.createVertexWithSettings(testing.allocator, .{
+        .api_key = "dummy-key",
+        .base_url = base_url,
+        .headers = settings_headers,
+        .http_client = client.asInterface(),
+    });
+    defer provider.deinit();
+
+    var embedding_model = provider.embeddingModel("text-embedding-004");
+    _ = try embed(embedding_model.asEmbeddingModel(), allocator, .{ .values = &.{"alpha"}, .headers = call_headers });
+    try client.expectHeader("x-goog-api-key", "dummy-key");
+    try client.expectHeader("Content-Type", "application/json");
+    try client.expectHeader("X-Team", "settings");
+    try client.expectHeader("X-Trace", "call");
+
+    // A call can also replace the API key.
+    try call_headers.put("X-Goog-Api-Key", "call-key");
+    var image_model = provider.imageModel("imagen-3.0-generate-001");
+    var capture = Capture(image.ImageModelV3.GenerateResult){};
+    image_model.asImageModel().doGenerate(
+        .{ .prompt = "a red fox", .headers = call_headers },
+        allocator,
+        @TypeOf(capture).onResult,
+        &capture,
+    );
+    try testing.expectEqual(@as(usize, 2), client.request_count);
+    try client.expectHeader("x-goog-api-key", "call-key");
+    try client.expectHeader("Content-Type", "application/json");
+    try client.expectHeader("X-Team", "settings");
+    try client.expectHeader("X-Trace", "call");
+}
+
+test "Vertex standard mode sends the configured Authorization header" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var client = TestHttpClient.init("{\"predictions\":[]}");
+    defer client.deinit();
+    var headers = std.StringHashMap([]const u8).init(arena.allocator());
+    try headers.put("Authorization", "Bearer dummy-token");
+
+    var provider = vertex.createVertexWithSettings(testing.allocator, .{
+        .base_url = base_url,
+        .headers = headers,
+        .http_client = client.asInterface(),
+    });
+    defer provider.deinit();
+    provider.api_key = null; // Ignore GOOGLE_VERTEX_API_KEY on the machine running the tests.
+
+    var model = provider.embeddingModel("text-embedding-004");
+    _ = try embed(model.asEmbeddingModel(), arena.allocator(), .{ .values = &.{"alpha"} });
+    try client.expectHeader("Authorization", "Bearer dummy-token");
+    try testing.expectEqual(@as(usize, 2), client.headers.len);
+}
+
+test "Vertex embedding model sends provider options" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var client = TestHttpClient.init("{\"predictions\":[]}");
+    defer client.deinit();
+    var provider = vertex.createVertexWithSettings(testing.allocator, .{
+        .base_url = base_url,
+        .http_client = client.asInterface(),
+    });
+    defer provider.deinit();
+    var model = provider.embeddingModel("text-embedding-004");
+
+    _ = try embed(model.asEmbeddingModel(), allocator, .{
+        .values = &.{"alpha"},
+        .provider_options = try providerOptions(allocator, "vertex",
+            \\{"taskType":"RETRIEVAL_DOCUMENT","title":"Letters","outputDimensionality":256,"autoTruncate":false}
+        ),
+    });
+    try testing.expectEqualStrings(
+        \\{"instances":[{"content":"alpha","task_type":"RETRIEVAL_DOCUMENT","title":"Letters"}],"parameters":{"outputDimensionality":256,"autoTruncate":false}}
+    , client.body);
+
+    const rejected = try embed(model.asEmbeddingModel(), allocator, .{
+        .values = &.{"alpha"},
+        .provider_options = try providerOptions(allocator, "vertex", "{\"taskType\":\"NOT_A_TASK\"}"),
+    });
+    try testing.expectEqual(@as(anyerror, error.InvalidProviderOptions), rejected.failure);
+    try testing.expectEqual(@as(usize, 1), client.request_count);
+}
+
+test "Vertex image model sends provider options" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var client = TestHttpClient.init("{\"predictions\":[]}");
+    defer client.deinit();
+
+    const generated = try generateImage(&client, allocator, .{
+        .prompt = "a red fox",
+        .provider_options = try providerOptions(allocator, "vertex",
+            \\{"negativePrompt":"snow","personGeneration":"allow_adult","safetySetting":"block_only_high","addWatermark":false,"storageUri":"gs://bucket/out","sampleImageSize":"2K"}
+        ),
+    });
+    try testing.expectEqualStrings(
+        \\{"instances":[{"prompt":"a red fox"}],"parameters":{"sampleCount":1,"negativePrompt":"snow","personGeneration":"allow_adult","safetySetting":"block_only_high","addWatermark":false,"storageUri":"gs://bucket/out","sampleImageSize":"2K"}}
+    , client.body);
+    try testing.expectEqual(@as(usize, 1), generated.success.warnings.len);
+    try testing.expect(std.mem.indexOf(u8, generated.success.warnings[0].other.message, "storage_uri") != null);
+
+    _ = try generateImage(&client, allocator, .{
+        .prompt = "add a hat",
+        .files = &.{image.ImageModelV3File.fromBase64("image/png", "AQID")},
+        .mask = image.ImageModelV3File.fromBase64("image/png", "BwgJ"),
+        .provider_options = try providerOptions(allocator, "vertex",
+            \\{"edit":{"mode":"EDIT_MODE_INPAINT_INSERTION","baseSteps":35,"maskDilation":0.5}}
+        ),
+    });
+    // Setting only the dilation keeps the default mask mode.
+    try testing.expect(std.mem.indexOf(u8, client.body,
+        \\"maskImageConfig":{"dilation":0.5,"maskMode":"MASK_MODE_USER_PROVIDED"}
+    ) != null);
+    try testing.expect(std.mem.endsWith(u8, client.body,
+        \\"parameters":{"sampleCount":1,"editMode":"EDIT_MODE_INPAINT_INSERTION","editConfig":{"baseSteps":35}}}
+    ));
+}
+
+// Requires https://github.com/smithersai/ai-zig/pull/12. `asProvider` compiles the shared Google
+// language model, which doesn't build before that change, so the test is left out without it.
+const provider_interface_tests = if (@hasField(@import("google").config.GoogleGenerativeAIConfig, "api_key")) struct {
+    test "Vertex models from asProvider send authenticated requests" {
+        try provider_utils.provider_testing.expectConfiguredHeaders(vertex.createVertexWithSettings,
+            \\{"candidates":[{"content":{"role":"model","parts":[{"text":"Hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}
+        , "x-goog-api-key", "configured-key");
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var client = TestHttpClient.init("{\"predictions\":[]}");
+        defer client.deinit();
+        var provider = vertex.createVertexWithSettings(testing.allocator, .{
+            .api_key = "dummy-key",
+            .base_url = base_url,
+            .http_client = client.asInterface(),
+        });
+        defer provider.deinit();
+
+        const interface = provider.asProvider();
+        const embedding_model = interface.embeddingModel("text-embedding-004").success;
+        const image_model = interface.imageModel("imagen-3.0-generate-001").success;
+
+        _ = try embed(embedding_model, arena.allocator(), .{ .values = &.{"alpha"} });
+        try testing.expectEqualStrings(base_url ++ "/models/text-embedding-004:predict", client.url);
+        try client.expectHeader("x-goog-api-key", "dummy-key");
+
+        var capture = Capture(image.ImageModelV3.GenerateResult){};
+        image_model.doGenerate(.{ .prompt = "a red fox" }, arena.allocator(), @TypeOf(capture).onResult, &capture);
+        try testing.expectEqualStrings(base_url ++ "/models/imagen-3.0-generate-001:predict", client.url);
+        try client.expectHeader("x-goog-api-key", "dummy-key");
+    }
+} else struct {};
+
+test {
+    _ = provider_interface_tests;
 }

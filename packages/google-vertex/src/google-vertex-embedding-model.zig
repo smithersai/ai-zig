@@ -73,7 +73,14 @@ pub const GoogleVertexEmbeddingModel = struct {
         callback_context: ?*anyopaque,
     ) void {
         const values = call_options.values;
-        const provider_options: ?options_mod.GoogleVertexEmbeddingProviderOptions = null;
+        const provider_options = options_mod.parseProviderOptions(
+            options_mod.GoogleVertexEmbeddingProviderOptions,
+            call_options.provider_options,
+            &options_mod.embedding_option_names,
+        ) catch |err| {
+            callback(callback_context, .{ .failure = err });
+            return;
+        };
         // Use arena for request processing
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -160,15 +167,7 @@ pub const GoogleVertexEmbeddingModel = struct {
         }
 
         // Get headers
-        var headers = if (self.config.headers_fn) |headers_fn|
-            headers_fn(&self.config, request_allocator) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            }
-        else
-            std.StringHashMap([]const u8).init(request_allocator);
-
-        headers.put("Content-Type", "application/json") catch |err| {
+        const headers = self.config.requestHeaders(request_allocator, call_options.headers) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };

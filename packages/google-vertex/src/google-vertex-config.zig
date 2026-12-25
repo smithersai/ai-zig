@@ -14,12 +14,55 @@ pub const GoogleVertexConfig = struct {
     /// Caller owns the returned HashMap and must call deinit() when done.
     headers_fn: ?*const fn (*const GoogleVertexConfig, std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) = null,
 
+    /// API key for express mode
+    api_key: ?[]const u8 = null,
+
+    /// Extra headers from the provider settings, borrowed from the caller
+    headers: ?std.StringHashMap([]const u8) = null,
+
     /// Custom HTTP client
     http_client: ?HttpClient = null,
 
     /// ID generator function
     generate_id: ?*const fn () []const u8 = null,
+
+    /// Headers for one request. `call_headers` replace the ones from `headers_fn`.
+    /// Names and values are borrowed; the caller owns the returned map.
+    pub fn requestHeaders(
+        self: *const GoogleVertexConfig,
+        allocator: std.mem.Allocator,
+        call_headers: ?std.StringHashMap([]const u8),
+    ) error{OutOfMemory}!std.StringHashMap([]const u8) {
+        var headers = std.StringHashMap([]const u8).init(allocator);
+        errdefer headers.deinit();
+        try headers.put("Content-Type", "application/json");
+        if (self.headers_fn) |headers_fn| {
+            var configured = try headers_fn(self, allocator);
+            defer configured.deinit();
+            try mergeHeaders(&headers, configured);
+        }
+        if (call_headers) |extra| try mergeHeaders(&headers, extra);
+        return headers;
+    }
 };
+
+/// Copy `extra` into `headers`, replacing any header whose name differs only by case
+pub fn mergeHeaders(
+    headers: *std.StringHashMap([]const u8),
+    extra: std.StringHashMap([]const u8),
+) error{OutOfMemory}!void {
+    var extra_iter = extra.iterator();
+    while (extra_iter.next()) |entry| {
+        var names = headers.keyIterator();
+        while (names.next()) |name| {
+            if (std.ascii.eqlIgnoreCase(name.*, entry.key_ptr.*)) {
+                headers.removeByPtr(name);
+                break;
+            }
+        }
+        try headers.put(entry.key_ptr.*, entry.value_ptr.*);
+    }
+}
 
 /// Express mode base URL (for API key authentication)
 pub const express_mode_base_url = "https://aiplatform.googleapis.com/v1/publishers/google";

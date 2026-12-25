@@ -77,7 +77,14 @@ pub const GoogleVertexImageModel = struct {
         callback: *const fn (?*anyopaque, image.ImageModelV3.GenerateResult) void,
         callback_context: ?*anyopaque,
     ) void {
-        const provider_options: ?options_mod.GoogleVertexImageProviderOptions = null;
+        const provider_options = options_mod.parseProviderOptions(
+            options_mod.GoogleVertexImageProviderOptions,
+            call_options.provider_options,
+            &options_mod.image_option_names,
+        ) catch |err| {
+            callback(callback_context, .{ .failure = err });
+            return;
+        };
         // Use arena for request processing
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -94,6 +101,17 @@ pub const GoogleVertexImageModel = struct {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
+        }
+
+        if (provider_options) |opts| {
+            if (opts.storage_uri != null) {
+                warnings.append(request_allocator, .{ .other = .{
+                    .message = "Vertex writes images to storage_uri instead of returning them, so the result may contain no images.",
+                } }) catch |err| {
+                    callback(callback_context, .{ .failure = err });
+                    return;
+                };
+            }
         }
 
         // Check if this is an edit operation
@@ -214,7 +232,7 @@ pub const GoogleVertexImageModel = struct {
                         }
                     }
                 }
-                if (mask_config.count() == 0) {
+                if (!mask_config.contains("maskMode")) {
                     mask_config.put(request_allocator, "maskMode", .{ .string = "MASK_MODE_USER_PROVIDED" }) catch |err| {
                         callback(callback_context, .{ .failure = err });
                         return;
@@ -363,15 +381,7 @@ pub const GoogleVertexImageModel = struct {
         };
 
         // Get headers
-        var headers = if (self.config.headers_fn) |headers_fn|
-            headers_fn(&self.config, request_allocator) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            }
-        else
-            std.StringHashMap([]const u8).init(request_allocator);
-
-        headers.put("Content-Type", "application/json") catch |err| {
+        const headers = self.config.requestHeaders(request_allocator, call_options.headers) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -474,12 +484,17 @@ pub const GoogleVertexImageModel = struct {
             return;
         };
 
+        const result_model_id = result_allocator.dupe(u8, self.model_id) catch |err| {
+            callback(callback_context, .{ .failure = err });
+            return;
+        };
+
         const result = image.ImageModelV3.GenerateSuccess{
             .images = .{ .base64 = images_list.toOwnedSlice(result_allocator) catch &[_][]const u8{} },
             .warnings = result_warnings,
             .response = .{
                 .timestamp = @import("provider").wallMillis(),
-                .model_id = self.model_id,
+                .model_id = result_model_id,
             },
         };
 
