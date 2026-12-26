@@ -4,7 +4,6 @@
 // the OpenAI API format, including:
 // - Chat completions
 // - Embeddings
-// - Images
 //
 // Used by: Fireworks, xAI, Together AI, DeepInfra, Cerebras, etc.
 

@@ -3,7 +3,6 @@
 // This module provides Fireworks AI API integration including:
 // - Chat models
 // - Embedding models
-// - Image models
 // - OpenAI-compatible API format
 
 pub const provider = @import("fireworks-provider.zig");

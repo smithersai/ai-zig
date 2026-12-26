@@ -236,3 +236,64 @@ test "chat and embedding send JSON with per-call headers and own borrowed respon
     try testing.expect(embeddings.? == .success);
     try testing.expectEqualSlices(f32, &.{42}, embeddings.?.success.embeddings[0]);
 }
+
+test "custom header callback controls authentication and accepts config overrides" {
+    var fixture: Fixture = .{};
+    var defaults = std.StringHashMap([]const u8).init(testing.allocator);
+    defer defaults.deinit();
+    try defaults.put("X-MODE", "override");
+    var chat = compatible.OpenAICompatibleChatLanguageModel.init(testing.allocator, "m1", .{
+        .base_url = "https://fixture.invalid/v1",
+        .headers_fn = Fixture.headers,
+        .api_key = "handled-by-callback",
+        .headers = defaults,
+        .http_client = .{ .impl = &fixture, .vtable = &Fixture.vtable },
+    });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var reply: ?Chat.GenerateResult = null;
+    chat.doGenerate(.{ .prompt = &.{sdk.language_model.systemMessage("hello")} }, arena.allocator(), capture(Chat.GenerateResult), &reply);
+    try fixture.checked;
+    try testing.expect(reply.? == .success);
+}
+
+test "direct chat and embedding honor configured headers before per-call overrides" {
+    var mock = utils.MockHttpClient.init(testing.allocator);
+    defer mock.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var defaults = std.StringHashMap([]const u8).init(allocator);
+    try defaults.put("X-Team", "docs");
+    const config: Config = .{
+        .base_url = "https://fixture.invalid/v1",
+        .api_key = "fixture-key",
+        .headers = defaults,
+        .http_client = mock.asInterface(),
+    };
+
+    mock.setResponse(.{ .body =
+        \\{"choices":[{"message":{"content":"ok"}}]}
+    });
+    var chat = compatible.OpenAICompatibleChatLanguageModel.init(allocator, "chat", config);
+    var reply: ?Chat.GenerateResult = null;
+    chat.doGenerate(.{ .prompt = &.{sdk.language_model.systemMessage("hello")} }, allocator, capture(Chat.GenerateResult), &reply);
+    try testing.expect(reply.? == .success);
+    const first = mock.lastRequest().?;
+    try testing.expectEqualStrings("Bearer fixture-key", first.header("Authorization") orelse return error.MissingAuthorization);
+    try testing.expectEqualStrings("docs", first.header("X-Team") orelse return error.MissingTeam);
+
+    var extra = std.StringHashMap([]const u8).init(allocator);
+    try extra.put("x-team", "search");
+    mock.setResponse(.{ .body =
+        \\{"data":[{"index":0,"embedding":[1]}]}
+    });
+    var model = compatible.OpenAICompatibleEmbeddingModel.init(allocator, "vec", config);
+    var result: ?Embed.EmbedResult = null;
+    model.doEmbed(.{ .values = &.{"hello"}, .headers = extra }, allocator, capture(Embed.EmbedResult), &result);
+    try testing.expect(result.? == .success);
+    const second = mock.lastRequest().?;
+    try testing.expectEqualStrings("Bearer fixture-key", second.header("Authorization") orelse return error.MissingAuthorization);
+    try testing.expectEqualStrings("search", second.header("X-Team") orelse return error.MissingTeam);
+    try testing.expectEqual(3, second.headers.len);
+}

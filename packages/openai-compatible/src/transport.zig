@@ -1,6 +1,7 @@
 const std = @import("std");
 const sdk = @import("provider");
-const HttpClient = @import("provider-utils").HttpClient;
+const utils = @import("provider-utils");
+const HttpClient = utils.HttpClient;
 const Config = @import("openai-compatible-config.zig").OpenAICompatibleConfig;
 
 // The transport owns the response body until its callback returns. Parse and
@@ -17,19 +18,14 @@ pub fn postJson(
     const client = config.http_client orelse return error.NoHttpClient;
     var headers = if (config.headers_fn) |get| try get(config, arena) else std.StringHashMap([]const u8).init(arena);
     defer headers.deinit();
-    if (extra_headers) |extra| {
-        var it = extra.iterator();
-        while (it.next()) |entry| {
-            var existing = headers.keyIterator();
-            while (existing.next()) |key| {
-                if (std.ascii.eqlIgnoreCase(key.*, entry.key_ptr.*)) {
-                    _ = headers.remove(key.*);
-                    break;
-                }
-            }
-            try headers.put(entry.key_ptr.*, entry.value_ptr.*);
+    // A provider callback owns its authentication scheme.
+    if (config.headers_fn == null) {
+        if (config.api_key) |key| {
+            try headers.put("Authorization", try std.fmt.allocPrint(arena, "Bearer {s}", .{key}));
         }
     }
+    if (config.headers) |extra| try utils.mergeHeaders(&headers, extra);
+    if (extra_headers) |extra| try utils.mergeHeaders(&headers, extra);
     var names = headers.keyIterator();
     while (names.next()) |key| {
         if (std.ascii.eqlIgnoreCase(key.*, "content-type")) break;

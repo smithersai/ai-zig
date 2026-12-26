@@ -14,10 +14,10 @@ pub const OpenAICompatibleConfig = struct {
     /// Caller owns the returned HashMap and must call deinit() when done.
     headers_fn: ?*const fn (*const OpenAICompatibleConfig, std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) = null,
 
-    /// API key, used instead of the environment
+    /// Sent as a bearer token by default. With a `headers_fn`, the callback handles authentication.
     api_key: ?[]const u8 = null,
 
-    /// Extra headers, which replace the ones from `headers_fn`
+    /// Override default headers by name (case-insensitive). Per-call headers take priority.
     headers: ?std.StringHashMap([]const u8) = null,
 
     /// HTTP client (optional)
