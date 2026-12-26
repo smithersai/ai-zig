@@ -1,4 +1,6 @@
 const std = @import("std");
+const json_value = @import("provider").json_value;
+const shared = @import("provider").shared;
 
 /// Google Vertex AI model identifiers
 pub const Models = struct {
@@ -217,6 +219,73 @@ pub const GoogleVertexImageProviderOptions = struct {
     edit: ?ImageEditConfig = null,
 };
 
+/// `provider_options` entries read by image models. The first one present is used.
+pub const image_option_names = [_][]const u8{ "googleVertex", "vertex" };
+
+/// `provider_options` entries read by embedding models. The first one present is used.
+pub const embedding_option_names = image_option_names ++ [_][]const u8{"google"};
+
+/// Read `T` from the first entry of `provider_options` listed in `names`.
+/// Option keys can be the field name or its camelCase form, and enum values the API's
+/// string or the tag name. Unknown keys are ignored and null means unset. Strings are borrowed.
+pub fn parseProviderOptions(
+    comptime T: type,
+    provider_options: ?shared.SharedV3ProviderOptions,
+    names: []const []const u8,
+) error{InvalidProviderOptions}!?T {
+    const entries = provider_options orelse return null;
+    for (names) |name| {
+        if (entries.get(name)) |values| return try parseObject(T, values);
+    }
+    return null;
+}
+
+fn parseObject(comptime T: type, values: json_value.JsonObject) error{InvalidProviderOptions}!T {
+    var result: T = .{};
+    inline for (comptime std.meta.fieldNames(T)) |name| {
+        if (values.get(name) orelse values.get(comptime camelCase(name))) |value| {
+            if (value != .null) {
+                @field(result, name) = try parseValue(@typeInfo(@FieldType(T, name)).optional.child, value);
+            }
+        }
+    }
+    return result;
+}
+
+fn parseValue(comptime T: type, value: json_value.JsonValue) error{InvalidProviderOptions}!T {
+    switch (T) {
+        []const u8 => if (value == .string) return value.string,
+        bool => if (value == .bool) return value.bool,
+        u32 => if (value == .integer) return std.math.cast(u32, value.integer) orelse error.InvalidProviderOptions,
+        f32 => switch (value) {
+            .float => |number| return @floatCast(number),
+            .integer => |number| return @floatFromInt(number),
+            else => {},
+        },
+        else => switch (@typeInfo(T)) {
+            .@"enum" => if (value == .string) {
+                for (std.enums.values(T)) |option| {
+                    if (std.mem.eql(u8, value.string, option.toString()) or
+                        std.mem.eql(u8, value.string, @tagName(option))) return option;
+                }
+            },
+            .@"struct" => if (value == .object) return parseObject(T, value.object),
+            else => @compileError("unsupported provider option type " ++ @typeName(T)),
+        },
+    }
+    return error.InvalidProviderOptions;
+}
+
+fn camelCase(comptime name: []const u8) []const u8 {
+    var out: []const u8 = "";
+    var upper = false;
+    for (name) |char| {
+        if (char != '_') out = out ++ [_]u8{if (upper) std.ascii.toUpper(char) else char};
+        upper = char == '_';
+    }
+    return out;
+}
+
 test "Models constants" {
     try std.testing.expectEqualStrings("gemini-2.5-pro", Models.gemini_2_5_pro);
     try std.testing.expectEqualStrings("gemini-2.0-flash", Models.gemini_2_0_flash);
@@ -230,4 +299,39 @@ test "TaskType toString" {
 test "EditMode toString" {
     try std.testing.expectEqualStrings("EDIT_MODE_INPAINT_INSERTION", EditMode.inpaint_insertion.toString());
     try std.testing.expectEqualStrings("EDIT_MODE_BGSWAP", EditMode.bgswap.toString());
+}
+
+test "parseProviderOptions uses the first matching entry and rejects invalid values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Options = GoogleVertexEmbeddingProviderOptions;
+
+    try std.testing.expectEqual(null, try parseProviderOptions(Options, null, &embedding_option_names));
+
+    var entries = shared.SharedV3ProviderOptions.init(allocator);
+    try entries.put("google", (try json_value.JsonValue.parse(allocator, "{\"title\":\"google\"}")).object);
+    try std.testing.expectEqual(null, try parseProviderOptions(Options, entries, &image_option_names));
+    try std.testing.expectEqualStrings("google", (try parseProviderOptions(Options, entries, &embedding_option_names)).?.title.?);
+
+    try entries.put("vertex", (try json_value.JsonValue.parse(allocator,
+        \\{"task_type":"clustering","outputDimensionality":256,"title":null,"unknown":1}
+    )).object);
+    const parsed = (try parseProviderOptions(Options, entries, &embedding_option_names)).?;
+    try std.testing.expectEqual(TaskType.clustering, parsed.task_type.?);
+    try std.testing.expectEqual(256, parsed.output_dimensionality.?);
+    try std.testing.expectEqual(null, parsed.title);
+
+    for ([_][]const u8{
+        "{\"outputDimensionality\":-1}",
+        "{\"outputDimensionality\":\"256\"}",
+        "{\"taskType\":\"NOT_A_TASK\"}",
+        "{\"autoTruncate\":1}",
+    }) |json| {
+        try entries.put("googleVertex", (try json_value.JsonValue.parse(allocator, json)).object);
+        try std.testing.expectError(
+            error.InvalidProviderOptions,
+            parseProviderOptions(Options, entries, &embedding_option_names),
+        );
+    }
 }

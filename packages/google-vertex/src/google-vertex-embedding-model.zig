@@ -73,7 +73,14 @@ pub const GoogleVertexEmbeddingModel = struct {
         callback_context: ?*anyopaque,
     ) void {
         const values = call_options.values;
-        const provider_options: ?options_mod.GoogleVertexEmbeddingProviderOptions = null;
+        const provider_options = options_mod.parseProviderOptions(
+            options_mod.GoogleVertexEmbeddingProviderOptions,
+            call_options.provider_options,
+            &options_mod.embedding_option_names,
+        ) catch |err| {
+            callback(callback_context, .{ .failure = err });
+            return;
+        };
         // Use arena for request processing
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -160,22 +167,14 @@ pub const GoogleVertexEmbeddingModel = struct {
         }
 
         // Get headers
-        var headers = if (self.config.headers_fn) |headers_fn|
-            headers_fn(&self.config, request_allocator) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            }
-        else
-            std.StringHashMap([]const u8).init(request_allocator);
-
-        headers.put("Content-Type", "application/json") catch |err| {
+        const headers = self.config.requestHeaders(request_allocator, call_options.headers) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
 
         // Serialize request body
         var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
-        std.json.Stringify.value(.{ .object = body }, .{}, &body_buffer.writer) catch |err| {
+        std.json.Stringify.value(std.json.Value{ .object = body }, .{}, &body_buffer.writer) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -202,7 +201,7 @@ pub const GoogleVertexEmbeddingModel = struct {
         // Create context for callback
         const ResponseContext = struct {
             response_body: ?[]const u8 = null,
-            response_error: ?provider_utils.HttpError = null,
+            failed: bool = false,
         };
         var response_ctx = ResponseContext{};
 
@@ -218,20 +217,21 @@ pub const GoogleVertexEmbeddingModel = struct {
             struct {
                 fn onResponse(ctx: ?*anyopaque, response: provider_utils.HttpResponse) void {
                     const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
+                    rctx.failed = !response.isSuccess();
                     rctx.response_body = response.body;
                 }
             }.onResponse,
             struct {
-                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
+                fn onError(ctx: ?*anyopaque, _: provider_utils.HttpError) void {
                     const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
-                    rctx.response_error = err;
+                    rctx.failed = true;
                 }
             }.onError,
             &response_ctx,
         );
 
         // Check for errors
-        if (response_ctx.response_error != null) {
+        if (response_ctx.failed) {
             callback(callback_context, .{ .failure = error.HttpRequestFailed });
             return;
         }
@@ -260,7 +260,7 @@ pub const GoogleVertexEmbeddingModel = struct {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
-                        embed_list.append(result_allocator, .{ .embedding = .{ .float = values_copy } }) catch |err| {
+                        embed_list.append(result_allocator, values_copy) catch |err| {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };

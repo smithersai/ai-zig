@@ -1,7 +1,7 @@
 const std = @import("std");
 const provider_utils = @import("provider-utils");
-const provider_v3 = @import("../../provider/src/provider/v3/index.zig");
-const lm = @import("../../provider/src/language-model/v3/index.zig");
+const provider_v3 = @import("provider").provider;
+const lm = @import("provider").language_model;
 
 const config_mod = @import("bedrock-config.zig");
 const chat_model = @import("bedrock-chat-language-model.zig");
@@ -46,6 +46,7 @@ pub const AmazonBedrockProvider = struct {
     settings: AmazonBedrockProviderSettings,
     region: []const u8,
     base_url: []const u8,
+    owned_base_url: ?[]const u8 = null,
 
     pub const specification_version = "v3";
 
@@ -53,23 +54,24 @@ pub const AmazonBedrockProvider = struct {
     pub fn init(allocator: std.mem.Allocator, settings: AmazonBedrockProviderSettings) Self {
         const region = settings.region orelse getRegionFromEnv() orelse "us-east-1";
 
-        const base_url = settings.base_url orelse blk: {
-            break :blk config_mod.buildBedrockRuntimeUrl(allocator, region) catch
-                "https://bedrock-runtime.us-east-1.amazonaws.com";
-        };
+        const owned_base_url = if (settings.base_url == null)
+            config_mod.buildBedrockRuntimeUrl(allocator, region) catch null
+        else
+            null;
 
         return .{
             .allocator = allocator,
             .settings = settings,
             .region = region,
-            .base_url = base_url,
+            .base_url = settings.base_url orelse owned_base_url orelse "https://bedrock-runtime.us-east-1.amazonaws.com",
+            .owned_base_url = owned_base_url,
         };
     }
 
-    /// Deinitialize the provider
+    /// Models borrow the provider's URL. Deinitialize the provider after its models.
     pub fn deinit(self: *Self) void {
-        _ = self;
-        // Clean up any allocated resources
+        if (self.owned_base_url) |url| self.allocator.free(url);
+        self.owned_base_url = null;
     }
 
     /// Get the provider name
@@ -271,3 +273,11 @@ test "AmazonBedrockProvider embedding model" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "AmazonBedrockProvider borrows a caller-provided base URL" {
+    const url = "https://example.invalid";
+    var provider = AmazonBedrockProvider.init(std.testing.allocator, .{ .base_url = url });
+    defer provider.deinit();
+    try std.testing.expectEqualStrings(url, provider.base_url);
+    try std.testing.expect(provider.owned_base_url == null);
+}

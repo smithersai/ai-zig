@@ -55,4 +55,5 @@ pub const VertexPredictImageResponse = response.VertexPredictImageResponse;
 test {
     // Run all module tests
     @import("std").testing.refAllDecls(@This());
+    _ = @import("google-vertex-model-call-test.zig");
 }

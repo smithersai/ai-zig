@@ -14,7 +14,9 @@ const google_config = @import("google").config;
 
 /// Google Vertex AI Provider settings
 pub const GoogleVertexProviderSettings = struct {
-    /// API key for express mode authentication
+    /// API key for express mode, sent as `x-goog-api-key`. Defaults to `GOOGLE_VERTEX_API_KEY`.
+    /// Without a key, requests go to `project` and `location` and need an `Authorization`
+    /// header from `headers` or the call options.
     api_key: ?[]const u8 = null,
 
     /// Google Cloud project ID
@@ -26,7 +28,8 @@ pub const GoogleVertexProviderSettings = struct {
     /// Base URL for API calls (overrides default)
     base_url: ?[]const u8 = null,
 
-    /// Custom headers to include in the requests
+    /// Custom headers to include in the requests. They replace headers set by the provider,
+    /// and headers in the call options replace them. The map must outlive the provider.
     headers: ?std.StringHashMap([]const u8) = null,
 
     /// HTTP client for making requests
@@ -43,7 +46,10 @@ pub const GoogleVertexProvider = struct {
     allocator: std.mem.Allocator,
     settings: GoogleVertexProviderSettings,
     base_url: []const u8,
+    owned_base_url: ?[]const u8 = null,
     api_key: ?[]const u8,
+    /// Models returned through `asProvider`, along with their IDs
+    model_arena: std.heap.ArenaAllocator,
 
     pub const specification_version = "v3";
 
@@ -57,27 +63,28 @@ pub const GoogleVertexProvider = struct {
         const location = settings.location orelse getLocationFromEnv() orelse "us-central1";
 
         // Build base URL
-        const base_url = settings.base_url orelse blk: {
-            if (api_key != null) {
-                break :blk config_mod.express_mode_base_url;
-            }
-            // For non-express mode, we need to build the URL
-            // This would normally be done with the project/location
-            break :blk buildDefaultBaseUrl(allocator, project, location) catch config_mod.express_mode_base_url;
-        };
+        const owned_base_url = if (settings.base_url == null and api_key == null)
+            buildDefaultBaseUrl(allocator, project, location) catch null
+        else
+            null;
 
         return .{
             .allocator = allocator,
             .settings = settings,
-            .base_url = base_url,
+            .base_url = settings.base_url orelse owned_base_url orelse config_mod.express_mode_base_url,
+            .owned_base_url = owned_base_url,
             .api_key = api_key,
+            .model_arena = .init(allocator),
         };
     }
 
-    /// Deinitialize the provider
+    /// Free the models returned through `asProvider` and the provider's URL.
+    /// Every model borrows from the provider, so stop using them first.
     pub fn deinit(self: *Self) void {
-        _ = self;
-        // Clean up any allocated resources
+        self.model_arena.deinit();
+        self.model_arena = .init(self.allocator);
+        if (self.owned_base_url) |url| self.allocator.free(url);
+        self.owned_base_url = null;
     }
 
     /// Get the provider name
@@ -99,13 +106,18 @@ pub const GoogleVertexProvider = struct {
 
     /// Build config for language model
     fn buildLanguageModelConfig(self: *Self) google_config.GoogleGenerativeAIConfig {
-        return .{
+        var config: google_config.GoogleGenerativeAIConfig = .{
             .provider = "google.vertex.chat",
             .base_url = self.base_url,
             .headers_fn = getHeadersFn,
             .http_client = self.settings.http_client,
             .generate_id = self.settings.generate_id,
         };
+        if (comptime google_config_has_credentials) {
+            config.api_key = self.api_key;
+            config.headers = self.settings.headers;
+        }
+        return config;
     }
 
     // -- Embedding Models --
@@ -130,6 +142,8 @@ pub const GoogleVertexProvider = struct {
             .provider = "google.vertex.embedding",
             .base_url = self.base_url,
             .headers_fn = getVertexHeadersFn,
+            .api_key = self.api_key,
+            .headers = self.settings.headers,
             .http_client = self.settings.http_client,
             .generate_id = self.settings.generate_id,
         };
@@ -157,6 +171,8 @@ pub const GoogleVertexProvider = struct {
             .provider = "google.vertex.image",
             .base_url = self.base_url,
             .headers_fn = getVertexHeadersFn,
+            .api_key = self.api_key,
+            .headers = self.settings.headers,
             .http_client = self.settings.http_client,
             .generate_id = self.settings.generate_id,
         };
@@ -164,7 +180,8 @@ pub const GoogleVertexProvider = struct {
 
     // -- ProviderV3 Interface --
 
-    /// Convert to ProviderV3 interface
+    /// Convert to ProviderV3 interface. The provider owns the models it returns and keeps
+    /// them until `deinit`, so it must stay at the same address and outlive them.
     pub fn asProvider(self: *Self) provider_v3.ProviderV3 {
         return .{
             .vtable = &vtable,
@@ -180,21 +197,30 @@ pub const GoogleVertexProvider = struct {
         .transcriptionModel = transcriptionModelVtable,
     };
 
+    /// Move a model to provider-owned memory, because its interface keeps a pointer to it
+    fn ownModel(self: *Self, model: anytype) error{OutOfMemory}!*@TypeOf(model) {
+        const arena = self.model_arena.allocator();
+        const owned = try arena.create(@TypeOf(model));
+        owned.* = model;
+        owned.model_id = try arena.dupe(u8, model.model_id);
+        return owned;
+    }
+
     fn languageModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.LanguageModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.languageModel(model_id);
+        const model = self.ownModel(self.languageModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asLanguageModel() };
     }
 
     fn embeddingModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.EmbeddingModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.embeddingModel(model_id);
+        const model = self.ownModel(self.embeddingModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asEmbeddingModel() };
     }
 
     fn imageModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.ImageModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.imageModel(model_id);
+        const model = self.ownModel(self.imageModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asImageModel() };
     }
 
@@ -229,29 +255,34 @@ fn buildDefaultBaseUrl(allocator: std.mem.Allocator, project: []const u8, locati
     return config_mod.buildBaseUrl(allocator, project, location, null);
 }
 
+/// The shared Google language model takes credentials through config fields that
+/// https://github.com/smithersai/ai-zig/pull/12 adds. Its interface doesn't compile before that.
+const google_config_has_credentials = @hasField(google_config.GoogleGenerativeAIConfig, "api_key");
+
 /// Headers function for Google AI config.
 /// Caller owns the returned HashMap and must call deinit() when done.
 fn getHeadersFn(config: *const google_config.GoogleGenerativeAIConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
-    _ = config;
-    var headers = std.StringHashMap([]const u8).init(allocator);
-    errdefer headers.deinit();
-
-    // Add content-type
-    try headers.put("Content-Type", "application/json");
-
-    return headers;
+    if (comptime google_config_has_credentials) return buildHeaders(allocator, config.api_key, config.headers);
+    return buildHeaders(allocator, null, null);
 }
 
 /// Headers function for Vertex config.
 /// Caller owns the returned HashMap and must call deinit() when done.
 fn getVertexHeadersFn(config: *const config_mod.GoogleVertexConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
-    _ = config;
+    return buildHeaders(allocator, config.api_key, config.headers);
+}
+
+fn buildHeaders(
+    allocator: std.mem.Allocator,
+    api_key: ?[]const u8,
+    extra: ?std.StringHashMap([]const u8),
+) error{OutOfMemory}!std.StringHashMap([]const u8) {
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
 
-    // Add content-type
+    if (api_key) |key| try headers.put("x-goog-api-key", key);
     try headers.put("Content-Type", "application/json");
-
+    if (extra) |configured| try config_mod.mergeHeaders(&headers, configured);
     return headers;
 }
 
@@ -320,3 +351,36 @@ test "GoogleVertexProvider image model" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "GoogleVertexProvider borrows a caller-provided base URL" {
+    const url = "https://example.invalid";
+    var provider = GoogleVertexProvider.init(std.testing.allocator, .{ .base_url = url });
+    defer provider.deinit();
+    try std.testing.expectEqualStrings(url, provider.base_url);
+    try std.testing.expect(provider.owned_base_url == null);
+}
+
+test "GoogleVertexProvider borrows the express mode URL" {
+    var provider = GoogleVertexProvider.init(std.testing.allocator, .{ .api_key = "test" });
+    defer provider.deinit();
+    try std.testing.expectEqualStrings(config_mod.express_mode_base_url, provider.base_url);
+    try std.testing.expect(provider.owned_base_url == null);
+}
+
+test "models from the provider interface stay valid until deinit" {
+    var provider = GoogleVertexProvider.init(std.testing.allocator, .{ .api_key = "dummy-key" });
+    defer provider.deinit();
+
+    // Calls the vtable functions directly because `asProvider` also needs the language model.
+    var model_id = "text-embedding-004".*;
+    const first = GoogleVertexProvider.embeddingModelVtable(&provider, &model_id).success;
+    @memset(&model_id, 'x');
+    const second = GoogleVertexProvider.embeddingModelVtable(&provider, "text-embedding-005").success;
+    const images = GoogleVertexProvider.imageModelVtable(&provider, "imagen-3.0-generate-001").success;
+
+    try std.testing.expectEqualStrings("text-embedding-004", first.getModelId());
+    try std.testing.expectEqualStrings("text-embedding-005", second.getModelId());
+    try std.testing.expectEqualStrings("google.vertex.embedding", first.getProvider());
+    try std.testing.expectEqualStrings("imagen-3.0-generate-001", images.getModelId());
+    try std.testing.expectEqualStrings("google.vertex.image", images.getProvider());
+}
