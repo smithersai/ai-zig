@@ -91,3 +91,13 @@ test "ToolExecutionResult error" {
         },
     }
 }
+
+test "Tool creation preserves required approval" {
+    const tool = ai.Tool.create(.{
+        .name = "update_record",
+        .parameters = std.json.Value{ .object = std.json.ObjectMap.empty },
+        .requires_approval = .always,
+    });
+
+    try testing.expect(tool.requires_approval == .always);
+}
