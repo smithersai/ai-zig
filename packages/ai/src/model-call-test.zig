@@ -8,11 +8,13 @@ const CallOptions = provider_types.LanguageModelV3CallOptions;
 const Content = provider_types.LanguageModelV3Content;
 const LanguageModelV3 = provider_types.LanguageModelV3;
 const LanguageModelV3Usage = provider_types.LanguageModelV3Usage;
+const StreamMetadata = @FieldType(provider_types.LanguageModelV3StreamPart, "response_metadata");
 
 const ScriptedModel = struct {
     const Self = @This();
 
     replies: []const []const Content,
+    stream_metadata: []const StreamMetadata = &.{},
     /// Inspects what the model was sent, given the index of the call
     check: *const fn (call: usize, options: CallOptions) anyerror!void = noCheck,
     check_error: ?anyerror = null,
@@ -76,18 +78,31 @@ const ScriptedModel = struct {
     }
 
     pub fn doStream(self: *Self, options: CallOptions, allocator: std.mem.Allocator, callbacks: LanguageModelV3.StreamCallbacks) void {
+        const call_index = self.calls;
         const reply = self.next(options) orelse return callbacks.on_error(callbacks.ctx, error.OutOfReplies);
+        if (call_index < self.stream_metadata.len) {
+            callbacks.on_part(callbacks.ctx, .{ .response_metadata = self.stream_metadata[call_index] });
+        }
         for (reply) |item| switch (item) {
             .text => |text| for (0..text.text.len) |i| {
                 const delta = allocator.dupe(u8, text.text[i .. i + 1]) catch @panic("OOM in test");
                 callbacks.on_part(callbacks.ctx, provider_types.language_model.textDelta("0", delta));
             },
+            .reasoning => |reasoning| callbacks.on_part(callbacks.ctx, .{ .reasoning_delta = .{
+                .id = "reasoning",
+                .delta = reasoning.text,
+            } }),
             .tool_call => |call| {
-                callbacks.on_part(callbacks.ctx, .{ .tool_input_start = .{ .id = call.tool_call_id, .tool_name = call.tool_name } });
+                callbacks.on_part(callbacks.ctx, .{ .tool_input_start = .{
+                    .id = call.tool_call_id,
+                    .tool_name = call.tool_name,
+                    .provider_executed = call.provider_executed,
+                } });
                 callbacks.on_part(callbacks.ctx, .{ .tool_input_delta = .{ .id = call.tool_call_id, .delta = call.input } });
                 callbacks.on_part(callbacks.ctx, .{ .tool_input_end = .{ .id = call.tool_call_id } });
                 callbacks.on_part(callbacks.ctx, .{ .tool_call = call });
             },
+            .tool_result => |result| callbacks.on_part(callbacks.ctx, .{ .tool_result = result }),
             else => {},
         };
         callbacks.on_part(callbacks.ctx, .{ .finish = .{
@@ -168,6 +183,90 @@ test "generateText runs tools and answers from their results" {
     try testing.expectEqualStrings("Checking. ", result.steps[0].text);
     try testing.expectEqualStrings("sunny in Oslo", result.steps[0].tool_results[0].output.string);
     try testing.expectEqual(6, result.total_usage.input_tokens.?);
+}
+
+const provider_weather_tool = ai.ToolDefinition{
+    .name = "forecast",
+    .parameters = .{ .object = .empty },
+    .execute = struct {
+        fn execute(_: std.json.Value, _: ?*anyopaque) anyerror!std.json.Value {
+            return error.UnexpectedProviderToolExecution;
+        }
+    }.execute,
+};
+
+const provider_weather_call: Content = .{ .tool_call = .{
+    .tool_call_id = "provider-call",
+    .tool_name = "forecast",
+    .input = "{\"city\":\"Rome\"}",
+    .provider_executed = true,
+} };
+
+const provider_weather_result: Content = .{ .tool_result = .{
+    .tool_call_id = "provider-call",
+    .tool_name = "forecast",
+    .result = .{ .string = "rain in Rome" },
+} };
+
+const mixed_weather_replies = [_][]const Content{
+    &.{
+        provider_types.language_model.reasoningContent("Check both. "),
+        provider_weather_call,
+        provider_types.language_model.toolCallContent("local-call", "weather", "{\"city\":\"Oslo\"}"),
+        provider_weather_result,
+    },
+    &.{
+        provider_types.language_model.reasoningContent("Summarize."),
+        provider_types.language_model.textContent("Oslo is sunny and Rome is rainy."),
+    },
+};
+
+fn checkMixedWeatherCall(call: usize, options: CallOptions) anyerror!void {
+    if (call == 0) return testing.expectEqual(1, options.prompt.len);
+
+    try testing.expectEqual(3, options.prompt.len);
+    const assistant = options.prompt[1].content.assistant;
+    try testing.expectEqual(4, assistant.len);
+    try testing.expectEqualStrings("Check both. ", assistant[0].reasoning.text);
+    try testing.expectEqualStrings("provider-call", assistant[1].tool_call.tool_call_id);
+    try testing.expect(assistant[1].tool_call.provider_executed);
+    try testing.expectEqualStrings("local-call", assistant[2].tool_call.tool_call_id);
+    try testing.expect(!assistant[2].tool_call.provider_executed);
+    try testing.expectEqualStrings("provider-call", assistant[3].tool_result.tool_call_id);
+    try testing.expectEqualStrings("rain in Rome", assistant[3].tool_result.output.text.value);
+
+    const local = options.prompt[2].content.tool;
+    try testing.expectEqual(1, local.len);
+    try testing.expectEqualStrings("local-call", local[0].tool_call_id);
+    try testing.expectEqualStrings("sunny in Oslo", local[0].output.text.value);
+}
+
+fn expectMixedWeatherResults(results: []const ai.ToolResult) !void {
+    try testing.expectEqual(2, results.len);
+    try testing.expectEqualStrings("provider-call", results[0].tool_call_id);
+    try testing.expectEqualStrings("rain in Rome", results[0].output.string);
+    try testing.expectEqualStrings("local-call", results[1].tool_call_id);
+    try testing.expectEqualStrings("sunny in Oslo", results[1].output.string);
+}
+
+test "generateText carries provider tool results alongside local tool output" {
+    var scripted = ScriptedModel{ .replies = &mixed_weather_replies, .check = checkMixedWeatherCall };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var runs: usize = 0;
+    var result = try ai.generateText(testing.allocator, .{
+        .model = &model,
+        .prompt = "Weather in Oslo and Rome?",
+        .tools = &.{ weather_tool, provider_weather_tool },
+        .max_steps = 2,
+        .context = &runs,
+    });
+    defer result.deinit(testing.allocator);
+
+    try scripted.expectCalls(2);
+    try testing.expectEqual(1, runs);
+    try testing.expectEqual(2, result.steps.len);
+    try expectMixedWeatherResults(result.steps[0].tool_results);
+    try testing.expectEqualStrings("Oslo is sunny and Rome is rainy.", result.text);
 }
 
 test "generateText returns calls it cannot run" {
@@ -292,7 +391,11 @@ const StreamLog = struct {
 };
 
 test "streamText runs tools and streams the answer" {
-    var scripted = ScriptedModel{ .replies = &weather_replies, .check = checkWeatherCall };
+    var scripted = ScriptedModel{
+        .replies = &weather_replies,
+        .check = checkWeatherCall,
+        .stream_metadata = &.{.{ .id = "first", .model_id = "weather-model", .timestamp = 123 }},
+    };
     var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
     var runs: usize = 0;
     var log: StreamLog = .{};
@@ -311,6 +414,7 @@ test "streamText runs tools and streams the answer" {
     }
 
     try scripted.expectCalls(2);
+    try testing.expectEqual(2, runs);
     try testing.expectEqual(null, log.failure);
     try testing.expectEqualStrings("Checking. " ++
         "<start weather><args {\"city\":\"Oslo\"}><call Oslo>" ++
@@ -320,6 +424,100 @@ test "streamText runs tools and streams the answer" {
     try testing.expectEqual(2, result.steps.items.len);
     try testing.expectEqual(10, result.total_usage.output_tokens.?);
     try testing.expectEqualStrings("Oslo", result.tool_calls.items[0].input.object.get("city").?.string);
+    try testing.expectEqual(null, result.steps.items[1].reasoning_text);
+    try testing.expectEqualStrings("first", result.steps.items[0].response.id);
+    try testing.expectEqualStrings("", result.steps.items[1].response.id);
+    try testing.expectEqualStrings("scripted-model", result.steps.items[1].response.model_id);
+    try testing.expectEqual(0, result.steps.items[1].response.timestamp);
+    try testing.expectEqualStrings("first", result.response.?.id);
+}
+
+test "streamText carries provider tool results alongside local tool output" {
+    var scripted = ScriptedModel{
+        .replies = &mixed_weather_replies,
+        .check = checkMixedWeatherCall,
+        .stream_metadata = &.{
+            .{ .id = "mixed-1", .model_id = "mixed-model-1", .timestamp = 100 },
+            .{ .id = "mixed-2", .model_id = "mixed-model-2", .timestamp = 200 },
+        },
+    };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var runs: usize = 0;
+    var log: StreamLog = .{};
+    defer log.deinit();
+    const result = try ai.streamText(testing.allocator, .{
+        .model = &model,
+        .prompt = "Weather in Oslo and Rome?",
+        .tools = &.{ weather_tool, provider_weather_tool },
+        .max_steps = 2,
+        .context = &runs,
+        .callbacks = .{ .on_part = StreamLog.onPart, .on_error = StreamLog.onError, .on_complete = StreamLog.onComplete, .context = &log },
+    });
+    defer {
+        result.deinit();
+        testing.allocator.destroy(result);
+    }
+
+    try scripted.expectCalls(2);
+    try testing.expectEqual(null, log.failure);
+    try testing.expectEqual(1, runs);
+    try testing.expectEqualStrings("Oslo is sunny and Rome is rainy.", result.getText());
+    try testing.expectEqualStrings("Check both. Summarize.", result.getReasoningText().?);
+    try testing.expectEqual(2, result.steps.items.len);
+    const first = result.steps.items[0];
+    const second = result.steps.items[1];
+    try expectMixedWeatherResults(first.tool_results);
+    try expectMixedWeatherResults(result.tool_results.items);
+    try testing.expectEqual(0, second.tool_results.len);
+    try testing.expectEqualStrings("Check both. ", first.reasoning_text.?);
+    try testing.expectEqualStrings("Summarize.", second.reasoning_text.?);
+    try testing.expectEqualStrings("mixed-1", first.response.id);
+    try testing.expectEqualStrings("mixed-model-1", first.response.model_id);
+    try testing.expectEqual(100, first.response.timestamp);
+    try testing.expectEqualStrings("mixed-2", second.response.id);
+    try testing.expectEqualStrings("mixed-model-2", second.response.model_id);
+    try testing.expectEqual(200, second.response.timestamp);
+    try testing.expectEqualStrings("mixed-2", result.response.?.id);
+}
+
+test "streamText keeps the final provider tool result when no local tool runs" {
+    var scripted = ScriptedModel{ .replies = &.{
+        &.{
+            provider_weather_call,
+            .{ .tool_result = .{
+                .tool_call_id = "provider-call",
+                .tool_name = "forecast",
+                .result = .{ .string = "pending" },
+                .preliminary = true,
+            } },
+            provider_weather_result,
+        },
+    } };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var log: StreamLog = .{};
+    defer log.deinit();
+    const result = try ai.streamText(testing.allocator, .{
+        .model = &model,
+        .prompt = "Weather in Rome?",
+        .tools = &.{provider_weather_tool},
+        .max_steps = 2,
+        .callbacks = .{ .on_part = StreamLog.onPart, .on_error = StreamLog.onError, .on_complete = StreamLog.onComplete, .context = &log },
+    });
+    defer {
+        result.deinit();
+        testing.allocator.destroy(result);
+    }
+
+    try scripted.expectCalls(1);
+    try testing.expectEqual(null, log.failure);
+    try testing.expectEqualStrings("<start forecast><args {\"city\":\"Rome\"}><call Rome>" ++
+        "<result rain in Rome><finish 5><complete>", log.text.items);
+    try testing.expectEqual(1, result.steps.items.len);
+    const step = result.steps.items[0];
+    try testing.expectEqual(1, step.tool_results.len);
+    try testing.expectEqual(2, step.content.len);
+    try testing.expectEqualStrings("provider-call", step.content[1].tool_result.tool_call_id);
+    try testing.expectEqualStrings("rain in Rome", step.content[1].tool_result.output.string);
 }
 
 test "generateObject uses messages and owns its text" {

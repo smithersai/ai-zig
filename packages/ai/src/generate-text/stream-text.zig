@@ -176,7 +176,7 @@ pub const StreamTextResult = struct {
     /// Total usage across all steps
     total_usage: LanguageModelUsage = .{},
 
-    /// Response metadata
+    /// Latest response metadata supplied by the provider
     response: ?ResponseMetadata = null,
 
     /// Whether streaming is complete
@@ -283,6 +283,7 @@ const StepBridge = struct {
     result: *StreamTextResult,
     callbacks: StreamCallbacks,
     finish: ?@FieldType(provider_types.LanguageModelV3StreamPart, "finish") = null,
+    response: ?ResponseMetadata = null,
     failed: bool = false,
     completed: bool = false,
 
@@ -330,11 +331,13 @@ const StepBridge = struct {
 
     fn setResponse(self: *StepBridge, metadata: @FieldType(provider_types.LanguageModelV3StreamPart, "response_metadata")) !void {
         const owned = self.result.arena.allocator();
-        self.result.response = .{
+        const response = ResponseMetadata{
             .id = try owned.dupe(u8, metadata.id orelse ""),
             .model_id = try owned.dupe(u8, metadata.model_id orelse self.result.options.model.getModelId()),
             .timestamp = metadata.timestamp orelse provider_types.wallSeconds(),
         };
+        self.response = response;
+        self.result.response = response;
     }
 
     fn onError(ctx: ?*anyopaque, err: anyerror) void {
@@ -411,17 +414,22 @@ pub fn streamText(
         }
 
         const owned = result.arena.allocator();
+        // Only results emitted by the provider belong in assistant content.
+        const provider_results_end = result.tool_results.items.len;
         const round = model_call.executeTools(owned, options.tools, options.context, result.tool_calls.items[calls_start..]) catch |err| {
             bridge.fail(err);
             return result;
         };
         for (round.results) |tool_result| bridge.emit(.{ .tool_result = tool_result });
 
+        const reasoning = result.reasoning_text.items[reasoning_start..];
+        const step_reasoning: ?[]const u8 = if (reasoning.len == 0) null else try owned.dupe(u8, reasoning);
         const content = try stepContent(
             owned,
-            result.reasoning_text.items[reasoning_start..],
+            step_reasoning,
             result.text.items[text_start..],
             result.tool_calls.items[calls_start..],
+            result.tool_results.items[results_start..provider_results_end],
         );
         const usage = model_call.mapUsage(finish.usage);
         const finish_reason = model_call.mapFinishReason(finish.finish_reason);
@@ -429,11 +437,12 @@ pub fn streamText(
         try result.steps.append(allocator, .{
             .content = content,
             .text = try model_call.joinText(owned, content, .text),
+            .reasoning_text = step_reasoning,
             .finish_reason = finish_reason,
             .usage = usage,
             .tool_calls = try owned.dupe(ToolCall, result.tool_calls.items[calls_start..]),
             .tool_results = try owned.dupe(ToolResult, result.tool_results.items[results_start..]),
-            .response = result.response orelse .{ .id = "", .model_id = options.model.getModelId(), .timestamp = 0 },
+            .response = bridge.response orelse .{ .id = "", .model_id = options.model.getModelId(), .timestamp = 0 },
         });
 
         if (!round.can_continue or result.steps.items.len >= options.max_steps) {
@@ -456,11 +465,18 @@ pub fn streamText(
     }
 }
 
-fn stepContent(arena: std.mem.Allocator, reasoning: []const u8, text: []const u8, calls: []const ToolCall) ![]const ContentPart {
+fn stepContent(
+    arena: std.mem.Allocator,
+    reasoning: ?[]const u8,
+    text: []const u8,
+    calls: []const ToolCall,
+    provider_results: []const ToolResult,
+) ![]const ContentPart {
     var parts = std.ArrayList(ContentPart).empty;
-    if (reasoning.len > 0) try parts.append(arena, .{ .reasoning = .{ .text = try arena.dupe(u8, reasoning) } });
+    if (reasoning) |value| try parts.append(arena, .{ .reasoning = .{ .text = value } });
     if (text.len > 0) try parts.append(arena, .{ .text = .{ .text = try arena.dupe(u8, text) } });
     for (calls) |call| try parts.append(arena, .{ .tool_call = call });
+    for (provider_results) |result| try parts.append(arena, .{ .tool_result = result });
     return parts.toOwnedSlice(arena);
 }
 
