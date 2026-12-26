@@ -97,7 +97,7 @@ pub const LanguageModelV3File = struct {
             .type = self.type,
             .media_type = try allocator.dupe(u8, self.media_type),
             .data = try self.data.clone(allocator),
-            .provider_metadata = if (self.provider_metadata) |pm| try pm.clone(allocator) else null,
+            .provider_metadata = if (self.provider_metadata) |pm| try shared.cloneProviderMetadata(allocator, pm) else null,
         };
     }
 
@@ -106,7 +106,7 @@ pub const LanguageModelV3File = struct {
         allocator.free(self.media_type);
         self.data.deinit(allocator);
         if (self.provider_metadata) |*pm| {
-            pm.deinit();
+            shared.deinitProviderMetadata(allocator, pm);
         }
     }
 };

@@ -164,7 +164,9 @@ pub fn generateSpeech(
     const call_options = provider_types.SpeechModelV3CallOptions{
         .text = options.text,
         .voice = options.voice,
+        .output_format = @tagName(options.format),
         .speed = if (options.voice_settings.speed) |s| @as(f32, @floatCast(s)) else null,
+        .headers = options.headers,
         .error_diagnostic = options.error_diagnostic,
     };
 
@@ -193,7 +195,14 @@ pub fn generateSpeech(
     // Convert provider audio to ai-level GeneratedAudio
     const audio_data = switch (gen_success.audio) {
         .binary => |data| data,
-        .base64 => return GenerateSpeechError.ModelError, // TODO: decode base64
+        .base64 => |encoded| blk: {
+            const decoder = std.base64.standard.Decoder;
+            const size = decoder.calcSizeForSlice(encoded) catch return GenerateSpeechError.ModelError;
+            const buffer = try allocator.alloc(u8, size);
+            errdefer allocator.free(buffer);
+            decoder.decode(buffer, encoded) catch return GenerateSpeechError.ModelError;
+            break :blk buffer;
+        },
     };
 
     return GenerateSpeechResult{
@@ -257,13 +266,12 @@ pub const StreamSpeechOptions = struct {
     retry_policy: ?@import("../retry.zig").RetryPolicy = null,
 };
 
-/// Stream speech generation using a speech model
+/// Generate speech and deliver it through the callbacks before returning.
+/// Speech models have no streaming call, so the audio arrives as a single chunk.
 pub fn streamSpeech(
     allocator: std.mem.Allocator,
     options: StreamSpeechOptions,
 ) GenerateSpeechError!void {
-    _ = allocator;
-
     // Check request context for cancellation/timeout
     if (options.request_context) |ctx| {
         if (ctx.isDone()) return GenerateSpeechError.Cancelled;
@@ -274,8 +282,21 @@ pub fn streamSpeech(
         return GenerateSpeechError.InvalidText;
     }
 
-    // TODO: Start actual streaming
-    // For now, just call complete callback
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const result = generateSpeech(arena.allocator(), .{
+        .model = options.model,
+        .text = options.text,
+        .voice = options.voice,
+        .voice_settings = options.voice_settings,
+        .format = options.format,
+        .sample_rate = options.sample_rate,
+        .request_context = options.request_context,
+    }) catch |err| {
+        options.callbacks.on_error(err, options.callbacks.context);
+        return;
+    };
+    options.callbacks.on_chunk(result.audio.data, options.callbacks.context);
     options.callbacks.on_complete(options.callbacks.context);
 }
 

@@ -110,14 +110,17 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
 
         if (values.len == 1) {
             // Single embedding request
-            try body.put(request_allocator, "model", .{ .string = std.fmt.allocPrint(
+            body.put(request_allocator, "model", .{ .string = std.fmt.allocPrint(
                 request_allocator,
                 "models/{s}",
                 .{self.model_id},
             ) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
-            } });
+            } }) catch |err| {
+                callback(callback_context, .{ .failure = err });
+                return;
+            };
 
             var content = std.json.ObjectMap.empty;
             var parts = std.json.Array.init(request_allocator);
@@ -212,94 +215,8 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
             };
         }
 
-        // Get headers
-        var headers = if (self.config.headers_fn) |headers_fn|
-            headers_fn(&self.config, request_allocator) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            }
-        else
-            std.StringHashMap([]const u8).init(request_allocator);
-
-        headers.put("Content-Type", "application/json") catch |err| {
+        const response_body = self.config.postJson(request_allocator, url, .{ .object = body }, call_options.headers, call_options.error_diagnostic) catch |err| {
             callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        // Serialize request body
-        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
-        std.json.Stringify.value(.{ .object = body }, .{}, &body_buffer.writer) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        // Get HTTP client
-        const http_client = self.config.http_client orelse {
-            callback(callback_context, .{ .failure = error.NoHttpClient });
-            return;
-        };
-
-        // Convert headers to slice
-        var header_list = std.ArrayList(provider_utils.HttpHeader).empty;
-        var header_iter = headers.iterator();
-        while (header_iter.next()) |entry| {
-            header_list.append(request_allocator, .{
-                .name = entry.key_ptr.*,
-                .value = entry.value_ptr.*,
-            }) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            };
-        }
-
-        // Create context for callback
-        const ResponseContext = struct {
-            response_body: ?[]const u8 = null,
-            response_error: ?provider_utils.HttpError = null,
-        };
-        var response_ctx = ResponseContext{};
-
-        // Make HTTP request
-        http_client.request(
-            .{
-                .method = .POST,
-                .url = url,
-                .headers = header_list.items,
-                .body = body_buffer.written(),
-            },
-            request_allocator,
-            struct {
-                fn onResponse(ctx: ?*anyopaque, response: provider_utils.HttpResponse) void {
-                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
-                    rctx.response_body = response.body;
-                }
-            }.onResponse,
-            struct {
-                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
-                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
-                    rctx.response_error = err;
-                }
-            }.onError,
-            &response_ctx,
-        );
-
-        // Check for errors
-        if (response_ctx.response_error) |http_err| {
-            if (call_options.error_diagnostic) |diag| {
-                diag.provider = self.config.provider;
-                diag.kind = .network;
-                diag.setMessage(http_err.message);
-                if (http_err.status_code) |code| {
-                    diag.status_code = code;
-                    diag.classifyStatus();
-                }
-            }
-            callback(callback_context, .{ .failure = error.HttpRequestFailed });
-            return;
-        }
-
-        const response_body = response_ctx.response_body orelse {
-            callback(callback_context, .{ .failure = error.NoResponse });
             return;
         };
 
@@ -320,7 +237,7 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
                         callback(callback_context, .{ .failure = error.OutOfMemory });
                         return;
                     };
-                    embed_list.append(result_allocator, .{ .embedding = .{ .float = values_copy } }) catch |err| {
+                    embed_list.append(result_allocator, values_copy) catch |err| {
                         callback(callback_context, .{ .failure = err });
                         return;
                     };
@@ -341,7 +258,7 @@ pub const GoogleGenerativeAIEmbeddingModel = struct {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };
-                        embed_list.append(result_allocator, .{ .embedding = .{ .float = values_copy } }) catch |err| {
+                        embed_list.append(result_allocator, values_copy) catch |err| {
                             callback(callback_context, .{ .failure = err });
                             return;
                         };

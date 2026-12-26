@@ -13,8 +13,26 @@ pub const OpenAIConfig = struct {
     /// Function to build the full URL from path
     url_builder: ?*const fn (config: *const OpenAIConfig, path: []const u8, model_id: []const u8) []const u8 = null,
 
+    /// Like `url_builder`, for URLs that have to be allocated. Takes precedence over it.
+    /// Caller owns the returned URL.
+    build_url_fn: ?*const fn (config: *const OpenAIConfig, allocator: std.mem.Allocator, path: []const u8, model_id: []const u8) error{OutOfMemory}![]u8 = null,
+
+    /// API version and URL style, read by the Azure provider's `build_url_fn`
+    api_version: ?[]const u8 = null,
+    use_deployment_based_urls: bool = false,
+
     /// Function to get headers
     headers_fn: *const fn (*const OpenAIConfig, std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8),
+
+    /// API key, used instead of the environment
+    api_key: ?[]const u8 = null,
+
+    /// OpenAI organization and project the requests are billed to
+    organization: ?[]const u8 = null,
+    project: ?[]const u8 = null,
+
+    /// Extra headers, which replace the ones from `headers_fn`
+    headers: ?std.StringHashMap([]const u8) = null,
 
     /// HTTP client to use
     http_client: ?HttpClient = null,
@@ -33,6 +51,7 @@ pub const OpenAIConfig = struct {
 
     /// Build URL from path and model ID
     pub fn buildUrl(self: *const Self, allocator: std.mem.Allocator, path: []const u8, model_id: []const u8) ![]u8 {
+        if (self.build_url_fn) |build| return build(self, allocator, path, model_id);
         if (self.url_builder) |builder| {
             return allocator.dupe(u8, builder(self, path, model_id));
         }
@@ -41,7 +60,10 @@ pub const OpenAIConfig = struct {
 
     /// Get headers for the request
     pub fn getHeaders(self: *const Self, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
-        return self.headers_fn(self, allocator);
+        var headers = try self.headers_fn(self, allocator);
+        errdefer headers.deinit();
+        if (self.headers) |extra| try provider_utils.mergeHeaders(&headers, extra);
+        return headers;
     }
 
     /// Check if a string is a file ID based on configured prefixes

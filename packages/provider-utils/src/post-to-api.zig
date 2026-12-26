@@ -46,6 +46,23 @@ pub const ApiCallbacks = struct {
     ctx: ?*anyopaque = null,
 };
 
+/// The custom headers, after a JSON Content-Type unless they set their own
+fn jsonHeaders(
+    allocator: std.mem.Allocator,
+    custom_headers: ?[]const http_client.HttpClient.Header,
+) !std.ArrayList(http_client.HttpClient.Header) {
+    const custom = custom_headers orelse &.{};
+    var headers = std.ArrayList(http_client.HttpClient.Header).empty;
+    errdefer headers.deinit(allocator);
+    for (custom) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "Content-Type")) break;
+    } else {
+        try headers.append(allocator, .{ .name = "Content-Type", .value = "application/json" });
+    }
+    try headers.appendSlice(allocator, custom);
+    return headers;
+}
+
 /// Post JSON data to an API endpoint
 pub fn postJsonToApi(
     client: http_client.HttpClient,
@@ -64,15 +81,8 @@ pub fn postJsonToApi(
         return;
     };
 
-    // Build headers list
-    var headers_list = std.ArrayList(http_client.HttpClient.Header).empty;
-    defer headers_list.deinit(allocator);
-
-    // Add Content-Type header
-    headers_list.append(allocator, .{
-        .name = "Content-Type",
-        .value = "application/json",
-    }) catch {
+    // A custom Content-Type replaces the default
+    var headers_list = jsonHeaders(allocator, options.headers) catch {
         allocator.free(body);
         callbacks.on_error(callbacks.ctx, .{
             .info = errors.ApiCallError.init(.{
@@ -82,22 +92,7 @@ pub fn postJsonToApi(
         });
         return;
     };
-
-    // Add custom headers
-    if (options.headers) |custom_headers| {
-        for (custom_headers) |h| {
-            headers_list.append(allocator, h) catch {
-                allocator.free(body);
-                callbacks.on_error(callbacks.ctx, .{
-                    .info = errors.ApiCallError.init(.{
-                        .message = "Failed to allocate headers",
-                        .url = options.url,
-                    }),
-                });
-                return;
-            };
-        }
-    }
+    defer headers_list.deinit(allocator);
 
     // Create context for callbacks
     const CallbackContext = struct {
@@ -343,15 +338,8 @@ pub fn postJsonToApiStreaming(
         return;
     };
 
-    // Build headers list
-    var headers_list = std.ArrayList(http_client.HttpClient.Header).empty;
-    defer headers_list.deinit(allocator);
-
-    // Add Content-Type header
-    headers_list.append(allocator, .{
-        .name = "Content-Type",
-        .value = "application/json",
-    }) catch {
+    // A custom Content-Type replaces the default
+    var headers_list = jsonHeaders(allocator, options.headers) catch {
         allocator.free(body);
         callbacks.on_error(callbacks.ctx, .{
             .info = errors.ApiCallError.init(.{
@@ -361,22 +349,7 @@ pub fn postJsonToApiStreaming(
         });
         return;
     };
-
-    // Add custom headers
-    if (options.headers) |custom_headers| {
-        for (custom_headers) |h| {
-            headers_list.append(allocator, h) catch {
-                allocator.free(body);
-                callbacks.on_error(callbacks.ctx, .{
-                    .info = errors.ApiCallError.init(.{
-                        .message = "Failed to allocate headers",
-                        .url = options.url,
-                    }),
-                });
-                return;
-            };
-        }
-    }
+    defer headers_list.deinit(allocator);
 
     // Create context for callbacks
     const CallbackContext = struct {
@@ -520,4 +493,40 @@ test "rejects response exceeding max size" {
 
     try std.testing.expect(error_received);
     try std.testing.expect(std.mem.indexOf(u8, error_message, "exceeds maximum") != null);
+}
+
+test "a custom Content-Type replaces the JSON default" {
+    const Header = http_client.HttpClient.Header;
+    const Ignore = struct {
+        fn success(_: ?*anyopaque, _: ApiResponse) void {}
+        fn chunk(_: ?*anyopaque, _: []const u8) void {}
+        fn complete(_: ?*anyopaque) void {}
+        fn failure(_: ?*anyopaque, _: ApiError) void {}
+    };
+    var mock = mock_client_mod.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+
+    const custom = [_]Header{
+        .{ .name = "content-type", .value = "application/vnd.test+json" },
+        .{ .name = "X-Tag", .value = "a" },
+        .{ .name = "X-Tag", .value = "b" },
+    };
+    const cases = [_]struct { headers: ?[]const Header, count: usize, content_type: []const u8 }{
+        .{ .headers = null, .count = 1, .content_type = "application/json" },
+        .{ .headers = custom[1..], .count = 3, .content_type = "application/json" },
+        .{ .headers = &custom, .count = 3, .content_type = "application/vnd.test+json" },
+    };
+    for (cases) |case| {
+        const options: PostJsonToApiOptions = .{ .url = "https://fixture.invalid", .headers = case.headers, .body = .{ .string = "x" } };
+        for ([_]bool{ false, true }) |stream| {
+            if (stream) {
+                postJsonToApiStreaming(mock.asInterface(), options, std.testing.allocator, .{ .on_chunk = Ignore.chunk, .on_complete = Ignore.complete, .on_error = Ignore.failure });
+            } else {
+                postJsonToApi(mock.asInterface(), options, std.testing.allocator, .{ .on_success = Ignore.success, .on_error = Ignore.failure });
+            }
+            const sent = mock.lastRequest().?;
+            try std.testing.expectEqual(case.count, sent.headers.len);
+            try std.testing.expectEqualStrings(case.content_type, sent.header("Content-Type").?);
+        }
+    }
 }

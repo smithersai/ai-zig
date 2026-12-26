@@ -20,6 +20,12 @@ pub const AzureOpenAIConfig = struct {
     /// Caller owns the returned HashMap and must call deinit() when done.
     headers_fn: ?*const fn (*const AzureOpenAIConfig, std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) = null,
 
+    /// API key, used instead of the environment
+    api_key: ?[]const u8 = null,
+
+    /// Extra headers, which replace the ones from `headers_fn`
+    headers: ?std.StringHashMap([]const u8) = null,
+
     /// Custom HTTP client
     http_client: ?HttpClient = null,
 
@@ -33,7 +39,7 @@ pub fn buildAzureUrl(
     config: *const AzureOpenAIConfig,
     path: []const u8,
     model_id: []const u8,
-) ![]const u8 {
+) error{OutOfMemory}![]u8 {
     if (config.use_deployment_based_urls) {
         // Use deployment-based format: {baseURL}/deployments/{deploymentId}{path}?api-version={apiVersion}
         return try std.fmt.allocPrint(
@@ -44,10 +50,12 @@ pub fn buildAzureUrl(
     }
 
     // Use v1 API format: {baseURL}/v1{path}?api-version={apiVersion}
+    // A base URL that already ends in /v1 is used as is
+    const version_path = if (std.mem.endsWith(u8, config.base_url, "/v1")) "" else "/v1";
     return try std.fmt.allocPrint(
         allocator,
-        "{s}/v1{s}?api-version={s}",
-        .{ config.base_url, path, config.api_version },
+        "{s}{s}{s}?api-version={s}",
+        .{ config.base_url, version_path, path, config.api_version },
     );
 }
 

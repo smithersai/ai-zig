@@ -140,7 +140,8 @@ pub fn prepareTools(
         for (tools_list) |tool| {
             switch (tool) {
                 .provider => |prov| {
-                    if (std.mem.eql(u8, prov.name, "google.google_search")) {
+                    const id = if (std.mem.startsWith(u8, prov.id, "google.")) prov.id else prov.name;
+                    if (std.mem.eql(u8, id, "google.google_search")) {
                         if (is_gemini_2_or_newer) {
                             try provider_tools.append(allocator, .{ .google_search = .{} });
                         } else if (supports_dynamic_retrieval) {
@@ -154,7 +155,7 @@ pub fn prepareTools(
                                 .google_search_retrieval = .{},
                             });
                         }
-                    } else if (std.mem.eql(u8, prov.name, "google.enterprise_web_search")) {
+                    } else if (std.mem.eql(u8, id, "google.enterprise_web_search")) {
                         if (is_gemini_2_or_newer) {
                             try provider_tools.append(allocator, .{ .enterprise_web_search = .{} });
                         } else {
@@ -164,7 +165,7 @@ pub fn prepareTools(
                                 },
                             });
                         }
-                    } else if (std.mem.eql(u8, prov.name, "google.url_context")) {
+                    } else if (std.mem.eql(u8, id, "google.url_context")) {
                         if (is_gemini_2_or_newer) {
                             try provider_tools.append(allocator, .{ .url_context = .{} });
                         } else {
@@ -174,7 +175,7 @@ pub fn prepareTools(
                                 },
                             });
                         }
-                    } else if (std.mem.eql(u8, prov.name, "google.code_execution")) {
+                    } else if (std.mem.eql(u8, id, "google.code_execution")) {
                         if (is_gemini_2_or_newer) {
                             try provider_tools.append(allocator, .{ .code_execution = .{} });
                         } else {
@@ -184,7 +185,7 @@ pub fn prepareTools(
                                 },
                             });
                         }
-                    } else if (std.mem.eql(u8, prov.name, "google.file_search")) {
+                    } else if (std.mem.eql(u8, id, "google.file_search")) {
                         if (supports_file_search) {
                             try provider_tools.append(allocator, .{ .file_search = .{} });
                         } else {
@@ -194,7 +195,7 @@ pub fn prepareTools(
                                 },
                             });
                         }
-                    } else if (std.mem.eql(u8, prov.name, "google.google_maps")) {
+                    } else if (std.mem.eql(u8, id, "google.google_maps")) {
                         if (is_gemini_2_or_newer) {
                             try provider_tools.append(allocator, .{ .google_maps = .{} });
                         } else {
@@ -270,7 +271,7 @@ pub fn prepareTools(
             .tool => |t| .{
                 .function_calling_config = .{
                     .mode = .any,
-                    .allowed_function_names = &[_][]const u8{t.tool_name},
+                    .allowed_function_names = try allocator.dupe([]const u8, &.{t.tool_name}),
                 },
             },
         };
@@ -294,6 +295,11 @@ pub fn freePrepareToolsResult(allocator: std.mem.Allocator, result: *PrepareTool
     }
     if (result.provider_tools) |tools| {
         allocator.free(tools);
+    }
+    if (result.tool_config) |tool_config| {
+        if (tool_config.function_calling_config) |config| {
+            if (config.allowed_function_names) |names| allocator.free(names);
+        }
     }
     allocator.free(result.tool_warnings);
 }
@@ -331,4 +337,30 @@ test "prepareTools with function tool" {
     try std.testing.expect(result.function_declarations != null);
     try std.testing.expectEqual(@as(usize, 1), result.function_declarations.?.len);
     try std.testing.expectEqualStrings("search", result.function_declarations.?[0].name);
+}
+
+/// Reuse the stack that an earlier call left behind
+noinline fn overwriteStack() void {
+    var frame: [16 * 1024]u8 = undefined;
+    @memset(&frame, 0xaa);
+    std.mem.doNotOptimizeAway(&frame);
+}
+
+test "prepareTools keeps the name of a forced tool" {
+    const allocator = std.testing.allocator;
+    const tools = [_]lm.LanguageModelV3CallOptions.Tool{
+        .{ .function = .{ .name = "search", .input_schema = .{ .object = json_value.JsonObject.init(allocator) } } },
+    };
+
+    var result = try prepareTools(allocator, &tools, .{ .tool = .{ .tool_name = "search" } }, "gemini-2.0-flash");
+    defer freePrepareToolsResult(allocator, &result);
+    overwriteStack();
+
+    const config = result.tool_config.?.function_calling_config.?;
+    try std.testing.expectEqual(ToolConfig.FunctionCallingConfig.Mode.any, config.mode);
+    const names = config.allowed_function_names.?;
+    try std.testing.expectEqual(1, names.len);
+    // Check the length first, because printing a dangling name can crash
+    try std.testing.expectEqual("search".len, names[0].len);
+    try std.testing.expectEqualStrings("search", names[0]);
 }

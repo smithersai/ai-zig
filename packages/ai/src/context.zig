@@ -24,7 +24,7 @@ pub const RequestContext = struct {
     /// Set a timeout in milliseconds from now.
     pub fn withTimeout(self: *RequestContext, timeout_ms: u64) void {
         const now = @import("provider").wallMillis();
-        self.deadline_ms = now + @as(i64, @intCast(timeout_ms));
+        self.deadline_ms = now +| (std.math.cast(i64, timeout_ms) orelse std.math.maxInt(i64));
     }
 
     /// Cancel the request. Thread-safe.

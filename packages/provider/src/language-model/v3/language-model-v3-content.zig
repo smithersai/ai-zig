@@ -127,3 +127,32 @@ test "LanguageModelV3Content tool_call" {
     try std.testing.expectEqualStrings("tool-call", content.getType());
     try std.testing.expectEqualStrings("search", content.asToolCall().?.tool_name);
 }
+
+test "LanguageModelV3Content clone copies provider metadata" {
+    const shared = @import("../../shared/v3/index.zig");
+    const allocator = std.testing.allocator;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var metadata = shared.SharedV3ProviderMetadata.init(arena.allocator());
+
+    var signature = @import("../../json-value/index.zig").JsonObject.init(arena.allocator());
+    try signature.put("signature", .{ .string = "abc" });
+    try shared.setProviderData(&metadata, "anthropic", signature);
+
+    const contents = [_]LanguageModelV3Content{
+        .{ .text = .{ .text = "a", .provider_metadata = metadata } },
+        .{ .reasoning = .{ .text = "a", .provider_metadata = metadata } },
+        .{ .file = .{ .media_type = "image/png", .data = .{ .base64 = "YQ==" }, .provider_metadata = metadata } },
+        .{ .tool_call = .{ .tool_call_id = "1", .tool_name = "t", .input = "{}", .provider_metadata = metadata } },
+        .{ .tool_result = .{ .tool_call_id = "1", .tool_name = "t", .result = .null, .provider_metadata = metadata } },
+    };
+    for (contents) |content| {
+        var copy = try content.clone(allocator);
+        defer copy.deinit(allocator);
+        const copied = switch (copy) {
+            inline else => |item| item.provider_metadata.?,
+        };
+        try std.testing.expectEqualStrings("abc", copied.get("anthropic").?.get("signature").?.string);
+    }
+}

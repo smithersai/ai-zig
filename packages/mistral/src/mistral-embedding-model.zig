@@ -113,37 +113,39 @@ pub const MistralEmbeddingModel = struct {
             return;
         };
 
-        _ = url;
-
-        // For now, return placeholder result
-        const embeddings = result_allocator.alloc([]f32, values.len) catch |err| {
+        const response_body = self.config.postJson(request_allocator, url, .{ .object = body }, call_options.headers, call_options.error_diagnostic) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
+        const Response = struct {
+            data: []const struct { embedding: []const f32, index: usize },
+            usage: ?struct { prompt_tokens: u64 = 0 } = null,
+        };
+        const response = std.json.parseFromSliceLeaky(Response, result_allocator, response_body, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        }) catch |err| {
+            callback(callback_context, .{ .failure = if (err == error.OutOfMemory) err else error.InvalidResponse });
+            return;
+        };
 
-        // Mistral embeddings are 1024 dimensions
-        const dimensions: usize = 1024;
-        for (embeddings, 0..) |*emb, i| {
-            _ = i;
-            emb.* = result_allocator.alloc(f32, dimensions) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            };
-            @memset(emb.*, 0.0);
+        const embeddings = result_allocator.alloc(embedding.EmbeddingModelV3Embedding, values.len) catch |err| {
+            callback(callback_context, .{ .failure = err });
+            return;
+        };
+        @memset(embeddings, &.{});
+        for (response.data) |item| {
+            if (item.index < embeddings.len) embeddings[item.index] = item.embedding;
         }
-
-        // Convert embeddings to proper format
-        var embed_list = std.ArrayList(embedding.EmbeddingModelV3Embedding).empty;
-        for (embeddings) |emb| {
-            embed_list.append(result_allocator, .{ .embedding = .{ .float = emb } }) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            };
+        for (embeddings) |vector| {
+            if (vector.len > 0) continue;
+            callback(callback_context, .{ .failure = error.InvalidResponse });
+            return;
         }
 
         const result = embedding.EmbeddingModelV3.EmbedSuccess{
-            .embeddings = embed_list.toOwnedSlice(result_allocator) catch &[_]embedding.EmbeddingModelV3Embedding{},
-            .usage = null,
+            .embeddings = embeddings,
+            .usage = if (response.usage) |usage| .{ .tokens = usage.prompt_tokens } else null,
             .warnings = &[_]shared.SharedV3Warning{},
         };
 

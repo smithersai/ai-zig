@@ -1,4 +1,5 @@
 const std = @import("std");
+const provider_utils = @import("provider-utils");
 const tm = @import("provider").transcription_model;
 const shared = @import("provider").shared;
 const transport = @import("../response-capture.zig");
@@ -102,12 +103,7 @@ pub const OpenAITranscriptionModel = struct {
 
         // Get headers
         var headers = try self.config.getHeaders(request_allocator);
-        if (call_options.headers) |user_headers| {
-            var iter = user_headers.iterator();
-            while (iter.next()) |entry| {
-                try headers.put(entry.key_ptr.*, entry.value_ptr.*);
-            }
-        }
+        if (call_options.headers) |user_headers| try provider_utils.mergeHeaders(&headers, user_headers);
 
         // Make HTTP request
         const http_client = self.config.http_client orelse return error.NoHttpClient;

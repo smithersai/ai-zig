@@ -67,7 +67,7 @@ pub const LanguageModelV3ToolCall = struct {
             .input = try allocator.dupe(u8, self.input),
             .provider_executed = self.provider_executed,
             .dynamic = self.dynamic,
-            .provider_metadata = if (self.provider_metadata) |pm| try pm.clone(allocator) else null,
+            .provider_metadata = if (self.provider_metadata) |pm| try shared.cloneProviderMetadata(allocator, pm) else null,
         };
     }
 
@@ -77,7 +77,7 @@ pub const LanguageModelV3ToolCall = struct {
         allocator.free(self.tool_name);
         allocator.free(self.input);
         if (self.provider_metadata) |*pm| {
-            pm.deinit();
+            shared.deinitProviderMetadata(allocator, pm);
         }
     }
 };

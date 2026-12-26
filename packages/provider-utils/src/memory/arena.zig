@@ -109,7 +109,7 @@ pub const StreamingArena = struct {
     /// Get an allocator for the current chunk.
     /// Creates a new chunk arena if needed.
     pub fn chunkAllocator(self: *Self) !std.mem.Allocator {
-        if (self.current_chunk >= self.chunk_arenas.items.len) {
+        while (self.current_chunk >= self.chunk_arenas.items.len) {
             try self.chunk_arenas.append(self.backing_allocator, std.heap.ArenaAllocator.init(self.backing_allocator));
         }
         return self.chunk_arenas.items[self.current_chunk].allocator();
@@ -235,4 +235,12 @@ test "StreamingArena chunk management" {
 
     // Release first chunk
     arena.releaseProcessedChunks(1);
+}
+
+test "StreamingArena allows skipping chunks" {
+    var arena = StreamingArena.init(std.testing.allocator);
+    defer arena.deinit();
+    arena.nextChunk();
+    arena.nextChunk();
+    try std.testing.expectEqualStrings("x", try arena.dupe(u8, "x"));
 }

@@ -23,6 +23,44 @@ const json_value = @import("../../json-value/index.zig");
 /// ```
 pub const SharedV3ProviderMetadata = std.StringHashMap(json_value.JsonObject);
 
+/// Deep copy of provider metadata or provider options
+pub fn cloneProviderMetadata(
+    allocator: std.mem.Allocator,
+    metadata: SharedV3ProviderMetadata,
+) error{OutOfMemory}!SharedV3ProviderMetadata {
+    var copy = SharedV3ProviderMetadata.init(allocator);
+    errdefer deinitProviderMetadata(allocator, &copy);
+    try copy.ensureTotalCapacity(metadata.count());
+    var iter = metadata.iterator();
+    while (iter.next()) |entry| {
+        const name = try allocator.dupe(u8, entry.key_ptr.*);
+        errdefer allocator.free(name);
+        copy.putAssumeCapacity(name, try cloneJsonObject(allocator, entry.value_ptr.*));
+    }
+    return copy;
+}
+
+/// Free metadata returned by `cloneProviderMetadata`
+pub fn deinitProviderMetadata(allocator: std.mem.Allocator, metadata: *SharedV3ProviderMetadata) void {
+    var iter = metadata.iterator();
+    while (iter.next()) |entry| {
+        allocator.free(entry.key_ptr.*);
+        deinitJsonObject(allocator, entry.value_ptr.*);
+    }
+    metadata.deinit();
+}
+
+/// Deep copy of a JSON object
+pub fn cloneJsonObject(allocator: std.mem.Allocator, object: json_value.JsonObject) error{OutOfMemory}!json_value.JsonObject {
+    return (try (json_value.JsonValue{ .object = object }).clone(allocator)).object;
+}
+
+/// Free an object returned by `cloneJsonObject`
+pub fn deinitJsonObject(allocator: std.mem.Allocator, object: json_value.JsonObject) void {
+    var value = json_value.JsonValue{ .object = object };
+    value.deinit(allocator);
+}
+
 /// Create a new empty provider metadata map
 pub fn createProviderMetadata(allocator: std.mem.Allocator) SharedV3ProviderMetadata {
     return SharedV3ProviderMetadata.init(allocator);

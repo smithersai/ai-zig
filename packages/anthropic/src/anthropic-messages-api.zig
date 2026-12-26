@@ -161,6 +161,13 @@ pub const AnthropicMessagesRequest = struct {
         image: ImageContent,
         tool_use: ToolUseContent,
         tool_result: ToolResultContent,
+
+        /// The payload carries the `type` tag, so it is written without a wrapper
+        pub fn jsonStringify(self: MessageContent, writer: anytype) !void {
+            switch (self) {
+                inline else => |payload| try writer.write(payload),
+            }
+        }
     };
 
     pub const TextContent = struct {
@@ -218,6 +225,13 @@ pub const AnthropicMessagesRequest = struct {
         any: AnyToolChoice,
         tool: SpecificToolChoice,
         none: NoneToolChoice,
+
+        /// The payload carries the `type` tag, so it is written without a wrapper
+        pub fn jsonStringify(self: ToolChoice, writer: anytype) !void {
+            switch (self) {
+                inline else => |payload| try writer.write(payload),
+            }
+        }
     };
 
     pub const AutoToolChoice = struct {
@@ -383,4 +397,17 @@ test "convertAnthropicMessagesUsage" {
     try std.testing.expectEqual(@as(u64, 50), result.output_tokens.total.?);
     try std.testing.expectEqual(@as(u64, 20), result.input_tokens.cache_read.?);
     try std.testing.expectEqual(@as(u64, 10), result.input_tokens.cache_write.?);
+}
+
+test "request content and tool choice are tagged by type" {
+    const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    const content = [_]AnthropicMessagesRequest.MessageContent{.{ .text = .{ .text = "Hello" } }};
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, content, options);
+    defer std.testing.allocator.free(json);
+    try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"Hello\"}]", json);
+
+    const choice = AnthropicMessagesRequest.ToolChoice{ .auto = .{} };
+    const choice_json = try std.json.Stringify.valueAlloc(std.testing.allocator, choice, options);
+    defer std.testing.allocator.free(choice_json);
+    try std.testing.expectEqualStrings("{\"type\":\"auto\"}", choice_json);
 }

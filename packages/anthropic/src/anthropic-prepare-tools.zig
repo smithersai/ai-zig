@@ -55,7 +55,7 @@ pub fn prepareTools(
                     valid_count += 1;
                 },
                 .provider => |prov| {
-                    // Handle Anthropic provider tools
+                    // The request has no entry for provider tools, so each one is reported
                     if (std.mem.startsWith(u8, prov.name, "anthropic.")) {
                         // Computer use tool
                         if (std.mem.indexOf(u8, prov.name, "computer") != null) {
@@ -77,21 +77,26 @@ pub fn prepareTools(
                         if (std.mem.indexOf(u8, prov.name, "bash") != null) {
                             try betas.put("computer-use-2024-10-22", {});
                         }
+                    }
+                    if (std.mem.startsWith(u8, prov.name, "anthropic.") or std.mem.startsWith(u8, prov.id, "anthropic.")) {
+                        try warnings.append(allocator, shared.SharedV3Warning.otherWarning(try std.fmt.allocPrint(
+                            allocator,
+                            "Anthropic tool '{s}' was not sent, since this provider does not support it",
+                            .{prov.name},
+                        )));
                     } else {
-                        try warnings.append(allocator, shared.SharedV3Warning.otherWarning(
-                            try std.fmt.allocPrint(
-                                allocator,
-                                "Provider tool '{s}' is not supported in Anthropic messages API",
-                                .{prov.name},
-                            )
-                        ));
+                        try warnings.append(allocator, shared.SharedV3Warning.otherWarning(try std.fmt.allocPrint(
+                            allocator,
+                            "Provider tool '{s}' is not supported in Anthropic messages API",
+                            .{prov.name},
+                        )));
                     }
                 },
             }
         }
 
         if (valid_count > 0) {
-            anthropic_tools = tool_list[0..valid_count];
+            anthropic_tools = try allocator.realloc(tool_list, valid_count);
         } else {
             allocator.free(tool_list);
         }
@@ -138,6 +143,10 @@ pub fn prepareTools(
 pub fn freePrepareToolsResult(allocator: std.mem.Allocator, result: *PrepareToolsResult) void {
     if (result.tools) |tools| {
         allocator.free(tools);
+    }
+    for (result.tool_warnings) |warning| {
+        // prepareTools only adds `other` warnings, with an allocated message
+        if (warning == .other) allocator.free(warning.other.message);
     }
     allocator.free(result.tool_warnings);
     result.betas.deinit();
@@ -186,4 +195,22 @@ test "prepareTools with tool choice" {
         },
         else => unreachable,
     }
+}
+
+test "prepareTools with supported and unsupported tools" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tools = [_]lm.LanguageModelV3CallOptions.Tool{
+        .{ .function = .{ .name = "search", .input_schema = .{ .object = .init(a) } } },
+        .{ .provider = .{ .id = "openai.web_search", .name = "web_search", .args = .init(a) } },
+    };
+
+    var result = try prepareTools(allocator, .{ .tools = &tools });
+    defer freePrepareToolsResult(allocator, &result);
+
+    try std.testing.expectEqual(@as(usize, 1), result.tools.?.len);
+    try std.testing.expectEqual(@as(usize, 1), result.tool_warnings.len);
 }

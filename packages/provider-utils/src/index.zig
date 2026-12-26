@@ -62,6 +62,16 @@ pub const createJsonResponseHandler = response_handler.createJsonResponseHandler
 pub const createBinaryResponseHandler = response_handler.createBinaryResponseHandler;
 
 pub const combineHeaders = combine_headers.combineHeaders;
+pub const mergeHeaders = combine_headers.mergeHeaders;
+
+// Models handed out through asProvider()
+pub const OwnedModels = @import("owned-models.zig").OwnedModels;
+
+// Streaming requests
+pub const postForBody = @import("post-for-body.zig").postForBody;
+pub const provider_testing = @import("provider-testing.zig");
+pub const post_event_stream = @import("post-event-stream.zig");
+pub const postEventStream = post_event_stream.postEventStream;
 
 pub const extractResponseHeaders = extract_response_headers.extractResponseHeaders;
 

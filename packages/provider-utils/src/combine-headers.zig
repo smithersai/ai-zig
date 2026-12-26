@@ -7,29 +7,42 @@ pub fn combineHeaders(
     allocator: std.mem.Allocator,
     header_sets: []const ?[]const http_client.HttpClient.Header,
 ) ![]http_client.HttpClient.Header {
-    var result = std.StringHashMap([]const u8).init(allocator);
-    defer result.deinit();
+    var list = std.ArrayList(http_client.HttpClient.Header).empty;
+    errdefer list.deinit(allocator);
 
-    // Merge all header sets
+    // Later sets win. Header names are case-insensitive, so `authorization`
+    // replaces `Authorization` instead of being sent next to it.
     for (header_sets) |maybe_headers| {
-        if (maybe_headers) |headers| {
-            for (headers) |header| {
-                try result.put(header.name, header.value);
+        next_header: for (maybe_headers orelse continue) |header| {
+            for (list.items) |*existing| {
+                if (std.ascii.eqlIgnoreCase(existing.name, header.name)) {
+                    existing.* = header;
+                    continue :next_header;
+                }
             }
+            try list.append(allocator, header);
         }
     }
 
-    // Convert to slice
-    var list = std.ArrayList(http_client.HttpClient.Header).empty;
-    var iter = result.iterator();
-    while (iter.next()) |entry| {
-        try list.append(allocator, .{
-            .name = entry.key_ptr.*,
-            .value = entry.value_ptr.*,
-        });
-    }
-
     return list.toOwnedSlice(allocator);
+}
+
+/// Put `extra` into `headers`, replacing entries whose name differs only by case.
+pub fn mergeHeaders(
+    headers: *std.StringHashMap([]const u8),
+    extra: std.StringHashMap([]const u8),
+) error{OutOfMemory}!void {
+    var extra_iter = extra.iterator();
+    while (extra_iter.next()) |entry| {
+        var names = headers.keyIterator();
+        while (names.next()) |name| {
+            if (std.ascii.eqlIgnoreCase(name.*, entry.key_ptr.*)) {
+                _ = headers.remove(name.*);
+                break;
+            }
+        }
+        try headers.put(entry.key_ptr.*, entry.value_ptr.*);
+    }
 }
 
 /// Combine headers from slices without allocation (returns iterator)
@@ -104,6 +117,7 @@ pub fn addAuthorizationHeader(
     token: []const u8,
 ) ![]http_client.HttpClient.Header {
     const auth_value = try std.fmt.allocPrint(allocator, "{s} {s}", .{ auth_type, token });
+    errdefer allocator.free(auth_value);
 
     const auth_header = [_]http_client.HttpClient.Header{
         .{ .name = "Authorization", .value = auth_value },
@@ -373,4 +387,29 @@ test "HeaderIterator deduplication" {
     }
 
     try std.testing.expectEqual(@as(usize, 1), count);
+}
+
+test "combineHeaders matches names case-insensitively" {
+    const combined = try addBearerToken(std.testing.allocator, &.{
+        .{ .name = "authorization", .value = "Bearer old" },
+        .{ .name = "X-Trace", .value = "1" },
+    }, "new");
+    defer std.testing.allocator.free(combined);
+    defer std.testing.allocator.free(combined[0].value);
+
+    try std.testing.expectEqual(2, combined.len);
+    try std.testing.expectEqualStrings("Bearer new", combined[0].value);
+}
+
+test "mergeHeaders replaces a header that differs only by case" {
+    var headers = std.StringHashMap([]const u8).init(std.testing.allocator);
+    defer headers.deinit();
+    try headers.put("Authorization", "Bearer env");
+    var extra = std.StringHashMap([]const u8).init(std.testing.allocator);
+    defer extra.deinit();
+    try extra.put("authorization", "Bearer call");
+
+    try mergeHeaders(&headers, extra);
+    try std.testing.expectEqual(1, headers.count());
+    try std.testing.expectEqualStrings("Bearer call", headers.get("authorization").?);
 }

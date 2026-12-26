@@ -240,6 +240,50 @@ pub const JsonValue = union(enum) {
         };
     }
 
+    /// Lets `std.json` parse structs that contain a JsonValue. Use an arena: the
+    /// intermediate std.json value stays in `allocator`.
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!Self {
+        return fromStdJson(allocator, try std.json.innerParse(std.json.Value, allocator, source, options));
+    }
+
+    /// Lets `std.json.parseFromValue` read structs that contain a JsonValue
+    pub fn jsonParseFromValue(
+        allocator: std.mem.Allocator,
+        source: std.json.Value,
+        _: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!Self {
+        return fromStdJson(allocator, source);
+    }
+
+    /// Lets `std.json` write a JsonValue as the JSON it represents
+    pub fn jsonStringify(self: Self, writer: anytype) !void {
+        switch (self) {
+            .null => try writer.write(null),
+            .bool => |b| try writer.write(b),
+            .integer => |i| try writer.write(i),
+            .float => |f| try writer.write(f),
+            .string => |s| try writer.write(s),
+            .array => |arr| {
+                try writer.beginArray();
+                for (arr) |item| try writer.write(item);
+                try writer.endArray();
+            },
+            .object => |obj| {
+                try writer.beginObject();
+                var iter = obj.iterator();
+                while (iter.next()) |entry| {
+                    try writer.objectField(entry.key_ptr.*);
+                    try writer.write(entry.value_ptr.*);
+                }
+                try writer.endObject();
+            },
+        }
+    }
+
     /// Free all memory associated with this value.
     pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
         switch (self.*) {
@@ -379,4 +423,16 @@ test "JsonValue null and primitives" {
     try std.testing.expect(JsonValue.null == .null);
     try std.testing.expectEqual(true, (JsonValue{ .bool = true }).asBool().?);
     try std.testing.expectEqual(@as(i64, 123), (JsonValue{ .integer = 123 }).asInteger().?);
+}
+
+test "JsonValue round-trips inside a std.json struct" {
+    const Call = struct { name: []const u8, input: JsonValue };
+    const text = "{\"name\":\"add\",\"input\":{\"terms\":[1,2.5,null,true,\"x\"]}}";
+    const parsed = try std.json.parseFromSlice(Call, std.testing.allocator, text, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(1, parsed.value.input.get("terms").?.at(0).?.asInteger().?);
+
+    const written = try std.json.Stringify.valueAlloc(std.testing.allocator, parsed.value, .{});
+    defer std.testing.allocator.free(written);
+    try std.testing.expectEqualStrings(text, written);
 }

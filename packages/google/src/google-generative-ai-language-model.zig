@@ -64,7 +64,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
         const request_allocator = arena.allocator();
 
         // Build the request
-        const request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
+        const request = self.buildRequest(request_allocator, call_options) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -79,95 +79,8 @@ pub const GoogleGenerativeAILanguageModel = struct {
             return;
         };
 
-        // Get headers
-        var headers = if (self.config.headers_fn) |headers_fn|
-            headers_fn(&self.config, request_allocator) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            }
-        else
-            std.StringHashMap([]const u8).init(request_allocator);
-
-        // Ensure content-type is set
-        headers.put("Content-Type", "application/json") catch |err| {
+        const response_body = self.config.postJson(request_allocator, url, request.body, call_options.headers, call_options.error_diagnostic) catch |err| {
             callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        // Serialize request body
-        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
-        std.json.Stringify.value(request_body, .{}, &body_buffer.writer) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        // Get HTTP client
-        const http_client = self.config.http_client orelse {
-            callback(callback_context, .{ .failure = error.NoHttpClient });
-            return;
-        };
-
-        // Convert headers to slice
-        var header_list = std.ArrayList(provider_utils.HttpHeader).empty;
-        var header_iter = headers.iterator();
-        while (header_iter.next()) |entry| {
-            header_list.append(request_allocator, .{
-                .name = entry.key_ptr.*,
-                .value = entry.value_ptr.*,
-            }) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            };
-        }
-
-        // Create context for callback
-        const ResponseContext = struct {
-            response_body: ?[]const u8 = null,
-            response_error: ?provider_utils.HttpError = null,
-        };
-        var response_ctx = ResponseContext{};
-
-        // Make HTTP request
-        http_client.request(
-            .{
-                .method = .POST,
-                .url = url,
-                .headers = header_list.items,
-                .body = body_buffer.written(),
-            },
-            request_allocator,
-            struct {
-                fn onResponse(ctx: ?*anyopaque, response: provider_utils.HttpResponse) void {
-                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
-                    rctx.response_body = response.body;
-                }
-            }.onResponse,
-            struct {
-                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
-                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
-                    rctx.response_error = err;
-                }
-            }.onError,
-            &response_ctx,
-        );
-
-        // Check for errors
-        if (response_ctx.response_error) |http_err| {
-            if (call_options.error_diagnostic) |diag| {
-                diag.provider = self.config.provider;
-                diag.kind = .network;
-                diag.setMessage(http_err.message);
-                if (http_err.status_code) |code| {
-                    diag.status_code = code;
-                    diag.classifyStatus();
-                }
-            }
-            callback(callback_context, .{ .failure = error.HttpRequestFailed });
-            return;
-        }
-
-        const response_body = response_ctx.response_body orelse {
-            callback(callback_context, .{ .failure = error.NoResponse });
             return;
         };
 
@@ -220,7 +133,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
                                 }
                                 content.append(result_allocator, .{
                                     .tool_call = .{
-                                        .tool_call_id = result_allocator.dupe(u8, fc.name) catch |err| {
+                                        .tool_call_id = provider_utils.generateId(result_allocator) catch |err| {
                                             callback(callback_context, .{ .failure = err });
                                             return;
                                         },
@@ -242,21 +155,21 @@ pub const GoogleGenerativeAILanguageModel = struct {
         }
 
         // Extract usage
-        var usage = lm.LanguageModelV3Usage{
-            .prompt_tokens = 0,
-            .completion_tokens = 0,
-        };
+        var usage = lm.LanguageModelV3Usage.init();
         if (response.usageMetadata) |meta| {
-            if (meta.promptTokenCount) |ptc| usage.prompt_tokens = ptc;
-            if (meta.candidatesTokenCount) |ctc| usage.completion_tokens = ctc;
+            if (meta.promptTokenCount) |ptc| usage.input_tokens.total = ptc;
+            if (meta.candidatesTokenCount) |ctc| usage.output_tokens.total = ctc;
         }
 
         // Get finish reason
+        const has_tool_calls = for (content.items) |item| {
+            if (item == .tool_call) break true;
+        } else false;
         var finish_reason: lm.LanguageModelV3FinishReason = .unknown;
         if (response.candidates) |candidates| {
             if (candidates.len > 0) {
                 if (candidates[0].finishReason) |fr| {
-                    finish_reason = map_finish.mapGoogleGenerativeAIFinishReason(fr);
+                    finish_reason = map_finish.mapGoogleGenerativeAIFinishReason(fr, has_tool_calls);
                 }
             }
         }
@@ -265,7 +178,10 @@ pub const GoogleGenerativeAILanguageModel = struct {
             .content = content.toOwnedSlice(result_allocator) catch &[_]lm.LanguageModelV3Content{},
             .finish_reason = finish_reason,
             .usage = usage,
-            .warnings = &[_]shared.SharedV3Warning{},
+            .warnings = shared.SharedV3Warning.cloneSlice(result_allocator, request.warnings) catch |err| {
+                callback(callback_context, .{ .failure = err });
+                return;
+            },
         };
 
         callback(callback_context, .{ .success = result });
@@ -274,258 +190,136 @@ pub const GoogleGenerativeAILanguageModel = struct {
     /// Stream state for SSE parsing
     const StreamState = struct {
         callbacks: lm.LanguageModelV3.StreamCallbacks,
+        /// Allocates what the emitted parts refer to
         result_allocator: std.mem.Allocator,
-        request_allocator: std.mem.Allocator,
         is_text_active: bool = false,
+        has_tool_calls: bool = false,
         finish_reason: lm.LanguageModelV3FinishReason = .unknown,
-        usage: lm.LanguageModelV3Usage = .{ .prompt_tokens = 0, .completion_tokens = 0 },
-        partial_line: std.ArrayList(u8),
+        usage: lm.LanguageModelV3Usage = lm.LanguageModelV3Usage.init(),
+        failure: ?anyerror = null,
 
-        fn init(
-            callbacks: lm.LanguageModelV3.StreamCallbacks,
-            result_allocator: std.mem.Allocator,
-            request_allocator: std.mem.Allocator,
-        ) StreamState {
-            return .{
-                .callbacks = callbacks,
-                .result_allocator = result_allocator,
-                .request_allocator = request_allocator,
-                .partial_line = std.ArrayList(u8).empty,
+        fn onEvent(ctx: ?*anyopaque, event: provider_utils.EventSourceParser.Event) void {
+            const self: *StreamState = @ptrCast(@alignCast(ctx.?));
+            if (self.failure != null) return;
+            self.processData(event.data) catch |err| {
+                self.failure = err;
             };
         }
 
-        fn processChunk(self: *StreamState, chunk: []const u8) void {
-            // Append chunk to partial line buffer
-            self.partial_line.appendSlice(self.request_allocator, chunk) catch return;
-
-            // Process complete lines
-            while (std.mem.indexOf(u8, self.partial_line.items, "\n")) |newline_pos| {
-                const line = self.partial_line.items[0..newline_pos];
-                self.processLine(line);
-
-                // Remove processed line from buffer
-                const remaining = self.partial_line.items[newline_pos + 1 ..];
-                std.mem.copyForwards(u8, self.partial_line.items[0..remaining.len], remaining);
-                self.partial_line.shrinkRetainingCapacity(remaining.len);
-            }
+        fn emit(self: *StreamState, part: lm.LanguageModelV3StreamPart) void {
+            self.callbacks.on_part(self.callbacks.ctx, part);
         }
 
-        fn processLine(self: *StreamState, line: []const u8) void {
-            // Skip empty lines
-            const trimmed = std.mem.trim(u8, line, " \r\n");
-            if (trimmed.len == 0) return;
-
-            // Parse SSE data line
-            if (std.mem.startsWith(u8, trimmed, "data: ")) {
-                const json_data = trimmed[6..];
-
-                // Skip [DONE] marker
-                if (std.mem.eql(u8, json_data, "[DONE]")) return;
-
-                // Parse JSON
-                const parsed = std.json.parseFromSlice(
-                    response_types.GoogleGenerateContentResponse,
-                    self.request_allocator,
-                    json_data,
-                    .{ .ignore_unknown_fields = true },
-                ) catch return;
-                const response = parsed.value;
-
-                // Process response
-                if (response.candidates) |candidates| {
-                    if (candidates.len > 0) {
-                        const candidate = candidates[0];
-
-                        if (candidate.content) |content| {
-                            if (content.parts) |parts| {
-                                for (parts) |part| {
-                                    if (part.text) |text| {
-                                        // Emit text_start if not active
-                                        if (!self.is_text_active) {
-                                            self.callbacks.on_part(self.callbacks.ctx, .{ .text_start = {} });
-                                            self.is_text_active = true;
-                                        }
-                                        // Emit text delta
-                                        const text_copy = self.result_allocator.dupe(u8, text) catch continue;
-                                        self.callbacks.on_part(self.callbacks.ctx, .{
-                                            .text_delta = .{ .text_delta = text_copy },
-                                        });
-                                    }
-
-                                    if (part.functionCall) |fc| {
-                                        var args_str: []const u8 = "{}";
-                                        if (fc.args) |args| {
-                                            var args_buffer: std.Io.Writer.Allocating = .init(self.request_allocator);
-                                            std.json.Stringify.value(args, .{}, &args_buffer.writer) catch |err| {
-                                                self.callbacks.on_error(self.callbacks.ctx, err);
-                                                return;
-                                            };
-                                            args_str = self.result_allocator.dupe(u8, args_buffer.written()) catch "{}";
-                                        }
-                                        self.callbacks.on_part(self.callbacks.ctx, .{
-                                            .tool_call = .{
-                                                .tool_call_id = self.result_allocator.dupe(u8, fc.name) catch "",
-                                                .tool_name = self.result_allocator.dupe(u8, fc.name) catch "",
-                                                .input = args_str,
-                                            },
-                                        });
-                                    }
-                                }
-                            }
-                        }
-
-                        if (candidate.finishReason) |fr| {
-                            self.finish_reason = map_finish.mapGoogleGenerativeAIFinishReason(fr);
-                        }
-                    }
-                }
-
-                // Extract usage
-                if (response.usageMetadata) |meta| {
-                    if (meta.promptTokenCount) |ptc| self.usage.prompt_tokens = ptc;
-                    if (meta.candidatesTokenCount) |ctc| self.usage.completion_tokens = ctc;
-                }
+        fn emitText(self: *StreamState, text: []const u8) void {
+            if (text.len == 0) return;
+            if (!self.is_text_active) {
+                self.is_text_active = true;
+                self.emit(.{ .text_start = .{ .id = "text-0" } });
             }
+            self.emit(.{ .text_delta = .{ .id = "text-0", .delta = text } });
+        }
+
+        fn emitToolCall(self: *StreamState, id: []const u8, name: []const u8, input: []const u8) void {
+            self.emit(.{ .tool_input_start = .{ .id = id, .tool_name = name } });
+            self.emit(.{ .tool_input_delta = .{ .id = id, .delta = input } });
+            self.emit(.{ .tool_input_end = .{ .id = id } });
+            self.emit(.{ .tool_call = .{ .tool_call_id = id, .tool_name = name, .input = input } });
         }
 
         fn finish(self: *StreamState) void {
-            // Emit text_end if text was active
-            if (self.is_text_active) {
-                self.callbacks.on_part(self.callbacks.ctx, .{ .text_end = {} });
-            }
-
-            // Emit finish part
-            self.callbacks.on_part(self.callbacks.ctx, .{
-                .finish = .{
-                    .finish_reason = self.finish_reason,
-                    .usage = self.usage,
-                },
-            });
-
-            // Complete the stream
+            if (self.is_text_active) self.emit(.{ .text_end = .{ .id = "text-0" } });
+            self.emit(.{ .finish = .{ .finish_reason = self.finish_reason, .usage = self.usage } });
             self.callbacks.on_complete(self.callbacks.ctx, null);
+        }
+
+        fn processData(self: *StreamState, data: []const u8) !void {
+            const response = std.json.parseFromSliceLeaky(response_types.GoogleGenerateContentResponse, self.result_allocator, data, .{
+                .ignore_unknown_fields = true,
+                .allocate = .alloc_always,
+            }) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                self.emit(.{ .@"error" = .{ .err = err, .message = "Failed to parse SSE chunk JSON" } });
+                return;
+            };
+
+            if (response.usageMetadata) |meta| {
+                if (meta.promptTokenCount) |count| self.usage.input_tokens.total = count;
+                if (meta.candidatesTokenCount) |count| self.usage.output_tokens.total = count;
+            }
+            const candidates = response.candidates orelse return;
+            if (candidates.len == 0) return;
+            if (candidates[0].content) |content| {
+                for (content.parts orelse &.{}) |part| {
+                    if (part.text) |text| self.emitText(text);
+                    if (part.functionCall) |call| {
+                        self.has_tool_calls = true;
+                        const input = if (call.args) |args| try std.json.Stringify.valueAlloc(self.result_allocator, args, .{}) else "{}";
+                        self.emitToolCall(try provider_utils.generateId(self.result_allocator), call.name, input);
+                    }
+                }
+            }
+            if (candidates[0].finishReason) |reason| {
+                self.finish_reason = map_finish.mapGoogleGenerativeAIFinishReason(reason, self.has_tool_calls);
+            }
         }
     };
 
-    /// Stream content
+    /// Stream a response
     pub fn doStream(
         self: *const Self,
         call_options: lm.LanguageModelV3CallOptions,
         result_allocator: std.mem.Allocator,
         callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) void {
-        // Use arena for request processing
         var arena = std.heap.ArenaAllocator.init(self.allocator);
-        // Note: arena cleanup is deferred until stream completes
-        const request_allocator = arena.allocator();
-
-        // Build the request
-        const request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
+        defer arena.deinit();
+        self.doStreamInternal(arena.allocator(), result_allocator, call_options, callbacks) catch |err| {
             callbacks.on_error(callbacks.ctx, err);
-            arena.deinit();
-            return;
         };
+    }
 
-        // Make the streaming API call
-        const url = std.fmt.allocPrint(
+    fn doStreamInternal(
+        self: *const Self,
+        request_allocator: std.mem.Allocator,
+        result_allocator: std.mem.Allocator,
+        call_options: lm.LanguageModelV3CallOptions,
+        callbacks: lm.LanguageModelV3.StreamCallbacks,
+    ) !void {
+        const url = try std.fmt.allocPrint(
             request_allocator,
             "{s}/models/{s}:streamGenerateContent?alt=sse",
             .{ self.config.base_url, self.getModelPath() },
-        ) catch |err| {
-            callbacks.on_error(callbacks.ctx, err);
-            arena.deinit();
-            return;
-        };
-
-        // Get headers
-        var headers = if (self.config.headers_fn) |headers_fn|
-            headers_fn(&self.config, request_allocator) catch |err| {
-                callbacks.on_error(callbacks.ctx, err);
-                arena.deinit();
-                return;
-            }
-        else
-            std.StringHashMap([]const u8).init(request_allocator);
-
-        headers.put("Content-Type", "application/json") catch |err| {
-            callbacks.on_error(callbacks.ctx, err);
-            arena.deinit();
-            return;
-        };
-
-        // Serialize request body
-        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
-        std.json.Stringify.value(request_body, .{}, &body_buffer.writer) catch |err| {
-            callbacks.on_error(callbacks.ctx, err);
-            arena.deinit();
-            return;
-        };
-
-        // Get HTTP client
-        const http_client = self.config.http_client orelse {
-            callbacks.on_error(callbacks.ctx, error.NoHttpClient);
-            arena.deinit();
-            return;
-        };
-
-        // Convert headers to slice
-        var header_list = std.ArrayList(provider_utils.HttpHeader).empty;
-        var header_iter = headers.iterator();
-        while (header_iter.next()) |entry| {
-            header_list.append(request_allocator, .{
-                .name = entry.key_ptr.*,
-                .value = entry.value_ptr.*,
-            }) catch |err| {
-                callbacks.on_error(callbacks.ctx, err);
-                arena.deinit();
-                return;
-            };
-        }
-
-        // Create stream state
-        var stream_state = StreamState.init(callbacks, result_allocator, request_allocator);
-
-        // Make streaming HTTP request
-        http_client.requestStreaming(
-            .{
-                .method = .POST,
-                .url = url,
-                .headers = header_list.items,
-                .body = body_buffer.written(),
-            },
-            request_allocator,
-            .{
-                .on_chunk = struct {
-                    fn onChunk(ctx: ?*anyopaque, chunk: []const u8) void {
-                        const state: *StreamState = @ptrCast(@alignCast(ctx.?));
-                        state.processChunk(chunk);
-                    }
-                }.onChunk,
-                .on_complete = struct {
-                    fn onComplete(ctx: ?*anyopaque) void {
-                        const state: *StreamState = @ptrCast(@alignCast(ctx.?));
-                        state.finish();
-                    }
-                }.onComplete,
-                .on_error = struct {
-                    fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
-                        const state: *StreamState = @ptrCast(@alignCast(ctx.?));
-                        _ = err;
-                        state.callbacks.on_error(state.callbacks.ctx, error.HttpRequestFailed);
-                    }
-                }.onError,
-                .ctx = &stream_state,
-            },
         );
+        const request = try self.buildRequest(request_allocator, call_options);
+        callbacks.on_part(callbacks.ctx, .{ .stream_start = .{
+            .warnings = try shared.SharedV3Warning.cloneSlice(result_allocator, request.warnings),
+        } });
+        const body = request.body;
+        var state = StreamState{ .callbacks = callbacks, .result_allocator = result_allocator };
+        try provider_utils.postEventStream(self.config.http_client orelse return error.NoHttpClient, request_allocator, .{
+            .url = url,
+            .headers = try self.config.requestHeaders(request_allocator, call_options.headers),
+            .body = try std.json.Stringify.valueAlloc(request_allocator, body, .{}),
+            .provider = self.config.provider,
+            .diagnostic = call_options.error_diagnostic,
+        }, StreamState.onEvent, &state);
+        if (state.failure) |err| return err;
+        state.finish();
     }
 
+    const PreparedRequest = struct {
+        body: std.json.Value,
+        warnings: []const shared.SharedV3Warning,
+    };
+
     /// Build the request body for the API call
-    fn buildRequestBody(
+    fn buildRequest(
         self: *const Self,
         allocator: std.mem.Allocator,
         call_options: lm.LanguageModelV3CallOptions,
-    ) !std.json.Value {
+    ) !PreparedRequest {
         var body = std.json.ObjectMap.empty;
+        var warnings = std.ArrayList(shared.SharedV3Warning).empty;
 
         // Convert messages
         const is_gemma = options_mod.isGemmaModel(self.model_id);
@@ -602,7 +396,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
             .json => |json_fmt| {
                 try gen_config.put(allocator, "responseMimeType", .{ .string = "application/json" });
                 if (json_fmt.schema) |schema| {
-                    try gen_config.put(allocator, "responseSchema", schema);
+                    try gen_config.put(allocator, "responseSchema", try schema.toStdJson(allocator));
                 }
             },
             .text => {},
@@ -619,6 +413,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
             call_options.tool_choice,
             self.model_id,
         );
+        try warnings.appendSlice(allocator, tools_result.tool_warnings);
 
         if (tools_result.function_declarations) |decls| {
             var tools_array = std.json.Array.init(allocator);
@@ -629,7 +424,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
                 var decl_obj = std.json.ObjectMap.empty;
                 try decl_obj.put(allocator, "name", .{ .string = decl.name });
                 try decl_obj.put(allocator, "description", .{ .string = decl.description });
-                try decl_obj.put(allocator, "parameters", decl.parameters);
+                try decl_obj.put(allocator, "parameters", try decl.parameters.toStdJson(allocator));
                 try func_decls_array.append(.{ .object = decl_obj });
             }
 
@@ -641,25 +436,25 @@ pub const GoogleGenerativeAILanguageModel = struct {
         if (tools_result.provider_tools) |prov_tools| {
             var tools_array = std.json.Array.init(allocator);
             for (prov_tools) |prov_tool| {
+                const field = switch (prov_tool) {
+                    .google_search => "googleSearch",
+                    .code_execution => "codeExecution",
+                    .url_context => "urlContext",
+                    .google_maps => "googleMaps",
+                    // No request format is implemented for these
+                    .google_search_retrieval, .enterprise_web_search, .file_search, .vertex_rag_store => {
+                        try warnings.append(allocator, .{ .unsupported = .{
+                            .feature = try std.fmt.allocPrint(allocator, "provider-defined tool google.{t}", .{prov_tool}),
+                            .details = "not supported",
+                        } });
+                        continue;
+                    },
+                };
                 var tool_obj = std.json.ObjectMap.empty;
-                switch (prov_tool) {
-                    .google_search => {
-                        try tool_obj.put(allocator, "googleSearch", .{ .object = std.json.ObjectMap.empty });
-                    },
-                    .code_execution => {
-                        try tool_obj.put(allocator, "codeExecution", .{ .object = std.json.ObjectMap.empty });
-                    },
-                    .url_context => {
-                        try tool_obj.put(allocator, "urlContext", .{ .object = std.json.ObjectMap.empty });
-                    },
-                    .google_maps => {
-                        try tool_obj.put(allocator, "googleMaps", .{ .object = std.json.ObjectMap.empty });
-                    },
-                    else => {},
-                }
+                try tool_obj.put(allocator, field, .{ .object = std.json.ObjectMap.empty });
                 try tools_array.append(.{ .object = tool_obj });
             }
-            try body.put(allocator, "tools", .{ .array = tools_array });
+            if (tools_array.items.len > 0) try body.put(allocator, "tools", .{ .array = tools_array });
         }
 
         if (tools_result.tool_config) |tc| {
@@ -709,7 +504,7 @@ pub const GoogleGenerativeAILanguageModel = struct {
             }
         }
 
-        return .{ .object = body };
+        return .{ .body = .{ .object = body }, .warnings = warnings.items };
     }
 
     /// Get supported URLs (stub implementation)
@@ -787,4 +582,101 @@ test "Google response parsing integration" {
     try std.testing.expect(response.usageMetadata != null);
     try std.testing.expectEqual(@as(u64, 10), response.usageMetadata.?.promptTokenCount.?);
     try std.testing.expectEqual(@as(u64, 5), response.usageMetadata.?.candidatesTokenCount.?);
+}
+
+/// Keeps the warnings of a generated or streamed response
+const WarningLog = struct {
+    warnings: []const shared.SharedV3Warning = &.{},
+    failure: ?anyerror = null,
+
+    fn callbacks(self: *WarningLog) lm.LanguageModelV3.StreamCallbacks {
+        return .{ .on_part = onPart, .on_error = onError, .on_complete = onComplete, .ctx = self };
+    }
+
+    fn onResult(ctx: ?*anyopaque, result: lm.LanguageModelV3.GenerateResult) void {
+        const self: *WarningLog = @ptrCast(@alignCast(ctx.?));
+        switch (result) {
+            .success => |success| self.warnings = success.warnings,
+            .failure => |err| self.failure = err,
+        }
+    }
+
+    fn onPart(ctx: ?*anyopaque, part: lm.LanguageModelV3StreamPart) void {
+        const self: *WarningLog = @ptrCast(@alignCast(ctx.?));
+        if (part == .stream_start) self.warnings = part.stream_start.warnings;
+    }
+
+    fn onError(ctx: ?*anyopaque, err: anyerror) void {
+        const self: *WarningLog = @ptrCast(@alignCast(ctx.?));
+        self.failure = err;
+    }
+
+    fn onComplete(_: ?*anyopaque, _: ?lm.LanguageModelV3.StreamCompleteInfo) void {}
+};
+
+test "tools that are not sent are reported" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mock = provider_utils.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.setResponse(.{ .body =
+        \\{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}]}
+    });
+    mock.setStreamingChunks(&.{"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\n"});
+    const tools = [_]lm.LanguageModelV3CallOptions.Tool{
+        .{ .provider = .{ .id = "google.google_search", .name = "search", .args = .init(a) } },
+        .{ .provider = .{ .id = "google.file_search", .name = "google.file_search", .args = .init(a) } },
+        .{ .provider = .{ .id = "openai.web_search", .name = "web_search", .args = .init(a) } },
+    };
+    // The storage stays mapped, so a warning that still points into it reads zeros.
+    const storage = try a.alloc(u8, 256 * 1024);
+    for ([_]bool{ false, true }) |stream| {
+        var requests = std.heap.FixedBufferAllocator.init(storage);
+        var model = GoogleGenerativeAILanguageModel.init(requests.allocator(), "gemini-2.5-flash", .{ .http_client = mock.asInterface() });
+        var log: WarningLog = .{};
+        const options: lm.LanguageModelV3CallOptions = .{ .prompt = &.{}, .tools = &tools };
+        if (stream) {
+            model.asLanguageModel().doStream(options, a, log.callbacks());
+        } else {
+            model.asLanguageModel().doGenerate(options, a, WarningLog.onResult, &log);
+        }
+        @memset(storage, 0);
+        try std.testing.expectEqual(null, log.failure);
+        const body = try std.json.parseFromSliceLeaky(std.json.Value, a, mock.lastRequest().?.body.?, .{});
+        try std.testing.expectEqual(2, log.warnings.len);
+        try std.testing.expectEqualStrings("provider-defined tool web_search", log.warnings[0].unsupported.feature);
+        try std.testing.expectEqualStrings("provider-defined tool google.file_search", log.warnings[1].unsupported.feature);
+        const sent = body.object.get("tools").?.array.items;
+        try std.testing.expectEqual(1, sent.len);
+        try std.testing.expect(sent[0].object.contains("googleSearch"));
+    }
+}
+
+test "a forced tool is named in the request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mock = provider_utils.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.setResponse(.{ .body = "{\"candidates\":[]}" });
+    const tools = [_]lm.LanguageModelV3CallOptions.Tool{
+        .{ .function = .{ .name = "weather", .input_schema = .{ .object = .init(a) } } },
+    };
+    const prompt = [_]lm.LanguageModelV3Message{try lm.userTextMessage(a, "Weather?")};
+    var model = GoogleGenerativeAILanguageModel.init(std.testing.allocator, "gemini-2.5-flash", .{ .http_client = mock.asInterface() });
+    var log = WarningLog{};
+    model.asLanguageModel().doGenerate(.{
+        .prompt = &prompt,
+        .tools = &tools,
+        .tool_choice = .{ .tool = .{ .tool_name = "weather" } },
+    }, a, WarningLog.onResult, &log);
+
+    try std.testing.expectEqual(null, log.failure);
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, a, mock.lastRequest().?.body.?, .{});
+    const config = body.object.get("toolConfig").?.object.get("functionCallingConfig").?.object;
+    try std.testing.expectEqualStrings("ANY", config.get("mode").?.string);
+    const names = config.get("allowedFunctionNames").?.array.items;
+    try std.testing.expectEqual(1, names.len);
+    try std.testing.expectEqualStrings("weather", names[0].string);
 }

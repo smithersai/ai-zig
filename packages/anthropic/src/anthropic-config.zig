@@ -12,6 +12,12 @@ pub const AnthropicConfig = struct {
     /// Function to get headers
     headers_fn: *const fn (*const AnthropicConfig, std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8),
 
+    /// API key, used instead of the environment
+    api_key: ?[]const u8 = null,
+
+    /// Extra headers, which replace the ones from `headers_fn`
+    headers: ?std.StringHashMap([]const u8) = null,
+
     /// Optional HTTP client
     http_client: ?provider_utils.HttpClient = null,
 
@@ -31,7 +37,7 @@ pub const AnthropicConfig = struct {
 };
 
 /// Default Anthropic API version
-pub const anthropic_version = "2024-06-01";
+pub const anthropic_version = "2023-06-01";
 
 /// Default base URL
 pub const default_base_url = "https://api.anthropic.com/v1";

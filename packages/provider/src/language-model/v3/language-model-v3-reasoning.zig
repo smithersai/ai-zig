@@ -44,7 +44,7 @@ pub const LanguageModelV3Reasoning = struct {
         return .{
             .type = self.type,
             .text = try allocator.dupe(u8, self.text),
-            .provider_metadata = if (self.provider_metadata) |pm| try pm.clone(allocator) else null,
+            .provider_metadata = if (self.provider_metadata) |pm| try shared.cloneProviderMetadata(allocator, pm) else null,
         };
     }
 
@@ -52,7 +52,7 @@ pub const LanguageModelV3Reasoning = struct {
     pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
         if (self.provider_metadata) |*pm| {
-            pm.deinit();
+            shared.deinitProviderMetadata(allocator, pm);
         }
     }
 };

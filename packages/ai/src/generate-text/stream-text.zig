@@ -1,6 +1,7 @@
 const std = @import("std");
 const generate_text = @import("generate-text.zig");
 const provider_types = @import("provider");
+const model_call = @import("model-call.zig");
 
 const LanguageModelV3 = provider_types.LanguageModelV3;
 const FinishReason = generate_text.FinishReason;
@@ -35,7 +36,7 @@ pub const StreamPart = union(enum) {
     /// Tool result
     tool_result: ToolResult,
 
-    /// Step finished
+    /// Step finished and another one follows
     step_finish: StepFinish,
 
     /// Stream finished
@@ -175,11 +176,14 @@ pub const StreamTextResult = struct {
     /// Total usage across all steps
     total_usage: LanguageModelUsage = .{},
 
-    /// Response metadata
+    /// Latest response metadata supplied by the provider
     response: ?ResponseMetadata = null,
 
     /// Whether streaming is complete
     is_complete: bool = false,
+
+    /// Owns tool calls, tool results, steps and response metadata of the stream
+    arena: std.heap.ArenaAllocator,
 
     pub fn init(allocator: std.mem.Allocator, options: StreamTextOptions) StreamTextResult {
         return .{
@@ -190,6 +194,7 @@ pub const StreamTextResult = struct {
             .tool_calls = std.ArrayList(ToolCall).empty,
             .tool_results = std.ArrayList(ToolResult).empty,
             .steps = std.ArrayList(StepResult).empty,
+            .arena = std.heap.ArenaAllocator.init(allocator),
         };
     }
 
@@ -199,6 +204,7 @@ pub const StreamTextResult = struct {
         self.tool_calls.deinit(self.allocator);
         self.tool_results.deinit(self.allocator);
         self.steps.deinit(self.allocator);
+        self.arena.deinit();
     }
 
     /// Get the accumulated text
@@ -253,7 +259,7 @@ pub const StreamTextResult = struct {
             .finish => |finish| {
                 self.finish_reason = finish.finish_reason;
                 self.usage = finish.usage;
-                self.total_usage = self.total_usage.add(finish.usage);
+                self.total_usage = finish.total_usage;
                 self.is_complete = true;
             },
             else => {},
@@ -272,19 +278,96 @@ pub const StreamTextError = error{
     OutOfMemory,
 };
 
-/// Stream text generation using a language model
-/// This function is non-blocking and uses callbacks for streaming
+/// Collects one model call into the result and forwards it to the user callbacks
+const StepBridge = struct {
+    result: *StreamTextResult,
+    callbacks: StreamCallbacks,
+    finish: ?@FieldType(provider_types.LanguageModelV3StreamPart, "finish") = null,
+    response: ?ResponseMetadata = null,
+    failed: bool = false,
+    completed: bool = false,
+
+    fn emit(self: *StepBridge, part: StreamPart) void {
+        self.result.processPart(part) catch |err| return self.fail(err);
+        self.callbacks.on_part(part, self.callbacks.context);
+    }
+
+    fn fail(self: *StepBridge, err: anyerror) void {
+        self.failed = true;
+        self.callbacks.on_error(err, self.callbacks.context);
+    }
+
+    fn onPart(ctx: ?*anyopaque, part: provider_types.LanguageModelV3StreamPart) void {
+        const self: *StepBridge = @ptrCast(@alignCast(ctx.?));
+        const owned = self.result.arena.allocator();
+        switch (part) {
+            .text_delta => |d| self.emit(.{ .text_delta = .{ .text = d.delta } }),
+            .reasoning_delta => |d| self.emit(.{ .reasoning_delta = .{ .text = d.delta } }),
+            .tool_input_start => |start| self.emit(.{ .tool_call_start = .{
+                .tool_call_id = start.id,
+                .tool_name = start.tool_name,
+            } }),
+            .tool_input_delta => |d| self.emit(.{ .tool_call_delta = .{
+                .tool_call_id = d.id,
+                .args_delta = d.delta,
+            } }),
+            .tool_call => |call| {
+                const copy = model_call.copyToolCall(owned, call) catch |err| return self.fail(err);
+                self.emit(.{ .tool_call_complete = copy });
+            },
+            .tool_result => |result| {
+                // A final result follows a preliminary one
+                if (result.preliminary) return;
+                const copy = model_call.copyToolResult(owned, result) catch |err| return self.fail(err);
+                self.emit(.{ .tool_result = copy });
+            },
+            .response_metadata => |metadata| self.setResponse(metadata) catch |err| self.fail(err),
+            // Held back until the tools of this step have run
+            .finish => |finish| self.finish = finish,
+            .@"error" => |e| self.emit(.{ .@"error" = .{ .message = e.message orelse "Unknown error" } }),
+            else => {},
+        }
+    }
+
+    fn setResponse(self: *StepBridge, metadata: @FieldType(provider_types.LanguageModelV3StreamPart, "response_metadata")) !void {
+        const owned = self.result.arena.allocator();
+        const response = ResponseMetadata{
+            .id = try owned.dupe(u8, metadata.id orelse ""),
+            .model_id = try owned.dupe(u8, metadata.model_id orelse self.result.options.model.getModelId()),
+            .timestamp = metadata.timestamp orelse provider_types.wallSeconds(),
+        };
+        self.response = response;
+        self.result.response = response;
+    }
+
+    fn onError(ctx: ?*anyopaque, err: anyerror) void {
+        const self: *StepBridge = @ptrCast(@alignCast(ctx.?));
+        self.fail(err);
+    }
+
+    fn onComplete(ctx: ?*anyopaque, _: ?LanguageModelV3.StreamCompleteInfo) void {
+        const self: *StepBridge = @ptrCast(@alignCast(ctx.?));
+        self.completed = true;
+    }
+
+    fn complete(self: *StepBridge) void {
+        if (self.completed) self.callbacks.on_complete(self.callbacks.context);
+    }
+};
+
+/// Stream text generation using a language model.
+/// All callbacks run before this returns. Once streaming has started, failures are
+/// reported through `on_error`. Free the result with `deinit` and `allocator.destroy`.
 pub fn streamText(
     allocator: std.mem.Allocator,
     options: StreamTextOptions,
 ) StreamTextError!*StreamTextResult {
-    // Validate options
-    if (options.prompt == null and options.messages == null) {
-        return StreamTextError.InvalidPrompt;
-    }
-    if (options.prompt != null and options.messages != null) {
-        return StreamTextError.InvalidPrompt;
-    }
+    // Request-scoped data
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_allocator = arena.allocator();
+
+    var messages = try model_call.initialMessages(arena_allocator, options.system, options.prompt, options.messages);
 
     // Check request context for cancellation/timeout
     if (options.request_context) |ctx| {
@@ -293,141 +376,108 @@ pub fn streamText(
 
     // Create result handle
     const result = allocator.create(StreamTextResult) catch return StreamTextError.OutOfMemory;
+    result.* = StreamTextResult.init(allocator, options);
     errdefer {
         result.deinit();
         allocator.destroy(result);
     }
-    result.* = StreamTextResult.init(allocator, options);
 
-    // Build prompt using arena for temporary allocations
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const arena_allocator = arena.allocator();
+    while (true) {
+        const call_options = try model_call.buildCallOptions(arena_allocator, messages.items, .{
+            .settings = options.settings,
+            .tools = options.tools,
+            .tool_choice = options.tool_choice,
+            .error_diagnostic = options.error_diagnostic,
+        });
 
-    var messages_list = std.ArrayList(Message).empty;
-    if (options.system) |sys| {
-        messages_list.append(arena_allocator, .{ .role = .system, .content = .{ .text = sys } }) catch return StreamTextError.OutOfMemory;
+        // Safety: bridge is stack-allocated but this is safe because doStream
+        // completes all callbacks synchronously before returning. See the
+        // doStream contract in LanguageModelV3.VTable.
+        var bridge = StepBridge{ .result = result, .callbacks = options.callbacks };
+        const text_start = result.text.items.len;
+        const reasoning_start = result.reasoning_text.items.len;
+        const calls_start = result.tool_calls.items.len;
+        const results_start = result.tool_results.items.len;
+        options.model.doStream(call_options, arena_allocator, .{
+            .on_part = StepBridge.onPart,
+            .on_error = StepBridge.onError,
+            .on_complete = StepBridge.onComplete,
+            .ctx = &bridge,
+        });
+        const finish = bridge.finish orelse {
+            bridge.complete();
+            return result;
+        };
+        if (bridge.failed) {
+            bridge.complete();
+            return result;
+        }
+
+        const owned = result.arena.allocator();
+        // Only results emitted by the provider belong in assistant content.
+        const provider_results_end = result.tool_results.items.len;
+        const round = model_call.executeTools(owned, options.tools, options.context, result.tool_calls.items[calls_start..]) catch |err| {
+            bridge.fail(err);
+            return result;
+        };
+        for (round.results) |tool_result| bridge.emit(.{ .tool_result = tool_result });
+
+        const reasoning = result.reasoning_text.items[reasoning_start..];
+        const step_reasoning: ?[]const u8 = if (reasoning.len == 0) null else try owned.dupe(u8, reasoning);
+        const content = try stepContent(
+            owned,
+            step_reasoning,
+            result.text.items[text_start..],
+            result.tool_calls.items[calls_start..],
+            result.tool_results.items[results_start..provider_results_end],
+        );
+        const usage = model_call.mapUsage(finish.usage);
+        const finish_reason = model_call.mapFinishReason(finish.finish_reason);
+        const step_type: StepType = if (result.steps.items.len == 0) .initial else .tool_result;
+        try result.steps.append(allocator, .{
+            .content = content,
+            .text = try model_call.joinText(owned, content, .text),
+            .reasoning_text = step_reasoning,
+            .finish_reason = finish_reason,
+            .usage = usage,
+            .tool_calls = try owned.dupe(ToolCall, result.tool_calls.items[calls_start..]),
+            .tool_results = try owned.dupe(ToolResult, result.tool_results.items[results_start..]),
+            .response = bridge.response orelse .{ .id = "", .model_id = options.model.getModelId(), .timestamp = 0 },
+        });
+
+        if (!round.can_continue or result.steps.items.len >= options.max_steps) {
+            bridge.emit(.{ .finish = .{
+                .finish_reason = finish_reason,
+                .usage = usage,
+                .total_usage = result.total_usage.add(usage),
+            } });
+            bridge.complete();
+            return result;
+        }
+        if (options.request_context) |ctx| {
+            if (ctx.isDone()) {
+                bridge.fail(error.Cancelled);
+                return result;
+            }
+        }
+        bridge.emit(.{ .step_finish = .{ .finish_reason = finish_reason, .usage = usage, .step_type = step_type } });
+        try model_call.appendToolRound(arena_allocator, &messages, content, round.results);
     }
-    if (options.prompt) |p| {
-        messages_list.append(arena_allocator, .{ .role = .user, .content = .{ .text = p } }) catch return StreamTextError.OutOfMemory;
-    } else if (options.messages) |msgs| {
-        for (msgs) |msg| {
-            messages_list.append(arena_allocator, msg) catch return StreamTextError.OutOfMemory;
-        }
-    }
+}
 
-    // Convert to provider-level prompt
-    var prompt_msgs = std.ArrayList(provider_types.LanguageModelV3Message).empty;
-    for (messages_list.items) |msg| {
-        switch (msg.content) {
-            .text => |text| {
-                switch (msg.role) {
-                    .system => {
-                        prompt_msgs.append(arena_allocator, provider_types.language_model.systemMessage(text)) catch return StreamTextError.OutOfMemory;
-                    },
-                    .user => {
-                        const m = provider_types.language_model.userTextMessage(arena_allocator, text) catch return StreamTextError.OutOfMemory;
-                        prompt_msgs.append(arena_allocator, m) catch return StreamTextError.OutOfMemory;
-                    },
-                    .assistant => {
-                        const m = provider_types.language_model.assistantTextMessage(arena_allocator, text) catch return StreamTextError.OutOfMemory;
-                        prompt_msgs.append(arena_allocator, m) catch return StreamTextError.OutOfMemory;
-                    },
-                    .tool => {},
-                }
-            },
-            .parts => {},
-        }
-    }
-
-    // Build call options
-    const call_options = provider_types.LanguageModelV3CallOptions{
-        .prompt = prompt_msgs.items,
-        .max_output_tokens = options.settings.max_output_tokens,
-        .temperature = if (options.settings.temperature) |t| @as(f32, @floatCast(t)) else null,
-        .stop_sequences = options.settings.stop_sequences,
-        .top_p = if (options.settings.top_p) |p| @as(f32, @floatCast(p)) else null,
-        .top_k = options.settings.top_k,
-        .presence_penalty = if (options.settings.presence_penalty) |p| @as(f32, @floatCast(p)) else null,
-        .frequency_penalty = if (options.settings.frequency_penalty) |f| @as(f32, @floatCast(f)) else null,
-        .seed = if (options.settings.seed) |s| @as(i64, @intCast(s)) else null,
-        .error_diagnostic = options.error_diagnostic,
-    };
-
-    // Bridge: translate provider-level stream parts to ai-level
-    const BridgeCtx = struct {
-        res: *StreamTextResult,
-        cbs: StreamCallbacks,
-
-        fn onPart(ctx_ptr: ?*anyopaque, part: provider_types.LanguageModelV3StreamPart) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
-            const ai_part = translatePart(part) orelse return;
-            self.res.processPart(ai_part) catch |err| {
-                self.cbs.on_error(err, self.cbs.context);
-                return;
-            };
-            self.cbs.on_part(ai_part, self.cbs.context);
-        }
-
-        fn onError(ctx_ptr: ?*anyopaque, err: anyerror) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
-            self.cbs.on_error(err, self.cbs.context);
-        }
-
-        fn onComplete(ctx_ptr: ?*anyopaque, _: ?LanguageModelV3.StreamCompleteInfo) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
-            self.cbs.on_complete(self.cbs.context);
-        }
-
-        fn translatePart(part: provider_types.LanguageModelV3StreamPart) ?StreamPart {
-            return switch (part) {
-                .text_delta => |d| .{ .text_delta = .{ .text = d.delta } },
-                .reasoning_delta => |d| .{ .reasoning_delta = .{ .text = d.delta } },
-                .finish => |f| .{ .finish = .{
-                    .finish_reason = mapFinishReason(f.finish_reason),
-                    .usage = mapUsage(f.usage),
-                    .total_usage = mapUsage(f.usage),
-                } },
-                .@"error" => |e| .{ .@"error" = .{
-                    .message = e.message orelse "Unknown error",
-                } },
-                else => null,
-            };
-        }
-
-        fn mapFinishReason(fr: provider_types.LanguageModelV3FinishReason) FinishReason {
-            return switch (fr) {
-                .stop => .stop,
-                .length => .length,
-                .tool_calls => .tool_calls,
-                .content_filter => .content_filter,
-                .@"error" => .other,
-                .other => .other,
-                .unknown => .unknown,
-            };
-        }
-
-        fn mapUsage(u: provider_types.LanguageModelV3Usage) LanguageModelUsage {
-            return .{
-                .input_tokens = u.input_tokens.total,
-                .output_tokens = u.output_tokens.total,
-            };
-        }
-    };
-
-    // Safety: bridge is stack-allocated but this is safe because doStream
-    // completes all callbacks synchronously before returning. See the
-    // doStream contract in LanguageModelV3.VTable.
-    var bridge = BridgeCtx{ .res = result, .cbs = options.callbacks };
-    const bridge_ptr: *anyopaque = @ptrCast(&bridge);
-    options.model.doStream(call_options, allocator, .{
-        .on_part = BridgeCtx.onPart,
-        .on_error = BridgeCtx.onError,
-        .on_complete = BridgeCtx.onComplete,
-        .ctx = bridge_ptr,
-    });
-
-    return result;
+fn stepContent(
+    arena: std.mem.Allocator,
+    reasoning: ?[]const u8,
+    text: []const u8,
+    calls: []const ToolCall,
+    provider_results: []const ToolResult,
+) ![]const ContentPart {
+    var parts = std.ArrayList(ContentPart).empty;
+    if (reasoning) |value| try parts.append(arena, .{ .reasoning = .{ .text = value } });
+    if (text.len > 0) try parts.append(arena, .{ .text = .{ .text = try arena.dupe(u8, text) } });
+    for (calls) |call| try parts.append(arena, .{ .tool_call = call });
+    for (provider_results) |result| try parts.append(arena, .{ .tool_result = result });
+    return parts.toOwnedSlice(arena);
 }
 
 /// Helper to convert streaming result to non-streaming result

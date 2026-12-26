@@ -82,7 +82,7 @@ pub const LanguageModelV3ToolResult = struct {
             .is_error = self.is_error,
             .preliminary = self.preliminary,
             .dynamic = self.dynamic,
-            .provider_metadata = if (self.provider_metadata) |pm| try pm.clone(allocator) else null,
+            .provider_metadata = if (self.provider_metadata) |pm| try shared.cloneProviderMetadata(allocator, pm) else null,
         };
     }
 
@@ -92,7 +92,7 @@ pub const LanguageModelV3ToolResult = struct {
         allocator.free(self.tool_name);
         self.result.deinit(allocator);
         if (self.provider_metadata) |*pm| {
-            pm.deinit();
+            shared.deinitProviderMetadata(allocator, pm);
         }
     }
 };

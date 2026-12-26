@@ -2,6 +2,7 @@ const std = @import("std");
 const provider_types = @import("provider");
 const generate_text = @import("../generate-text/generate-text.zig");
 const generate_object = @import("generate-object.zig");
+const model_call = @import("../generate-text/model-call.zig");
 
 const LanguageModelV3 = provider_types.LanguageModelV3;
 const LanguageModelUsage = generate_text.LanguageModelUsage;
@@ -31,7 +32,7 @@ pub const PartialDelta = struct {
 };
 
 pub const ObjectUpdate = struct {
-    /// The current partial object (may be incomplete)
+    /// The current partial object (may be incomplete), valid until the next part
     partial_object: std.json.Value,
 };
 
@@ -121,6 +122,9 @@ pub const StreamObjectResult = struct {
     /// Whether streaming is complete
     is_complete: bool = false,
 
+    /// Internal: owns `partial_object` and `object`
+    _parsed: ?std.json.Parsed(std.json.Value) = null,
+
     pub fn init(allocator: std.mem.Allocator, options: StreamObjectOptions) StreamObjectResult {
         return .{
             .allocator = allocator,
@@ -131,6 +135,7 @@ pub const StreamObjectResult = struct {
 
     pub fn deinit(self: *StreamObjectResult) void {
         self.raw_text.deinit(self.allocator);
+        if (self._parsed) |parsed| parsed.deinit();
     }
 
     /// Get the current partial object
@@ -153,14 +158,15 @@ pub const StreamObjectResult = struct {
         switch (part) {
             .partial => |delta| {
                 try self.raw_text.appendSlice(self.allocator, delta.text);
-                // Try to parse partial JSON
-                // Note: We extract .value and leak the Parsed wrapper here.
-                // The memory will be cleaned up when self.allocator is freed.
-                if (generate_object.parseJsonOutput(self.allocator, self.raw_text.items)) |parsed| {
-                    self.partial_object = parsed.value;
-                } else |_| {
-                    self.partial_object = null;
-                }
+                if (self._parsed) |parsed| parsed.deinit();
+                self._parsed = null;
+                self.partial_object = null;
+                self._parsed = generate_object.parseJsonOutput(self.allocator, self.raw_text.items) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // Not complete yet
+                    else => return,
+                };
+                self.partial_object = self._parsed.?.value;
             },
             .object_update => |update| {
                 self.partial_object = update.partial_object;
@@ -186,8 +192,55 @@ pub const StreamObjectError = error{
     OutOfMemory,
 };
 
-/// Stream object generation using a language model
-/// This function is non-blocking and uses callbacks for streaming
+/// Collects the model stream into the result and forwards it to the user callbacks
+const ObjectBridge = struct {
+    result: *StreamObjectResult,
+    callbacks: ObjectStreamCallbacks,
+    failed: bool = false,
+    completed: bool = false,
+
+    fn emit(self: *ObjectBridge, part: ObjectStreamPart) void {
+        self.result.processPart(part) catch |err| return self.fail(err);
+        self.callbacks.on_part(part, self.callbacks.context);
+    }
+
+    fn fail(self: *ObjectBridge, err: anyerror) void {
+        self.failed = true;
+        self.callbacks.on_error(err, self.callbacks.context);
+    }
+
+    fn onPart(ctx: ?*anyopaque, part: provider_types.LanguageModelV3StreamPart) void {
+        const self: *ObjectBridge = @ptrCast(@alignCast(ctx.?));
+        switch (part) {
+            .text_delta => |d| {
+                self.emit(.{ .partial = .{ .text = d.delta } });
+                if (self.result.partial_object) |object| {
+                    self.callbacks.on_part(.{ .object_update = .{ .partial_object = object } }, self.callbacks.context);
+                }
+            },
+            .finish => |finish| self.result.usage = model_call.mapUsage(finish.usage),
+            .@"error" => |e| {
+                self.failed = true;
+                self.emit(.{ .@"error" = .{ .message = e.message orelse "Unknown error" } });
+            },
+            else => {},
+        }
+    }
+
+    fn onError(ctx: ?*anyopaque, err: anyerror) void {
+        const self: *ObjectBridge = @ptrCast(@alignCast(ctx.?));
+        self.fail(err);
+    }
+
+    fn onComplete(ctx: ?*anyopaque, _: ?LanguageModelV3.StreamCompleteInfo) void {
+        const self: *ObjectBridge = @ptrCast(@alignCast(ctx.?));
+        self.completed = true;
+    }
+};
+
+/// Stream object generation using a language model.
+/// All callbacks run before this returns. Once streaming has started, failures are
+/// reported through `on_error`. Free the result with `deinit` and `allocator.destroy`.
 pub fn streamObject(
     allocator: std.mem.Allocator,
     options: StreamObjectOptions,
@@ -197,31 +250,31 @@ pub fn streamObject(
         if (ctx.isDone()) return StreamObjectError.Cancelled;
     }
 
-    // Validate options
-    if (options.prompt == null and options.messages == null) {
-        return StreamObjectError.InvalidPrompt;
-    }
-    if (options.prompt != null and options.messages != null) {
-        return StreamObjectError.InvalidPrompt;
-    }
+    // Request-scoped data
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const call_options = try generate_object.objectCallOptions(arena.allocator(), options);
 
     // Create result handle
     const result = allocator.create(StreamObjectResult) catch return StreamObjectError.OutOfMemory;
     result.* = StreamObjectResult.init(allocator, options);
 
-    // TODO: Start actual streaming
-    // For now, emit a placeholder finish event
-    const finish_part = ObjectStreamPart{
-        .finish = .{
-            .object = std.json.Value{ .object = std.json.ObjectMap.empty },
-            .usage = .{},
-        },
-    };
-
-    result.processPart(finish_part) catch return StreamObjectError.OutOfMemory;
-    options.callbacks.on_part(finish_part, options.callbacks.context);
-    options.callbacks.on_complete(options.callbacks.context);
-
+    // doStream completes all callbacks before returning, so the bridge can live here
+    var bridge = ObjectBridge{ .result = result, .callbacks = options.callbacks };
+    options.model.doStream(call_options, arena.allocator(), .{
+        .on_part = ObjectBridge.onPart,
+        .on_error = ObjectBridge.onError,
+        .on_complete = ObjectBridge.onComplete,
+        .ctx = &bridge,
+    });
+    if (bridge.completed and !bridge.failed) {
+        if (result.partial_object) |object| {
+            bridge.emit(.{ .finish = .{ .object = object, .usage = result.usage } });
+        } else {
+            bridge.fail(error.ParseError);
+        }
+    }
+    if (bridge.completed) options.callbacks.on_complete(options.callbacks.context);
     return result;
 }
 

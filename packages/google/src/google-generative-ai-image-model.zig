@@ -82,20 +82,14 @@ pub const GoogleGenerativeAIImageModel = struct {
         }
 
         if (call_options.size != null) {
-            warnings.append(request_allocator, .{
-                .type = .unsupported,
-                .message = "size option not supported, use aspectRatio instead",
-            }) catch |err| {
+            warnings.append(result_allocator, shared.SharedV3Warning.unsupportedFeature("size", "size option not supported, use aspectRatio instead")) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
         }
 
         if (call_options.seed != null) {
-            warnings.append(request_allocator, .{
-                .type = .unsupported,
-                .message = "seed option not supported through this provider",
-            }) catch |err| {
+            warnings.append(result_allocator, shared.SharedV3Warning.unsupportedFeature("seed", "seed option not supported through this provider")) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -117,7 +111,11 @@ pub const GoogleGenerativeAIImageModel = struct {
         // Instances
         var instances = std.json.Array.init(request_allocator);
         var instance = std.json.ObjectMap.empty;
-        instance.put(request_allocator, "prompt", .{ .string = call_options.prompt }) catch |err| {
+        const prompt = call_options.prompt orelse {
+            callback(callback_context, .{ .failure = error.MissingPrompt });
+            return;
+        };
+        instance.put(request_allocator, "prompt", .{ .string = prompt }) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -132,7 +130,7 @@ pub const GoogleGenerativeAIImageModel = struct {
 
         // Parameters
         var parameters = std.json.ObjectMap.empty;
-        const sample_count = provider_utils.safeCast(i64, call_options.n orelse 1) catch |err| {
+        const sample_count = provider_utils.safeCast(i64, call_options.n) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
         };
@@ -142,7 +140,11 @@ pub const GoogleGenerativeAIImageModel = struct {
         };
 
         if (call_options.aspect_ratio) |ar| {
-            parameters.put(request_allocator, "aspectRatio", .{ .string = ar }) catch |err| {
+            const ratio = ar.format(request_allocator) catch |err| {
+                callback(callback_context, .{ .failure = err });
+                return;
+            };
+            parameters.put(request_allocator, "aspectRatio", .{ .string = ratio }) catch |err| {
                 callback(callback_context, .{ .failure = err });
                 return;
             };
@@ -169,94 +171,8 @@ pub const GoogleGenerativeAIImageModel = struct {
             return;
         };
 
-        // Get headers
-        var headers = if (self.config.headers_fn) |headers_fn|
-            headers_fn(&self.config, request_allocator) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            }
-        else
-            std.StringHashMap([]const u8).init(request_allocator);
-
-        headers.put("Content-Type", "application/json") catch |err| {
+        const response_body = self.config.postJson(request_allocator, url, .{ .object = body }, call_options.headers, call_options.error_diagnostic) catch |err| {
             callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        // Serialize request body
-        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
-        std.json.Stringify.value(.{ .object = body }, .{}, &body_buffer.writer) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        // Get HTTP client
-        const http_client = self.config.http_client orelse {
-            callback(callback_context, .{ .failure = error.NoHttpClient });
-            return;
-        };
-
-        // Convert headers to slice
-        var header_list = std.ArrayList(provider_utils.HttpHeader).empty;
-        var header_iter = headers.iterator();
-        while (header_iter.next()) |entry| {
-            header_list.append(request_allocator, .{
-                .name = entry.key_ptr.*,
-                .value = entry.value_ptr.*,
-            }) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            };
-        }
-
-        // Create context for callback
-        const ResponseContext = struct {
-            response_body: ?[]const u8 = null,
-            response_error: ?provider_utils.HttpError = null,
-        };
-        var response_ctx = ResponseContext{};
-
-        // Make HTTP request
-        http_client.request(
-            .{
-                .method = .POST,
-                .url = url,
-                .headers = header_list.items,
-                .body = body_buffer.written(),
-            },
-            request_allocator,
-            struct {
-                fn onResponse(ctx: ?*anyopaque, response: provider_utils.HttpResponse) void {
-                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
-                    rctx.response_body = response.body;
-                }
-            }.onResponse,
-            struct {
-                fn onError(ctx: ?*anyopaque, err: provider_utils.HttpError) void {
-                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
-                    rctx.response_error = err;
-                }
-            }.onError,
-            &response_ctx,
-        );
-
-        // Check for errors
-        if (response_ctx.response_error) |http_err| {
-            if (call_options.error_diagnostic) |diag| {
-                diag.provider = self.config.provider;
-                diag.kind = .network;
-                diag.setMessage(http_err.message);
-                if (http_err.status_code) |code| {
-                    diag.status_code = code;
-                    diag.classifyStatus();
-                }
-            }
-            callback(callback_context, .{ .failure = error.HttpRequestFailed });
-            return;
-        }
-
-        const response_body = response_ctx.response_body orelse {
-            callback(callback_context, .{ .failure = error.NoResponse });
             return;
         };
 
@@ -286,7 +202,7 @@ pub const GoogleGenerativeAIImageModel = struct {
 
         const result = image.ImageModelV3.GenerateSuccess{
             .images = .{ .base64 = images_list.toOwnedSlice(result_allocator) catch &[_][]const u8{} },
-            .warnings = warnings.toOwnedSlice(request_allocator) catch &[_]shared.SharedV3Warning{},
+            .warnings = warnings.toOwnedSlice(result_allocator) catch &[_]shared.SharedV3Warning{},
             .response = .{
                 .timestamp = @import("provider").wallMillis(),
                 .model_id = self.model_id,

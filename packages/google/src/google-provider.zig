@@ -35,6 +35,8 @@ pub const GoogleGenerativeAIProvider = struct {
     const Self = @This();
 
     allocator: std.mem.Allocator,
+    /// Models handed out through `asProvider`, freed by `deinit`
+    owned_models: provider_utils.OwnedModels = .{},
     settings: GoogleGenerativeAIProviderSettings,
     config: config_mod.GoogleGenerativeAIConfig,
 
@@ -52,6 +54,8 @@ pub const GoogleGenerativeAIProvider = struct {
                 .provider = provider_name,
                 .base_url = base_url,
                 .headers_fn = getHeadersFn,
+                .api_key = settings.api_key,
+                .headers = settings.headers,
                 .http_client = settings.http_client,
                 .generate_id = settings.generate_id,
             },
@@ -60,8 +64,7 @@ pub const GoogleGenerativeAIProvider = struct {
 
     /// Deinitialize the provider
     pub fn deinit(self: *Self) void {
-        _ = self;
-        // Clean up any allocated resources
+        self.owned_models.deinit();
     }
 
     /// Get the provider name
@@ -157,19 +160,19 @@ pub const GoogleGenerativeAIProvider = struct {
 
     fn languageModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.LanguageModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.languageModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.languageModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asLanguageModel() };
     }
 
     fn embeddingModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.EmbeddingModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.embeddingModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.embeddingModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asEmbeddingModel() };
     }
 
     fn imageModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.ImageModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.imageModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.imageModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asImageModel() };
     }
 
@@ -197,18 +200,18 @@ fn getApiKeyFromEnv() ?[]const u8 {
 /// Headers function for config.
 /// Caller owns the returned HashMap and must call deinit() when done.
 fn getHeadersFn(config: *const config_mod.GoogleGenerativeAIConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
-    _ = config;
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
 
     // Add API key header
-    if (getApiKeyFromEnv()) |api_key| {
+    if (config.api_key orelse getApiKeyFromEnv()) |api_key| {
         try headers.put("x-goog-api-key", api_key);
     }
 
     // Add content-type
     try headers.put("Content-Type", "application/json");
 
+    if (config.headers) |extra| try provider_utils.mergeHeaders(&headers, extra);
     return headers;
 }
 
@@ -277,3 +280,18 @@ test "GoogleGenerativeAIProvider image model" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "requests use the configured API key and headers" {
+    try provider_utils.provider_testing.expectConfiguredHeaders(createGoogleGenerativeAIWithSettings,
+        \\{"candidates":[{"content":{"role":"model","parts":[{"text":"Hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}
+    , "x-goog-api-key", "configured-key");
+}
+
+test "streaming delivers split text, tool calls and the finish reason" {
+    try provider_utils.provider_testing.expectWeatherStream(createGoogleGenerativeAIWithSettings, &.{
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}]}\r\n\r",
+        "\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"te",
+        "xt\":\"lo\"}]}}]}\r\n\r\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"weather\",\"args\":{\"city\":\"Oslo\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2}}\r\n\r\n",
+    });
+}

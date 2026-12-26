@@ -13,8 +13,14 @@ const BorrowedClient = struct {
     transport_error: bool = false,
     // Keep storage alive so a late read fails deterministically without dangling pointers.
     buffer: [2048]u8 = undefined,
+    /// Bytes per chunk of a streamed body
+    read_size: usize = 7,
+    /// Keeps a copy of the last request when set
+    log: ?std.mem.Allocator = null,
+    sent_body: []const u8 = "",
+    sent_headers: []const Client.Header = &.{},
 
-    const vtable: Client.VTable = .{ .request = send, .requestStreaming = noStream, .cancel = null };
+    const vtable: Client.VTable = .{ .request = send, .requestStreaming = stream, .cancel = null };
 
     fn config(self: *BorrowedClient) openai.OpenAIConfig {
         return .{
@@ -29,9 +35,9 @@ const BorrowedClient = struct {
         return std.StringHashMap([]const u8).init(allocator);
     }
 
-    fn send(impl: *anyopaque, _: Client.Request, _: std.mem.Allocator, receive: *const fn (?*anyopaque, Client.Response) void, fail: *const fn (?*anyopaque, Client.HttpError) void, ctx: ?*anyopaque) void {
+    fn send(impl: *anyopaque, request: Client.Request, _: std.mem.Allocator, receive: *const fn (?*anyopaque, Client.Response) void, fail: *const fn (?*anyopaque, Client.HttpError) void, ctx: ?*anyopaque) void {
         const self: *BorrowedClient = @ptrCast(@alignCast(impl));
-        self.calls += 1;
+        self.record(request);
         const body = self.buffer[0..self.body.len];
         @memcpy(body, self.body);
         if (self.transport_error) {
@@ -42,8 +48,49 @@ const BorrowedClient = struct {
         @memset(body, 0);
     }
 
-    fn noStream(_: *anyopaque, _: Client.Request, _: std.mem.Allocator, _: Client.StreamCallbacks) void {
-        unreachable;
+    /// Deliver the body in small reads that share one buffer, like a socket reader
+    fn stream(impl: *anyopaque, request: Client.Request, _: std.mem.Allocator, callbacks: Client.StreamCallbacks) void {
+        const self: *BorrowedClient = @ptrCast(@alignCast(impl));
+        self.record(request);
+        if (callbacks.on_headers) |on_headers| on_headers(callbacks.ctx, self.status, &.{});
+        var rest = self.body;
+        while (rest.len > 0) {
+            const chunk = self.buffer[0..@min(self.read_size, rest.len)];
+            @memcpy(chunk, rest[0..chunk.len]);
+            callbacks.on_chunk(callbacks.ctx, chunk);
+            @memset(chunk, 0);
+            rest = rest[chunk.len..];
+        }
+        callbacks.on_complete(callbacks.ctx);
+    }
+
+    fn record(self: *BorrowedClient, request: Client.Request) void {
+        self.calls += 1;
+        const allocator = self.log orelse return;
+        self.sent_body = allocator.dupe(u8, request.body orelse "") catch @panic("OOM");
+        const headers = allocator.dupe(Client.Header, request.headers) catch @panic("OOM");
+        for (headers) |*header| header.* = .{
+            .name = allocator.dupe(u8, header.name) catch @panic("OOM"),
+            .value = allocator.dupe(u8, header.value) catch @panic("OOM"),
+        };
+        self.sent_headers = headers;
+    }
+
+    fn authHeaders(_: *const openai.OpenAIConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+        var headers = std.StringHashMap([]const u8).init(allocator);
+        try headers.put("Authorization", "Bearer configured");
+        return headers;
+    }
+
+    /// The header was sent exactly once, whichever case its name used
+    fn expectHeader(self: *const BorrowedClient, name: []const u8, value: []const u8) !void {
+        var found: usize = 0;
+        for (self.sent_headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, name)) continue;
+            found += 1;
+            try testing.expectEqualStrings(value, header.value);
+        }
+        try testing.expectEqual(1, found);
     }
 };
 
@@ -178,4 +225,192 @@ test "chat rejects malformed JSON even when new fields are allowed" {
     var result: ?sdk.LanguageModelV3.GenerateResult = null;
     model.asLanguageModel().doGenerate(.{ .prompt = &.{} }, testing.allocator, capture(sdk.LanguageModelV3.GenerateResult), &result);
     try testing.expectEqual(error.InvalidResponse, result.?.failure);
+}
+
+const StreamLog = struct {
+    const Part = sdk.language_model.LanguageModelV3StreamPart;
+
+    allocator: std.mem.Allocator,
+    parts: std.ArrayList(Part) = .empty,
+    failure: ?anyerror = null,
+    completed: usize = 0,
+
+    fn callbacks(self: *StreamLog) sdk.LanguageModelV3.StreamCallbacks {
+        return .{ .on_part = onPart, .on_error = onError, .on_complete = onComplete, .ctx = self };
+    }
+
+    fn onPart(ctx: ?*anyopaque, part: Part) void {
+        const self: *StreamLog = @ptrCast(@alignCast(ctx.?));
+        self.parts.append(self.allocator, part) catch @panic("OOM");
+    }
+
+    fn onError(ctx: ?*anyopaque, err: anyerror) void {
+        const self: *StreamLog = @ptrCast(@alignCast(ctx.?));
+        self.failure = err;
+    }
+
+    fn onComplete(ctx: ?*anyopaque, _: ?sdk.LanguageModelV3.StreamCompleteInfo) void {
+        const self: *StreamLog = @ptrCast(@alignCast(ctx.?));
+        self.completed += 1;
+    }
+
+    fn expectParts(self: *const StreamLog, expected: []const std.meta.Tag(Part)) !void {
+        const tags = try testing.allocator.alloc(std.meta.Tag(Part), self.parts.items.len);
+        defer testing.allocator.free(tags);
+        for (tags, self.parts.items) |*tag, part| tag.* = part;
+        try testing.expectEqualSlices(std.meta.Tag(Part), expected, tags);
+    }
+};
+
+fn sse(comptime events: []const []const u8) []const u8 {
+    return comptime blk: {
+        var body: []const u8 = "";
+        for (events) |event| body = body ++ "data: " ++ event ++ "\r\n\r\n";
+        break :blk body;
+    };
+}
+
+test "chat streams text and tool calls split across transport reads" {
+    const body = comptime sse(&.{
+        \\{"id":"c1","object":"chat.completion.chunk","created":1,"model":"served","service_tier":"default","choices":[{"index":0,"delta":{"role":"assistant","content":"","refusal":null},"logprobs":null,"finish_reason":null}],"usage":null}
+        ,
+        \\{"id":"c1","created":1,"model":"served","choices":[{"index":0,"delta":{"content":"Café "},"finish_reason":null}]}
+        ,
+        \\{"id":"c1","created":1,"model":"served","choices":[{"index":0,"delta":{"content":"☕"},"finish_reason":null}]}
+        ,
+        \\{"id":"c1","created":1,"model":"served","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"weather","arguments":""}}]},"finish_reason":null}]}
+        ,
+        \\{"id":"c1","created":1,"model":"served","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]},"finish_reason":null}]}
+        ,
+        \\{"id":"c1","created":1,"model":"served","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]},"finish_reason":null}]}
+        ,
+        \\{"id":"c1","created":1,"model":"served","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+        ,
+        \\{"id":"c1","created":1,"model":"served","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13}}
+        ,
+        "[DONE]",
+    });
+    for ([_]usize{ 1, 7, 2048 }) |read_size| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var client: BorrowedClient = .{ .body = body, .read_size = read_size, .log = a };
+        var log: StreamLog = .{ .allocator = a };
+        {
+            var provider = openai.createOpenAIWithSettings(testing.allocator, .{ .api_key = "test-key", .http_client = client.config().http_client });
+            defer provider.deinit();
+            var model = provider.languageModel("gpt-4o");
+            model.asLanguageModel().doStream(.{ .prompt = &.{sdk.language_model.systemMessage("hi")} }, a, log.callbacks());
+        }
+
+        try testing.expectEqual(null, log.failure);
+        try testing.expectEqual(1, log.completed);
+        try testing.expectEqual(1, client.calls);
+        try client.expectHeader("Authorization", "Bearer test-key");
+        const request = try std.json.parseFromSliceLeaky(std.json.Value, a, client.sent_body, .{});
+        try testing.expect(request.object.get("stream").?.bool);
+        try testing.expect(request.object.get("stream_options").?.object.get("include_usage").?.bool);
+
+        // The parts stay valid after the transport and the provider are done
+        try log.expectParts(&.{
+            .stream_start,     .response_metadata, .text_start, .text_delta,     .text_delta, .tool_input_start,
+            .tool_input_delta, .tool_input_delta,  .text_end,   .tool_input_end, .tool_call,  .finish,
+        });
+        const parts = log.parts.items;
+        try testing.expectEqualStrings("served", parts[1].response_metadata.model_id.?);
+        try testing.expectEqualStrings("Café ", parts[3].text_delta.delta);
+        try testing.expectEqualStrings("☕", parts[4].text_delta.delta);
+        try testing.expectEqualStrings("call_1", parts[10].tool_call.tool_call_id);
+        try testing.expectEqualStrings("weather", parts[10].tool_call.tool_name);
+        try testing.expectEqualStrings("{\"city\":\"Paris\"}", parts[10].tool_call.input);
+        try testing.expectEqual(.tool_calls, parts[11].finish.finish_reason);
+        try testing.expectEqual(9, parts[11].finish.usage.input_tokens.total.?);
+        try testing.expectEqual(4, parts[11].finish.usage.output_tokens.total.?);
+    }
+}
+
+test "chat stream reports an error status without finishing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var client: BorrowedClient = .{ .status = 401, .body = "{\"error\":{\"message\":\"bad key\"}}" };
+    var model = openai.OpenAIChatLanguageModel.init(testing.allocator, "gpt-4o", client.config());
+    var diag: sdk.ErrorDiagnostic = .{};
+    var log: StreamLog = .{ .allocator = arena.allocator() };
+    model.asLanguageModel().doStream(.{ .prompt = &.{}, .error_diagnostic = &diag }, arena.allocator(), log.callbacks());
+    try testing.expectEqual(error.ApiCallError, log.failure.?);
+    try testing.expectEqual(0, log.completed);
+    try log.expectParts(&.{.stream_start});
+    try testing.expectEqual(.authentication, diag.kind);
+    try testing.expectEqualStrings("bad key", diag.message().?);
+}
+
+test "chat warnings outlive the request" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The storage stays mapped, so a warning that still points into it reads zeros.
+    const storage = try a.alloc(u8, 256 * 1024);
+    var requests = std.heap.FixedBufferAllocator.init(storage);
+    var client: BorrowedClient = .{ .body = "{\"id\":\"r1\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"served\",\"choices\":[]}" };
+    var model = openai.OpenAIChatLanguageModel.init(requests.allocator(), "gpt-4o", client.config());
+    const options: sdk.language_model.LanguageModelV3CallOptions = .{
+        .prompt = &.{},
+        .tools = &.{.{ .provider = .{ .id = "openai.web_search", .name = "web_search", .args = .init(a) } }},
+    };
+    const expected = "Provider tool 'web_search' is not supported in chat API";
+
+    var result: ?sdk.LanguageModelV3.GenerateResult = null;
+    model.asLanguageModel().doGenerate(options, a, capture(sdk.LanguageModelV3.GenerateResult), &result);
+    @memset(storage, 0);
+    try testing.expectEqualStrings(expected, result.?.success.warnings[0].other.message);
+
+    requests.reset();
+    client.body = "data: [DONE]\n\n";
+    var log: StreamLog = .{ .allocator = a };
+    model.asLanguageModel().doStream(options, a, log.callbacks());
+    @memset(storage, 0);
+    try testing.expectEqual(null, log.failure);
+    try testing.expectEqualStrings(expected, log.parts.items[0].stream_start.warnings[0].other.message);
+}
+
+test "per-call headers replace configured ones regardless of case" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var client: BorrowedClient = .{ .body = "{}", .log = a };
+    var config = client.config();
+    config.headers_fn = BorrowedClient.authHeaders;
+    var headers = std.StringHashMap([]const u8).init(a);
+    try headers.put("authorization", "Bearer per-call");
+
+    const Chat = sdk.LanguageModelV3.GenerateResult;
+    var chat = openai.OpenAIChatLanguageModel.init(a, "gpt-4o", config);
+    var chat_result: ?Chat = null;
+    chat.asLanguageModel().doGenerate(.{ .prompt = &.{}, .headers = headers }, a, capture(Chat), &chat_result);
+    try client.expectHeader("Authorization", "Bearer per-call");
+
+    const Embed = sdk.embedding_model.EmbeddingModelV3.EmbedResult;
+    var embedding = openai.OpenAIEmbeddingModel.init(a, "text-embedding-3-small", config);
+    var embed_result: ?Embed = null;
+    embedding.asEmbeddingModel().doEmbed(.{ .values = &.{"hi"}, .headers = headers }, a, capture(Embed), &embed_result);
+    try client.expectHeader("Authorization", "Bearer per-call");
+
+    const Image = sdk.image_model.ImageModelV3.GenerateResult;
+    var image = openai.OpenAIImageModel.init(a, "gpt-image-1", config);
+    var image_result: ?Image = null;
+    image.asImageModel().doGenerate(.{ .prompt = "cat", .n = 1, .headers = headers }, a, capture(Image), &image_result);
+    try client.expectHeader("Authorization", "Bearer per-call");
+
+    const Speech = sdk.speech_model.SpeechModelV3.GenerateResult;
+    var speech = openai.OpenAISpeechModel.init(a, "tts-1", config);
+    var speech_result: ?Speech = null;
+    speech.asSpeechModel().doGenerate(.{ .text = "hi", .headers = headers }, a, capture(Speech), &speech_result);
+    try client.expectHeader("Authorization", "Bearer per-call");
+
+    const Transcription = sdk.transcription_model.TranscriptionModelV3.GenerateResult;
+    var transcription = openai.OpenAITranscriptionModel.init(a, "whisper-1", config);
+    var transcription_result: ?Transcription = null;
+    transcription.asTranscriptionModel().doGenerate(.{ .audio = .{ .binary = "audio" }, .media_type = "audio/mpeg", .headers = headers }, a, capture(Transcription), &transcription_result);
+    try client.expectHeader("Authorization", "Bearer per-call");
+    try testing.expectEqual(5, client.calls);
 }

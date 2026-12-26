@@ -57,6 +57,7 @@ pub const map_stop = @import("map-anthropic-stop-reason.zig");
 pub const mapAnthropicStopReason = map_stop.mapAnthropicStopReason;
 
 test {
+    _ = @import("transport-test.zig");
     // Run all module tests
     @import("std").testing.refAllDecls(@This());
 }
