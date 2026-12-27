@@ -460,3 +460,46 @@ test "per-call headers replace configured ones regardless of case" {
     try client.expectHeader("Authorization", "Bearer per-call");
     try testing.expectEqual(5, client.calls);
 }
+
+test "transcription sends exactly the decoded audio bytes in the multipart file" {
+    const Result = sdk.transcription_model.TranscriptionModelV3.GenerateResult;
+    const header = "name=\"file\"; filename=\"audio.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\n";
+    var bytes: [64]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @as(u8, @intCast(i)) *% 139;
+    var encoded: [88]u8 = undefined;
+    for (1..bytes.len + 1) |len| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var client: BorrowedClient = .{ .body = "{\"text\":\"ok\"}", .log = a };
+        var model = openai.OpenAITranscriptionModel.init(testing.allocator, "whisper-1", client.config());
+        var result: ?Result = null;
+        model.asTranscriptionModel().doGenerate(.{
+            .audio = .{ .base64 = std.base64.standard.Encoder.encode(&encoded, bytes[0..len]) },
+            .media_type = "audio/mpeg",
+        }, a, capture(Result), &result);
+        try testing.expect(result.? == .success);
+        try testing.expectEqual(1, client.calls);
+        const offset = std.mem.indexOf(u8, client.sent_body, header) orelse return error.TestUnexpectedResult;
+        const payload = client.sent_body[offset + header.len ..];
+        try testing.expect(std.mem.startsWith(u8, payload, bytes[0..len]));
+        try testing.expect(std.mem.startsWith(u8, payload[len..], "\r\n--"));
+    }
+}
+
+test "transcription rejects malformed base64 before sending an HTTP request" {
+    const Result = sdk.transcription_model.TranscriptionModelV3.GenerateResult;
+    var client: BorrowedClient = .{ .body = "{\"text\":\"ok\"}" };
+    var model = openai.OpenAITranscriptionModel.init(testing.allocator, "whisper-1", client.config());
+    for ([_][]const u8{ "A", "!!!!", "A===" }) |invalid| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var result: ?Result = null;
+        model.asTranscriptionModel().doGenerate(.{
+            .audio = .{ .base64 = invalid },
+            .media_type = "audio/mpeg",
+        }, arena.allocator(), capture(Result), &result);
+        try testing.expect(result.? == .failure);
+        try testing.expectEqual(0, client.calls);
+    }
+}
