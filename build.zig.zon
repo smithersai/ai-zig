@@ -10,5 +10,10 @@
         "examples",
         "README.md",
     },
-    .dependencies = .{},
+    .dependencies = .{
+        .jsonschema = .{
+            .url = "https://github.com/h0rv/jsonschema.zig/archive/d7fa765858901cdc1770afa496bc71207d15acb8.tar.gz",
+            .hash = "jsonschema-0.3.0-hZhxTlloDgARO1Q0xArT8uqCw6jvcYqkli9n4UBpCl1i",
+        },
+    },
 }

@@ -22,6 +22,11 @@ pub fn build(b: *std.Build) void {
     });
     provider_utils_mod.addImport("provider", provider_mod);
 
+    const jsonschema_mod = b.dependency("jsonschema", .{
+        .target = target,
+        .optimize = optimize,
+    }).module("jsonschema");
+
     // AI package (high-level API)
     const ai_mod = b.addModule("ai", .{
         .root_source_file = b.path("packages/ai/src/index.zig"),
@@ -29,6 +34,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     ai_mod.addImport("provider", provider_mod);
+    ai_mod.addImport("jsonschema", jsonschema_mod);
     ai_mod.addImport("provider-utils", provider_utils_mod);
 
     // OpenAI provider
@@ -314,7 +320,7 @@ pub fn build(b: *std.Build) void {
     const test_configs = [_]TestConfig{
         .{ .path = "packages/provider/src/index.zig", .imports = &.{} },
         .{ .path = "packages/provider-utils/src/index.zig", .imports = &.{.{ .name = "provider", .mod = provider_mod }} },
-        .{ .path = "packages/ai/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
+        .{ .path = "packages/ai/src/index.zig", .imports = &.{ .{ .name = "jsonschema", .mod = jsonschema_mod }, .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
         .{ .path = "packages/openai/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
         .{ .path = "packages/anthropic/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
         .{ .path = "packages/amazon-bedrock/src/index.zig", .imports = &.{ .{ .name = "provider", .mod = provider_mod }, .{ .name = "provider-utils", .mod = provider_utils_mod } } },
@@ -409,6 +415,21 @@ pub fn build(b: *std.Build) void {
     live_tests.root_module.addImport("xai", xai_mod);
     // TODO: Add anthropic, google, google-vertex once their vtable serialization bugs are fixed
     test_live_step.dependOn(&b.addRunArtifact(live_tests).step);
+
+    const quick_start = b.addExecutable(.{
+        .name = "quick-start",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/quick-start.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    quick_start.root_module.addImport("ai", ai_mod);
+    quick_start.root_module.addImport("openai", openai_mod);
+    quick_start.root_module.addImport("provider-utils", provider_utils_mod);
+    const run_quick_start = b.addRunArtifact(quick_start);
+    b.step("quick-start", "Run the offline text generation example").dependOn(&run_quick_start.step);
+    test_step.dependOn(&run_quick_start.step);
 
     // Example executable
     const example = b.addExecutable(.{

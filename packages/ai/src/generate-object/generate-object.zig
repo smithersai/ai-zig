@@ -1,4 +1,5 @@
 const std = @import("std");
+const validation = @import("validation.zig");
 const provider_types = @import("provider");
 const generate_text = @import("../generate-text/generate-text.zig");
 const model_call = @import("../generate-text/model-call.zig");
@@ -142,6 +143,7 @@ pub fn generateObject(
         else => GenerateObjectError.ParseError,
     };
     errdefer parsed.deinit();
+    try validation.checkOutput(allocator, options.schema.json_schema, parsed.value);
     const owned = parsed.arena.allocator();
 
     const metadata: @FieldType(LanguageModelV3.ResponseInfo, "metadata") = if (generated.response) |r| r.metadata else .{};
@@ -164,12 +166,13 @@ pub fn generateObject(
 pub fn objectCallOptions(
     arena: std.mem.Allocator,
     options: anytype,
-) model_call.PromptError!provider_types.LanguageModelV3CallOptions {
+) (model_call.PromptError || error{InvalidSchema})!provider_types.LanguageModelV3CallOptions {
+    try validation.checkSchema(arena, options.schema.json_schema);
     const schema_json = try std.json.Stringify.valueAlloc(arena, options.schema.json_schema, .{});
     const system = try std.mem.concat(arena, u8, &.{
         options.system orelse "",
         if (options.system != null) "\n\n" else "",
-        "You must respond with a valid JSON object matching the following schema:\n",
+        "You must respond with a JSON object or array matching the following schema:\n",
         schema_json,
     });
     const messages = try model_call.initialMessages(arena, system, options.prompt, options.messages);
@@ -220,14 +223,14 @@ fn jsonEnd(text: []const u8, start: usize) ?usize {
     return null;
 }
 
-/// Validate parsed object against schema (basic validation)
+/// Returns false for an invalid schema, a mismatch, or allocation failure.
 pub fn validateAgainstSchema(
     object: std.json.Value,
     schema: std.json.Value,
 ) bool {
-    _ = object;
-    _ = schema;
-    // TODO: Implement JSON Schema validation
+    const allocator = std.heap.page_allocator;
+    validation.checkSchema(allocator, schema) catch return false;
+    validation.checkOutput(allocator, schema, object) catch return false;
     return true;
 }
 

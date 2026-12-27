@@ -1,0 +1,47 @@
+{
+  "$comment": "Schema for the subset accepted by generateObject and streamObject. Reject unknown keywords, including in optional fields.",
+  "$defs": {
+    "kind": { "enum": ["null", "boolean", "integer", "number", "string", "array", "object"] },
+    "count": { "type": "integer", "minimum": 0 },
+    "schemas": { "type": "array", "minItems": 1, "items": { "$ref": "#" } }
+  },
+  "type": ["boolean", "object"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "const": "https://json-schema.org/draft/2020-12/schema" },
+    "$comment": { "type": "string" },
+    "title": { "type": "string" },
+    "description": { "type": "string" },
+    "default": true,
+    "examples": { "type": "array" },
+    "type": {
+      "anyOf": [
+        { "$ref": "#/$defs/kind" },
+        { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/kind" } }
+      ]
+    },
+    "const": true,
+    "enum": { "type": "array", "minItems": 1, "uniqueItems": true },
+    "properties": { "type": "object", "additionalProperties": { "$ref": "#" } },
+    "additionalProperties": { "$ref": "#" },
+    "required": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
+    "minProperties": { "$ref": "#/$defs/count" },
+    "maxProperties": { "$ref": "#/$defs/count" },
+    "items": { "$ref": "#" },
+    "prefixItems": { "$ref": "#/$defs/schemas" },
+    "minItems": { "$ref": "#/$defs/count" },
+    "maxItems": { "$ref": "#/$defs/count" },
+    "uniqueItems": { "type": "boolean" },
+    "minLength": { "$ref": "#/$defs/count" },
+    "maxLength": { "$ref": "#/$defs/count" },
+    "minimum": { "type": "number" },
+    "maximum": { "type": "number" },
+    "exclusiveMinimum": { "type": "number" },
+    "exclusiveMaximum": { "type": "number" },
+    "multipleOf": { "type": "number", "exclusiveMinimum": 0 },
+    "allOf": { "$ref": "#/$defs/schemas" },
+    "anyOf": { "$ref": "#/$defs/schemas" },
+    "oneOf": { "$ref": "#/$defs/schemas" },
+    "not": { "$ref": "#" }
+  }
+}

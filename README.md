@@ -82,36 +82,50 @@ This assumes `exe`, `target` and `optimize` are already defined.
 const sdk = b.dependency("zig_ai_sdk", .{ .target = target, .optimize = optimize });
 exe.root_module.addImport("ai", sdk.module("ai"));
 exe.root_module.addImport("openai", sdk.module("openai"));
+exe.root_module.addImport("provider-utils", sdk.module("provider-utils"));
 ```
 
 ## Quick Start
+
+Run `zig build quick-start` in the checkout. This [example](examples/quick-start.zig) sends a request to an in-memory HTTP client and prints `Hello!` without a provider account. The first build downloads the pinned JSON Schema validator. If the dependency is missing, run `zig build --fetch` with network access.
 
 ```zig
 const std = @import("std");
 const ai = @import("ai");
 const openai = @import("openai");
+const utils = @import("provider-utils");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    // Create provider
-    var provider = openai.createOpenAI(allocator);
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    var mock = utils.MockHttpClient.init(allocator);
+    defer mock.deinit();
+    mock.setResponse(.{
+        .status_code = 200,
+        .body =
+        \\{"id":"demo","object":"chat.completion","model":"gpt-4o","created":1,"choices":[
+        \\  {"index":0,"message":{"role":"assistant","content":"Hello!"},"finish_reason":"stop"}
+        \\],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+        ,
+    });
+    var provider = openai.createOpenAIWithSettings(allocator, .{
+        .api_key = "mock",
+        .http_client = mock.asInterface(),
+    });
     defer provider.deinit();
 
-    // Get model
-    var model = provider.languageModel("gpt-4o");
-
-    // Generate text
-    const result = try ai.generateText(allocator, .{
-        .model = &model,
-        .prompt = "What is the meaning of life?",
-    });
-
+    var chat = provider.languageModel("gpt-4o");
+    var model = chat.asLanguageModel();
+    var result = try ai.generateText(allocator, .{ .model = &model, .prompt = "Say hello" });
+    defer result.deinit(allocator);
     std.debug.print("{s}\n", .{result.text});
 }
 ```
+
+### Structured output
+
+`generateObject` and `streamObject` validate the final JSON object or array. A malformed or unsupported schema returns `error.InvalidSchema` before a model call. A mismatch returns `error.ValidationError` or triggers the stream’s `on_error` callback. Partial updates are provisional. Only a validated result triggers `.finish`.
+
+When upgrading, check your schemas against the [supported Draft 2020-12 subset](packages/ai/src/generate-object/schema-profile.json). It includes nested properties, required fields, array items, length and numeric bounds, enums and composition. Unknown keywords, including `$ref`, `format` and `pattern`, are rejected. Expand references or validate additional constraints in your application. An empty schema `{}` accepts any parsed object or array.
 
 ### OpenAI-compatible adapter
 

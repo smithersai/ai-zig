@@ -1,4 +1,5 @@
 const std = @import("std");
+const validation = @import("validation.zig");
 const provider_types = @import("provider");
 const generate_text = @import("../generate-text/generate-text.zig");
 const generate_object = @import("generate-object.zig");
@@ -269,7 +270,8 @@ pub fn streamObject(
     });
     if (bridge.completed and !bridge.failed) {
         if (result.partial_object) |object| {
-            bridge.emit(.{ .finish = .{ .object = object, .usage = result.usage } });
+            validation.checkOutput(allocator, options.schema.json_schema, object) catch |err| bridge.fail(err);
+            if (!bridge.failed) bridge.emit(.{ .finish = .{ .object = object, .usage = result.usage } });
         } else {
             bridge.fail(error.ParseError);
         }

@@ -891,3 +891,85 @@ test "nonfinite tool schemas are invalid prompts and never reach a provider" {
     }
     try scripted.expectCalls(0);
 }
+
+test "structured generation validates nested values before returning or finishing" {
+    const schema = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"type":"object","required":["names"],"additionalProperties":false,
+        \\ "properties":{"names":{"type":"array","items":{"type":"string","minLength":1}}}}
+    , .{});
+    defer schema.deinit();
+    const valid = textReply("{\"names\":[\"Ada\"]}");
+    const wrong = textReply("{\"names\":[42]}");
+    var scripted = ScriptedModel{ .replies = &.{ textReply("{}"), wrong, valid, wrong, valid } };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    const options = ai.GenerateObjectOptions{
+        .model = &model,
+        .schema = .{ .json_schema = schema.value },
+        .prompt = "List names",
+    };
+    try testing.expect(!ai.generate_object.validateAgainstSchema(.{ .object = .empty }, schema.value));
+    try testing.expectError(error.ValidationError, ai.generateObject(testing.allocator, options));
+    try testing.expectError(error.ValidationError, ai.generateObject(testing.allocator, options));
+    var result = try ai.generateObject(testing.allocator, options);
+    defer result.deinit();
+    try testing.expect(ai.generate_object.validateAgainstSchema(result.object, schema.value));
+
+    var log: StreamLog = .{};
+    defer log.deinit();
+    const stream_options = ai.StreamObjectOptions{
+        .model = &model,
+        .schema = options.schema,
+        .prompt = options.prompt,
+        .callbacks = .{ .on_part = StreamLog.onObjectPart, .on_error = StreamLog.onError, .on_complete = StreamLog.onComplete, .context = &log },
+    };
+    const failed = try ai.streamObject(testing.allocator, stream_options);
+    defer {
+        failed.deinit();
+        testing.allocator.destroy(failed);
+    }
+    try testing.expectEqual(error.ValidationError, log.failure.?);
+    try testing.expectEqualStrings("{\"names\":[42]}<object><complete>", log.text.items);
+    try testing.expect(failed.getObject() == null and !failed.is_complete);
+
+    log.text.clearRetainingCapacity();
+    log.failure = null;
+    const success = try ai.streamObject(testing.allocator, stream_options);
+    defer {
+        success.deinit();
+        testing.allocator.destroy(success);
+    }
+    try testing.expectEqual(null, log.failure);
+    try testing.expectEqualStrings("{\"names\":[\"Ada\"]}<object><finish 5><complete>", log.text.items);
+    try testing.expect(success.getObject() != null and success.is_complete);
+    try scripted.expectCalls(5);
+}
+
+test "structured generation rejects invalid and unsupported schemas before dispatch" {
+    var scripted = ScriptedModel{ .replies = &.{} };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var log: StreamLog = .{};
+    defer log.deinit();
+    for ([_][]const u8{
+        "[]",
+        "{\"type\":\"unknown\"}",
+        "{\"required\":true}",
+        "{\"properties\":{\"optional\":{\"unknown\":1}}}",
+    }) |text| {
+        const schema = try std.json.parseFromSlice(std.json.Value, testing.allocator, text, .{});
+        defer schema.deinit();
+        try testing.expectError(error.InvalidSchema, ai.generateObject(testing.allocator, .{
+            .model = &model,
+            .prompt = "Go",
+            .schema = .{ .json_schema = schema.value },
+        }));
+        try testing.expectError(error.InvalidSchema, ai.streamObject(testing.allocator, .{
+            .model = &model,
+            .prompt = "Go",
+            .schema = .{ .json_schema = schema.value },
+            .callbacks = .{ .on_part = StreamLog.onObjectPart, .on_error = StreamLog.onError, .on_complete = StreamLog.onComplete, .context = &log },
+        }));
+    }
+    try scripted.expectCalls(0);
+    try testing.expectEqual(null, log.failure);
+    try testing.expectEqualStrings("", log.text.items);
+}
