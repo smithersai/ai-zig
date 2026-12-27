@@ -43,3 +43,11 @@ test "mapDeepSeekFinishReason insufficient_system_resource" {
     const result = mapDeepSeekFinishReason("insufficient_system_resource");
     try std.testing.expectEqual(lm.LanguageModelV3FinishReason.@"error", result);
 }
+
+test "DeepSeek distinguishes filtered output from unknown finish reasons" {
+    const Reason = lm.LanguageModelV3FinishReason;
+    try std.testing.expectEqual(Reason.content_filter, mapDeepSeekFinishReason("content_filter"));
+    for ([_]?[]const u8{ null, "", "future_reason", "stop_extra" }) |reason| {
+        try std.testing.expectEqual(Reason.unknown, mapDeepSeekFinishReason(reason));
+    }
+}

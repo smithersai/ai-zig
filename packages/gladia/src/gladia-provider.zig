@@ -478,6 +478,34 @@ test "GladiaTranscriptionModel buildRequestBody with webhook_url" {
     try std.testing.expectEqualStrings("https://example.com/webhook", body.object.get("webhook_url").?.string);
 }
 
+test "Gladia processing toggles distinguish omitted and explicit false" {
+    const allocator = std.testing.allocator;
+    const model = GladiaTranscriptionModel.init(allocator, "enhanced", "https://api.gladia.io", .{});
+    const url = "https://example.com/audio.mp3";
+    var omitted = try model.buildRequestBody(url, .{});
+    defer omitted.object.deinit(allocator);
+    var disabled = try model.buildRequestBody(url, .{
+        .toggle_diarization = false,
+        .toggle_direct_translate = false,
+        .toggle_text_emotion_recognition = false,
+        .toggle_summarization = false,
+        .toggle_chapterization = false,
+        .toggle_noise_reduction = false,
+    });
+    defer disabled.object.deinit(allocator);
+    for ([_][]const u8{
+        "toggle_diarization",
+        "toggle_direct_translate",
+        "toggle_text_emotion_recognition",
+        "toggle_summarization",
+        "toggle_chapterization",
+        "toggle_noise_reduction",
+    }) |key| {
+        try std.testing.expect(omitted.object.get(key) == null);
+        try std.testing.expectEqual(false, disabled.object.get(key).?.bool);
+    }
+}
+
 test "GladiaTranscriptionModel model with custom base_url" {
     const allocator = std.testing.allocator;
     var prov = createGladiaWithSettings(allocator, .{

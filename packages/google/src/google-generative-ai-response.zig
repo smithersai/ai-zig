@@ -292,6 +292,8 @@ test "GoogleBatchEmbedContentsResponse parsing" {
 
     try std.testing.expect(parsed.value.embeddings != null);
     try std.testing.expectEqual(@as(usize, 2), parsed.value.embeddings.?.len);
+    try std.testing.expectEqualSlices(f32, &.{ 0.1, 0.2 }, parsed.value.embeddings.?[0].values.?);
+    try std.testing.expectEqualSlices(f32, &.{ 0.3, 0.4 }, parsed.value.embeddings.?[1].values.?);
 }
 
 test "GooglePredictResponse parsing" {
