@@ -479,3 +479,30 @@ test "requests use the configured API key and headers" {
         \\{"id":"r1","object":"chat.completion","created":1,"model":"served","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
     , "Authorization", "Bearer configured-key");
 }
+
+test "requests use the configured endpoint and custom header" {
+    const allocator = std.testing.allocator;
+    var mock = provider_utils.MockHttpClient.init(allocator);
+    defer mock.deinit();
+    mock.setResponse(.{ .body =
+        \\{"choices":[{"message":{"content":"Hi"}}]}
+    });
+
+    var headers = std.StringHashMap([]const u8).init(allocator);
+    defer headers.deinit();
+    try headers.put("X-Team", "docs");
+
+    var provider = createDeepInfraWithSettings(allocator, .{
+        .base_url = "https://fixture.invalid/v1",
+        .api_key = "fixture-key",
+        .headers = headers,
+        .http_client = mock.asInterface(),
+    });
+    defer provider.deinit();
+
+    try provider_utils.provider_testing.generate(provider.asProvider(), "fixture");
+    const request = mock.lastRequest() orelse return error.NoRequest;
+    try std.testing.expectEqualStrings("https://fixture.invalid/v1/chat/completions", request.url);
+    try std.testing.expectEqualStrings("docs", request.header("X-Team") orelse return error.NoTeam);
+    try std.testing.expectEqualStrings("Bearer fixture-key", request.header("Authorization") orelse return error.NoAuthorization);
+}

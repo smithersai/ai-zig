@@ -384,13 +384,11 @@ test "FalProvider asProvider returns valid vtable" {
     defer provider.deinit();
 
     const p = provider.asProvider();
-    // Language model should return failure since Fal doesn't support language models
-    const lang_result = p.languageModel("some-model");
-    try std.testing.expect(lang_result == .failure);
-
-    // Embedding model should return failure
-    const embed_result = p.embeddingModel("some-model");
-    try std.testing.expect(embed_result == .failure);
+    inline for (.{ "languageModel", "embeddingModel", "imageModel", "speechModel", "transcriptionModel" }) |method| {
+        const result = @field(provider_v3.ProviderV3, method)(p, "unknown-model");
+        try std.testing.expect(result == .failure);
+        try std.testing.expect(result.failure == error.NoSuchModel);
+    }
 }
 
 // Multiple models from same provider
