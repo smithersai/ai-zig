@@ -12,8 +12,8 @@ Thank you for your interest in contributing to the Zig AI SDK!
 
 2. **Clone the repository**:
    ```bash
-   git clone https://github.com/your-org/zig-ai-sdk.git
-   cd zig-ai-sdk
+   git clone https://github.com/smithersai/ai-zig.git
+   cd ai-zig
    ```
 
 3. **Build the project**:

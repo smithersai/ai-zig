@@ -59,15 +59,29 @@ A comprehensive AI SDK for Zig, ported from the Vercel AI SDK. This SDK provides
 
 ## Installation
 
-Add to your `build.zig.zon`:
+Use Zig 0.17.1. To build and test the SDK from source, run
+
+```sh
+git clone https://github.com/smithersai/ai-zig.git
+cd ai-zig
+zig build
+zig build test
+```
+
+To use this checkout from a sibling Zig project, add a local dependency
+inside the project's `build.zig.zon` dependencies table.
 
 ```zig
-.dependencies = .{
-    .@"zig-ai-sdk" = .{
-        .url = "https://github.com/your-org/zig-ai-sdk/archive/v0.1.0.tar.gz",
-        .hash = "...",
-    },
-},
+.zig_ai_sdk = .{ .path = "../ai-zig" },
+```
+
+In `build.zig`, expose the modules used in the quick start to your executable.
+This assumes `exe`, `target` and `optimize` are already defined.
+
+```zig
+const sdk = b.dependency("zig_ai_sdk", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("ai", sdk.module("ai"));
+exe.root_module.addImport("openai", sdk.module("openai"));
 ```
 
 ## Quick Start
