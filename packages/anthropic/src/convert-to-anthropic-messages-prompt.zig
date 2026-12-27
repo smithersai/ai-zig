@@ -34,19 +34,17 @@ pub fn convertToAnthropicMessagesPrompt(
 ) !ConvertResult {
     var messages = std.ArrayList(api.AnthropicMessagesRequest.RequestMessage).empty;
     var warnings = std.ArrayList(shared.SharedV3Warning).empty;
-    var system_content: ?[]api.AnthropicMessagesRequest.SystemContent = null;
+    var system_content = std.ArrayList(api.AnthropicMessagesRequest.SystemContent).empty;
+    defer system_content.deinit(allocator);
     var betas = std.StringHashMap(void).init(allocator);
 
     for (options.prompt) |msg| {
         switch (msg.role) {
             .system => {
-                // System messages become separate system content
-                var sys = try allocator.alloc(api.AnthropicMessagesRequest.SystemContent, 1);
-                sys[0] = .{
+                try system_content.append(allocator, .{
                     .type = "text",
                     .text = msg.content.system,
-                };
-                system_content = sys;
+                });
             },
             .user => {
                 // Convert user message
@@ -186,10 +184,10 @@ pub fn convertToAnthropicMessagesPrompt(
     }
 
     return .{
-        .system = system_content,
         .messages = try messages.toOwnedSlice(allocator),
         .warnings = try warnings.toOwnedSlice(allocator),
         .betas = betas,
+        .system = if (system_content.items.len == 0) null else try system_content.toOwnedSlice(allocator),
     };
 }
 
@@ -225,4 +223,32 @@ test "convertToAnthropicMessagesPrompt system message" {
     try std.testing.expectEqual(@as(usize, 1), result.system.?.len);
     try std.testing.expectEqualStrings("You are helpful.", result.system.?[0].text);
     try std.testing.expectEqual(@as(usize, 0), result.messages.len);
+}
+
+test "convertToAnthropicMessagesPrompt preserves multiple system messages and user order" {
+    const allocator = std.testing.allocator;
+    const messages = [_]lm.LanguageModelV3Message{
+        .{ .role = .system, .content = .{ .system = "First instruction." } },
+        .{ .role = .user, .content = .{ .user = &.{.{ .text = .{ .text = "Question one." } }} } },
+        .{ .role = .system, .content = .{ .system = "Second instruction." } },
+        .{ .role = .user, .content = .{ .user = &.{.{ .text = .{ .text = "Question two." } }} } },
+    };
+
+    var result = try convertToAnthropicMessagesPrompt(allocator, .{ .prompt = &messages });
+    defer freeConvertResult(allocator, &result);
+
+    try std.testing.expect(result.system != null);
+    try std.testing.expectEqual(@as(usize, 2), result.system.?.len);
+    try std.testing.expectEqualStrings("First instruction.", result.system.?[0].text);
+    try std.testing.expectEqualStrings("Second instruction.", result.system.?[1].text);
+    try std.testing.expectEqual(@as(usize, 2), result.messages.len);
+    try std.testing.expectEqualStrings("Question one.", result.messages[0].content[0].text.text);
+    try std.testing.expectEqualStrings("Question two.", result.messages[1].content[0].text.text);
+}
+
+test "convertToAnthropicMessagesPrompt omits absent system content" {
+    const allocator = std.testing.allocator;
+    var result = try convertToAnthropicMessagesPrompt(allocator, .{ .prompt = &.{} });
+    defer freeConvertResult(allocator, &result);
+    try std.testing.expect(result.system == null);
 }
