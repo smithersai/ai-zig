@@ -158,6 +158,8 @@ Pass an HTTP client in `OpenAICompatibleConfig.http_client` to send chat and emb
 
 ## Streaming Example
 
+Run `zig build streaming` for the [offline streaming example](examples/streaming.zig). It splits one server-sent event across HTTP chunks and checks the completed text after the two callbacks.
+
 ```zig
 const callbacks = ai.StreamCallbacks{
     .on_part = struct {
@@ -194,6 +196,8 @@ defer {
 ```
 
 ## Tool Calling Example
+
+Run `zig build tool-calling` for the [offline tool example](examples/tool_calling.zig). It checks that a local weather lookup runs once and that the next request carries the tool result and call ID.
 
 ```zig
 const tool = ai.ToolDefinition{
@@ -242,6 +246,9 @@ zig build
 
 # Run tests
 zig build test
+
+# Run the offline streaming and tool checks with leak detection
+zig build test-examples
 
 # Run example
 zig build run-example

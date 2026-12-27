@@ -416,20 +416,33 @@ pub fn build(b: *std.Build) void {
     // TODO: Add anthropic, google, google-vertex once their vtable serialization bugs are fixed
     test_live_step.dependOn(&b.addRunArtifact(live_tests).step);
 
-    const quick_start = b.addExecutable(.{
-        .name = "quick-start",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/quick-start.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    quick_start.root_module.addImport("ai", ai_mod);
-    quick_start.root_module.addImport("openai", openai_mod);
-    quick_start.root_module.addImport("provider-utils", provider_utils_mod);
-    const run_quick_start = b.addRunArtifact(quick_start);
-    b.step("quick-start", "Run the offline text generation example").dependOn(&run_quick_start.step);
-    test_step.dependOn(&run_quick_start.step);
+    const example_tests = b.step("test-examples", "Check offline examples with the testing allocator");
+    test_step.dependOn(example_tests);
+    inline for (.{
+        .{ "quick-start", "quick-start.zig", "text generation" },
+        .{ "streaming", "streaming.zig", "streaming" },
+        .{ "tool-calling", "tool_calling.zig", "tool calling" },
+    }) |example_config| {
+        const exe = b.addExecutable(.{
+            .name = example_config[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/" ++ example_config[1]),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        exe.root_module.addImport("ai", ai_mod);
+        exe.root_module.addImport("openai", openai_mod);
+        exe.root_module.addImport("provider-utils", provider_utils_mod);
+        const run = b.addRunArtifact(exe);
+        b.step(example_config[0], "Run the offline " ++ example_config[2] ++ " example").dependOn(&run.step);
+        if (comptime std.mem.eql(u8, example_config[0], "quick-start")) {
+            test_step.dependOn(&run.step);
+        } else {
+            const check = b.addTest(.{ .root_module = exe.root_module });
+            example_tests.dependOn(&b.addRunArtifact(check).step);
+        }
+    }
 
     // Example executable
     const example = b.addExecutable(.{
