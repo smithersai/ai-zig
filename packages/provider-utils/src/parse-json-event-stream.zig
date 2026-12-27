@@ -831,3 +831,17 @@ test "JsonEventStreamParser converts events to the requested type" {
     try std.testing.expectEqual(7, seen.ids);
     try std.testing.expectEqual(1, seen.failures);
 }
+
+test "EventSourceParser preserves multiline Unicode events for every fixed chunk size" {
+    const stream = "\xEF\xBB\xBFevent: name\r\ndata: café\r\ndata: 🌱\r\n\r\n: keep-alive\r\ndata: ok\r\n\r\n";
+    for (1..stream.len + 1) |width| {
+        var chunks: [stream.len][]const u8 = undefined;
+        var count: usize = 0;
+        var offset: usize = 0;
+        while (offset < stream.len) : (offset += width) {
+            chunks[count] = stream[offset..@min(stream.len, offset + width)];
+            count += 1;
+        }
+        try RecordedEvents.expect("<name|café\n🌱><|ok>", chunks[0..count]);
+    }
+}

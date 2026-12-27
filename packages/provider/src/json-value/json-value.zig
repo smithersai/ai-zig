@@ -26,7 +26,7 @@ pub const JsonValue = union(enum) {
             .null => .null,
             .bool => |b| .{ .bool = b },
             .integer => |i| .{ .integer = i },
-            .float => |f| .{ .float = f },
+            .float => |f| if (std.math.isFinite(f)) .{ .float = f } else error.Overflow,
             .string => |s| .{ .string = try allocator.dupe(u8, s) },
             .array => |arr| blk: {
                 const result = try allocator.alloc(JsonValue, arr.items.len);
@@ -73,6 +73,7 @@ pub const JsonValue = union(enum) {
                     break :blk .{ .integer = i };
                 } else |_| {
                     if (std.fmt.parseFloat(f64, s)) |f| {
+                        if (!std.math.isFinite(f)) return error.Overflow;
                         break :blk .{ .float = f };
                     } else |_| {
                         break :blk .{ .string = try allocator.dupe(u8, s) };
@@ -435,4 +436,18 @@ test "JsonValue round-trips inside a std.json struct" {
     const written = try std.json.Stringify.valueAlloc(std.testing.allocator, parsed.value, .{});
     defer std.testing.allocator.free(written);
     try std.testing.expectEqualStrings(text, written);
+}
+
+test "JsonValue rejects numeric overflow without losing nearby finite values or quoted text" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "1e10000", "-1e10000", "[1,{\"value\":1e309}]" }) |input| {
+        try std.testing.expectError(error.Overflow, JsonValue.parse(allocator, input));
+    }
+
+    var finite = try JsonValue.parse(allocator, "1e308");
+    defer finite.deinit(allocator);
+    try std.testing.expectEqual(@as(f64, 1e308), finite.float);
+    var quoted = try JsonValue.parse(allocator, "\"1e10000\"");
+    defer quoted.deinit(allocator);
+    try std.testing.expectEqualStrings("1e10000", quoted.string);
 }
