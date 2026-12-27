@@ -127,6 +127,31 @@ pub fn main(init: std.process.Init) !void {
 
 When upgrading, check your schemas against the [supported Draft 2020-12 subset](packages/ai/src/generate-object/schema-profile.json). It includes nested properties, required fields, array items, length and numeric bounds, enums and composition. Unknown keywords, including `$ref`, `format` and `pattern`, are rejected. Expand references or validate additional constraints in your application. An empty schema `{}` accepts any parsed object or array.
 
+### Request middleware
+
+Run the chain explicitly before calling a model. Pass the resulting `request.settings` to `generateText` or `streamText`. Both callbacks keep their previous behavior when the corresponding context field is absent.
+
+```zig
+var chain = ai.MiddlewareChain.init(allocator);
+defer chain.deinit();
+try chain.useRequest(ai.middleware.RateLimitMiddleware.process);
+try chain.useRequest(ai.middleware.DefaultSettingsMiddleware.process);
+
+var limiter = ai.middleware.RateLimitMiddleware{ .requests_per_minute = 30 };
+var context = ai.MiddlewareContext.init(allocator);
+defer context.deinit();
+context.rate_limiter = &limiter;
+context.default_settings = .{ .defaults = .{ .temperature = 0.5, .max_output_tokens = 128 } };
+
+var request = ai.MiddlewareRequest{ .settings = .{ .temperature = 0 } };
+try chain.processRequest(&request, &context);
+// The request keeps temperature 0 and receives max_output_tokens 128.
+```
+
+Defaults fill only null settings. A supplied empty stop list stays empty. Keep any borrowed stop sequences alive until the model call finishes.
+
+Each limiter counts requests in fixed 60-second windows starting with the first accepted request. A quota of zero denies every request. An excess request returns `error.RateLimitExceeded` and stops the chain without extending the window. Keep the limiter alive across requests and reuse its pointer in each context that shares the quota. Serialize access to a shared limiter.
+
 ### OpenAI-compatible adapter
 
 Pass an HTTP client in `OpenAICompatibleConfig.http_client` to send chat and embedding requests. The client must finish its callbacks before returning. The caller owns the returned content, response metadata and embedding vectors through the result allocator. Per-call headers override configured headers regardless of case. Missing clients report `NoHttpClient`. This adapter reports `UnsupportedStreaming` through the error callback until it supports server-sent events.

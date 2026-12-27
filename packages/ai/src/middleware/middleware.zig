@@ -64,6 +64,12 @@ pub const MiddlewareContext = struct {
     /// Whether the request was cancelled
     cancelled: bool = false,
 
+    /// Optional defaults copied into unset request settings. Stop sequences are borrowed.
+    default_settings: ?DefaultSettingsMiddleware = null,
+
+    /// Borrowed state. Share a limiter across sequential requests to share their quota.
+    rate_limiter: ?*RateLimitMiddleware = null,
+
     /// Custom data storage
     data: std.StringHashMap(*anyopaque),
 
@@ -149,15 +155,12 @@ pub const DefaultSettingsMiddleware = struct {
     defaults: CallSettings,
 
     pub fn process(request: *MiddlewareRequest, context: *MiddlewareContext) anyerror!void {
-        _ = context;
-        _ = request;
-
-        // Apply defaults if not set
-        // This is a simplified version - would need proper integration
-        // Note: @fieldParentPtr API changed in Zig 0.15
-        // Old: @fieldParentPtr(Type, "field", ptr)
-        // New: @fieldParentPtr(ptr, @offsetOf(Type, "field"))
-        // This middleware needs restructuring to work with the new API
+        const config = context.default_settings orelse return;
+        inline for (@typeInfo(CallSettings).@"struct".field_names) |name| {
+            if (@field(request.settings, name) == null) {
+                @field(request.settings, name) = @field(config.defaults, name);
+            }
+        }
     }
 };
 
@@ -212,16 +215,28 @@ pub fn createLoggingMiddleware() struct { request: RequestMiddleware, response: 
     };
 }
 
-/// Rate limiting middleware
+/// Fixed one-minute windows. Use one instance per quota and serialize access.
 pub const RateLimitMiddleware = struct {
     requests_per_minute: u32,
+    /// Monotonic milliseconds at the first accepted request of the current window.
     last_request_time: i64 = 0,
     request_count: u32 = 0,
 
-    pub fn process(request: *MiddlewareRequest, context: *MiddlewareContext) anyerror!void {
-        _ = request;
-        _ = context;
-        // TODO: Implement rate limiting logic
+    pub fn process(_: *MiddlewareRequest, context: *MiddlewareContext) anyerror!void {
+        const limiter = context.rate_limiter orelse return;
+        if (context.cancelled) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        try limiter.consume(@intCast(std.Io.Clock.awake.now(io).toMilliseconds()));
+    }
+
+    fn consume(self: *RateLimitMiddleware, now_ms: i64) error{RateLimitExceeded}!void {
+        if (self.requests_per_minute == 0) return error.RateLimitExceeded;
+        if (self.request_count == 0 or now_ms -| self.last_request_time >= std.time.ms_per_min) {
+            self.last_request_time = now_ms;
+            self.request_count = 0;
+        }
+        if (self.request_count >= self.requests_per_minute) return error.RateLimitExceeded;
+        self.request_count += 1;
     }
 };
 
@@ -266,4 +281,73 @@ test "MiddlewareChain add middleware" {
 
     try chain.useRequest(testMiddleware);
     try std.testing.expectEqual(@as(usize, 1), chain.request_middleware.items.len);
+}
+
+test "request middleware fills absent settings and preserves explicit zeroes and empty slices" {
+    var context = MiddlewareContext.init(std.testing.allocator);
+    defer context.deinit();
+    const defaults = CallSettings{
+        .max_output_tokens = 128,
+        .temperature = 0.75,
+        .top_p = 0.8,
+        .top_k = 4,
+        .presence_penalty = -0.2,
+        .frequency_penalty = 0.1,
+        .stop_sequences = &.{"STOP"},
+        .seed = 42,
+    };
+    context.default_settings = .{ .defaults = defaults };
+    var request = MiddlewareRequest{};
+    try DefaultSettingsMiddleware.process(&request, &context);
+    try std.testing.expectEqualDeep(defaults, request.settings);
+
+    request.settings = .{ .temperature = 0, .stop_sequences = &.{}, .seed = 0 };
+    try DefaultSettingsMiddleware.process(&request, &context);
+    try std.testing.expectEqual(0, request.settings.temperature.?);
+    try std.testing.expectEqual(0, request.settings.seed.?);
+    try std.testing.expectEqual(0, request.settings.stop_sequences.?.len);
+    try std.testing.expectEqual(128, request.settings.max_output_tokens.?);
+}
+
+test "request middleware rejects excess calls without moving the window" {
+    var limiter = RateLimitMiddleware{ .requests_per_minute = 2 };
+    try limiter.consume(0);
+    try limiter.consume(59_998);
+    try std.testing.expectError(error.RateLimitExceeded, limiter.consume(59_999));
+    try std.testing.expectEqual(2, limiter.request_count);
+    try std.testing.expectEqual(0, limiter.last_request_time);
+    try limiter.consume(60_000);
+    try std.testing.expectEqual(1, limiter.request_count);
+    try std.testing.expectEqual(60_000, limiter.last_request_time);
+    try limiter.consume(60_000);
+    try std.testing.expectError(error.RateLimitExceeded, limiter.consume(60_000));
+}
+
+test "request middleware preserves unconfigured behavior and stops the chain on rejection" {
+    var context = MiddlewareContext.init(std.testing.allocator);
+    defer context.deinit();
+    var chain = MiddlewareChain.init(std.testing.allocator);
+    defer chain.deinit();
+    try chain.useRequest(RateLimitMiddleware.process);
+    try chain.useRequest(DefaultSettingsMiddleware.process);
+    var request = MiddlewareRequest{};
+    try chain.processRequest(&request, &context);
+    try std.testing.expectEqualDeep(CallSettings{}, request.settings);
+
+    var limiter = RateLimitMiddleware{ .requests_per_minute = 0 };
+    context.rate_limiter = &limiter;
+    context.default_settings = .{ .defaults = .{ .top_k = 5 } };
+    try std.testing.expectError(error.RateLimitExceeded, chain.processRequest(&request, &context));
+    try std.testing.expect(!context.cancelled);
+    try std.testing.expectEqual(null, request.settings.top_k);
+    try std.testing.expectEqual(0, limiter.request_count);
+
+    limiter.requests_per_minute = 1;
+    context.cancelled = true;
+    try chain.processRequest(&request, &context);
+    try std.testing.expectEqual(0, limiter.request_count);
+    context.cancelled = false;
+    try chain.processRequest(&request, &context);
+    try std.testing.expectEqual(1, limiter.request_count);
+    try std.testing.expectEqual(5, request.settings.top_k.?);
 }

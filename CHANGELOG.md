@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The request middleware chain now applies configured defaults and enforces a per-minute quota. Both callbacks remain optional. See the README for context setup and limiter lifetime.
+
 - Structured generation rejects malformed or unsupported schemas before calling a provider. Both generation paths now report a validation error if the final JSON fails the schema. See the README for the supported keywords and upgrade steps.
 
 - Non-streaming OpenAI chat, embeddings, image, speech and transcription calls now preserve response data and diagnostics when the HTTP client releases its buffers. JSON responses can include new fields without breaking these calls.
