@@ -279,22 +279,27 @@ test "BlackForestLabsProvider vtable returns NoSuchModel for unsupported model t
     // Language model not supported
     const lm = prov_v3.languageModel("some-model");
     try std.testing.expect(lm == .failure);
+    try std.testing.expectEqual(@as(anyerror, error.NoSuchModel), lm.failure);
 
     // Embedding model not supported
     const em = prov_v3.embeddingModel("some-model");
     try std.testing.expect(em == .failure);
+    try std.testing.expectEqual(@as(anyerror, error.NoSuchModel), em.failure);
 
     // Image model vtable stub also returns NoSuchModel
     const im = prov_v3.imageModel("some-model");
     try std.testing.expect(im == .failure);
+    try std.testing.expectEqual(@as(anyerror, error.NoSuchModel), im.failure);
 
     // Speech model not supported
     const sm = prov_v3.speechModel("some-model");
     try std.testing.expect(sm == .failure);
+    try std.testing.expectEqual(@as(anyerror, error.NoSuchModel), sm.failure);
 
     // Transcription model not supported
     const tm = prov_v3.transcriptionModel("some-model");
     try std.testing.expect(tm == .failure);
+    try std.testing.expectEqual(@as(anyerror, error.NoSuchModel), tm.failure);
 }
 
 // -- ImageModels constants tests --

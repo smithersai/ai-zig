@@ -833,9 +833,15 @@ test "requests use the configured URL style, API version, key and headers" {
     }
 }
 
-test "every Azure model kind builds deployment URLs" {
+test "Azure model configs preserve deployment URLs and custom headers" {
+    var extra = std.StringHashMap([]const u8).init(std.testing.allocator);
+    defer extra.deinit();
+    try extra.put("X-Team", "docs");
+
     var provider = createAzureWithSettings(std.testing.allocator, .{
         .resource_name = "team",
+        .api_key = "configured-key",
+        .headers = extra,
         .api_version = "2024-10-21",
         .use_deployment_based_urls = true,
     });
@@ -845,6 +851,10 @@ test "every Azure model kind builds deployment URLs" {
         provider.speechModel("d").config,    provider.transcriptionModel("d").config,
     };
     for (configs) |config| {
+        var headers = try config.getHeaders(std.testing.allocator);
+        defer headers.deinit();
+        try std.testing.expectEqualStrings("docs", headers.get("X-Team") orelse return error.NoCustomHeader);
+
         const url = try config.buildUrl(std.testing.allocator, "/path", "d");
         defer std.testing.allocator.free(url);
         try std.testing.expectEqualStrings("https://team.openai.azure.com/openai/deployments/d/path?api-version=2024-10-21", url);
