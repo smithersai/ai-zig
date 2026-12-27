@@ -212,9 +212,9 @@ pub fn convertToGoogleGenerativeAIMessages(
     // Build system instruction
     const system_instruction: ?prompt_types.GoogleGenerativeAIPrompt.SystemInstruction =
         if (system_instruction_parts.items.len > 0 and !options.is_gemma_model)
-        .{ .parts = try system_instruction_parts.toOwnedSlice(allocator) }
-    else
-        null;
+            .{ .parts = try system_instruction_parts.toOwnedSlice(allocator) }
+        else
+            null;
 
     return .{
         .system_instruction = system_instruction,
@@ -272,4 +272,27 @@ test "convertToGoogleGenerativeAIMessages user message" {
     try std.testing.expect(result.system_instruction == null);
     try std.testing.expectEqual(@as(usize, 1), result.contents.len);
     try std.testing.expectEqualStrings("user", result.contents[0].role);
+}
+
+test "system instructions must precede every conversational role" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const first_messages = [_]lm.LanguageModelV3Message{
+        .{ .role = .user, .content = .{ .user = &.{.{ .text = .{ .text = "Hello!" } }} } },
+        .{ .role = .assistant, .content = .{ .assistant = &.{} } },
+        .{ .role = .tool, .content = .{ .tool = &.{} } },
+    };
+    const instruction: lm.LanguageModelV3Message = .{
+        .role = .system,
+        .content = .{ .system = "A late instruction." },
+    };
+    for (first_messages) |first| {
+        for ([_]bool{ false, true }) |gemma| {
+            try std.testing.expectError(
+                error.SystemMessageNotAllowed,
+                convertToGoogleGenerativeAIMessages(arena.allocator(), &.{ first, instruction }, .{ .is_gemma_model = gemma }),
+            );
+        }
+    }
 }
