@@ -242,7 +242,7 @@ test "PerplexityProvider vtable unsupported models return errors" {
     var provider = createPerplexity(allocator);
     defer provider.deinit();
 
-    var as_provider = provider.asProvider();
+    const as_provider = provider.asProvider();
 
     // Test embedding model returns error
     const embedding_result = as_provider.vtable.embeddingModel(as_provider.impl, "test-model");
@@ -264,26 +264,14 @@ test "PerplexityProvider vtable unsupported models return errors" {
         .no_such_model => {},
     }
 
-    // Test speech model returns error
-    const speech_result = as_provider.speechModel("test-model");
-    switch (speech_result) {
-        .success => return error.TestExpectedError,
-        .failure => |err| {
-            try std.testing.expectEqual(error.NoSuchModel, err);
-        },
-        .no_such_model => {},
-        .not_supported => {},
-    }
-
-    // Test transcription model returns error
-    const transcription_result = as_provider.transcriptionModel("test-model");
-    switch (transcription_result) {
-        .success => return error.TestExpectedError,
-        .failure => |err| {
-            try std.testing.expectEqual(error.NoSuchModel, err);
-        },
-        .no_such_model => {},
-        .not_supported => {},
+    // Calling the optional callbacks directly distinguishes an unsupported
+    // model from a missing callback on the ProviderV3 adapter.
+    const speech = as_provider.vtable.speechModel orelse return error.MissingSpeechCallback;
+    const transcription = as_provider.vtable.transcriptionModel orelse return error.MissingTranscriptionCallback;
+    inline for (.{ speech, transcription }) |lookup| {
+        const result = lookup(as_provider.impl, "test-model");
+        try std.testing.expect(result == .failure);
+        try std.testing.expectEqual(error.NoSuchModel, result.failure);
     }
 }
 

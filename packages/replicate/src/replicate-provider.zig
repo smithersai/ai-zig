@@ -257,10 +257,8 @@ test "ReplicateProvider - vtable languageModel returns NoSuchModel error" {
     const pv3 = provider.asProvider();
     const result = pv3.languageModel("test-model");
 
-    switch (result) {
-        .success => try std.testing.expect(false),
-        .failure, .no_such_model => {},
-    }
+    try std.testing.expect(result == .failure);
+    try std.testing.expectEqual(error.NoSuchModel, result.failure);
 }
 
 test "ReplicateProvider - vtable embeddingModel returns NoSuchModel error" {
@@ -271,10 +269,8 @@ test "ReplicateProvider - vtable embeddingModel returns NoSuchModel error" {
     const pv3 = provider.asProvider();
     const result = pv3.embeddingModel("test-model");
 
-    switch (result) {
-        .success => try std.testing.expect(false),
-        .failure, .no_such_model => {},
-    }
+    try std.testing.expect(result == .failure);
+    try std.testing.expectEqual(error.NoSuchModel, result.failure);
 }
 
 test "ReplicateProvider - vtable imageModel returns NoSuchModel error" {
@@ -285,10 +281,8 @@ test "ReplicateProvider - vtable imageModel returns NoSuchModel error" {
     const pv3 = provider.asProvider();
     const result = pv3.imageModel("test-model");
 
-    switch (result) {
-        .success => try std.testing.expect(false),
-        .failure, .no_such_model => {},
-    }
+    try std.testing.expect(result == .failure);
+    try std.testing.expectEqual(error.NoSuchModel, result.failure);
 }
 
 test "ReplicateProvider - vtable speechModel returns NoSuchModel error" {
@@ -299,10 +293,8 @@ test "ReplicateProvider - vtable speechModel returns NoSuchModel error" {
     const pv3 = provider.asProvider();
     const result = pv3.speechModel("test-model");
 
-    switch (result) {
-        .success => try std.testing.expect(false),
-        .failure, .no_such_model, .not_supported => {},
-    }
+    try std.testing.expect(result == .failure);
+    try std.testing.expectEqual(error.NoSuchModel, result.failure);
 }
 
 test "ReplicateProvider - vtable transcriptionModel returns NoSuchModel error" {
@@ -313,10 +305,8 @@ test "ReplicateProvider - vtable transcriptionModel returns NoSuchModel error" {
     const pv3 = provider.asProvider();
     const result = pv3.transcriptionModel("test-model");
 
-    switch (result) {
-        .success => try std.testing.expect(false),
-        .failure, .no_such_model, .not_supported => {},
-    }
+    try std.testing.expect(result == .failure);
+    try std.testing.expectEqual(error.NoSuchModel, result.failure);
 }
 
 test "ReplicateImageModel - initialization" {

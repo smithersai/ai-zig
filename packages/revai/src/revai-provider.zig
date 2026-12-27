@@ -402,29 +402,32 @@ test "RevAITranscriptionModel buildRequestBody with language" {
     try std.testing.expectEqualStrings("en", body.object.get("language").?.string);
 }
 
-test "RevAITranscriptionModel buildRequestBody with processing options" {
+test "RevAITranscriptionModel preserves unset, false and true independently" {
     const allocator = std.testing.allocator;
-    const settings = RevAIProviderSettings{};
-    const model = RevAITranscriptionModel.init(
-        allocator,
-        "machine",
-        "https://api.rev.ai",
-        settings,
-    );
+    const model = RevAITranscriptionModel.init(allocator, "machine", "https://api.rev.ai", .{});
+    const fields = .{ "skip_diarization", "skip_punctuation", "remove_disfluencies", "filter_profanity" };
+    const choices = [_]?bool{ null, false, true };
+    for (0..81) |combination| {
+        var options = TranscriptionOptions{ .speaker_channels_count = 2, .metadata = "job-123" };
+        var digits = combination;
+        inline for (fields) |field| {
+            @field(options, field) = choices[digits % 3];
+            digits /= 3;
+        }
+        var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
+        defer body.object.deinit(allocator);
 
-    const options = TranscriptionOptions{
-        .skip_diarization = false,
-        .skip_punctuation = false,
-        .remove_disfluencies = true,
-        .filter_profanity = true,
-    };
-    var body = try model.buildRequestBody("https://example.com/audio.mp3", options);
-    defer body.object.deinit(allocator);
-
-    try std.testing.expectEqual(false, body.object.get("skip_diarization").?.bool);
-    try std.testing.expectEqual(false, body.object.get("skip_punctuation").?.bool);
-    try std.testing.expectEqual(true, body.object.get("remove_disfluencies").?.bool);
-    try std.testing.expectEqual(true, body.object.get("filter_profanity").?.bool);
+        inline for (fields) |field| {
+            const actual = body.object.get(field);
+            if (@field(options, field)) |expected| {
+                try std.testing.expectEqual(expected, actual.?.bool);
+            } else {
+                try std.testing.expect(actual == null);
+            }
+        }
+        try std.testing.expectEqual(@as(i64, 2), body.object.get("speaker_channels_count").?.integer);
+        try std.testing.expectEqualStrings("job-123", body.object.get("metadata").?.string);
+    }
 }
 
 test "RevAITranscriptionModel buildRequestBody with speaker_channels_count" {
