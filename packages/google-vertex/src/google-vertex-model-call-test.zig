@@ -81,9 +81,10 @@ const TestHttpClient = struct {
         }
         self.headers = headers;
 
-        // The response lives only as long as the request, as with a real client.
+        // A transport can reuse the body as soon as on_response returns.
         const body = allocator.dupe(u8, self.response_body) catch return;
         on_response(ctx, .{ .status_code = self.status_code, .headers = &.{}, .body = body });
+        @memset(body, 0);
     }
 
     fn requestStreaming(

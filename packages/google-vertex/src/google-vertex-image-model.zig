@@ -393,65 +393,8 @@ pub const GoogleVertexImageModel = struct {
             return;
         };
 
-        // Get HTTP client
-        const http_client = self.config.http_client orelse {
-            callback(callback_context, .{ .failure = error.NoHttpClient });
-            return;
-        };
-
-        // Convert headers to slice
-        var header_list = std.ArrayList(provider_utils.HttpHeader).empty;
-        var header_iter = headers.iterator();
-        while (header_iter.next()) |entry| {
-            header_list.append(request_allocator, .{
-                .name = entry.key_ptr.*,
-                .value = entry.value_ptr.*,
-            }) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            };
-        }
-
-        // Create context for callback
-        const ResponseContext = struct {
-            response_body: ?[]const u8 = null,
-            failed: bool = false,
-        };
-        var response_ctx = ResponseContext{};
-
-        // Make HTTP request
-        http_client.request(
-            .{
-                .method = .POST,
-                .url = url,
-                .headers = header_list.items,
-                .body = body_buffer.written(),
-            },
-            request_allocator,
-            struct {
-                fn onResponse(ctx: ?*anyopaque, response: provider_utils.HttpResponse) void {
-                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
-                    rctx.failed = !response.isSuccess();
-                    rctx.response_body = response.body;
-                }
-            }.onResponse,
-            struct {
-                fn onError(ctx: ?*anyopaque, _: provider_utils.HttpError) void {
-                    const rctx: *ResponseContext = @ptrCast(@alignCast(ctx.?));
-                    rctx.failed = true;
-                }
-            }.onError,
-            &response_ctx,
-        );
-
-        // Check for errors
-        if (response_ctx.failed) {
-            callback(callback_context, .{ .failure = error.HttpRequestFailed });
-            return;
-        }
-
-        const response_body = response_ctx.response_body orelse {
-            callback(callback_context, .{ .failure = error.NoResponse });
+        const response_body = self.config.postPrediction(request_allocator, url, headers, body_buffer.written()) catch |err| {
+            callback(callback_context, .{ .failure = err });
             return;
         };
 

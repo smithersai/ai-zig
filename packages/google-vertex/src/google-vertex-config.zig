@@ -44,6 +44,50 @@ pub const GoogleVertexConfig = struct {
         if (call_headers) |extra| try mergeHeaders(&headers, extra);
         return headers;
     }
+
+    /// Return prediction bytes owned by the request arena. A transport may reuse
+    /// its response buffer immediately after the callback returns.
+    pub fn postPrediction(
+        self: *const GoogleVertexConfig,
+        arena: std.mem.Allocator,
+        url: []const u8,
+        headers: std.StringHashMap([]const u8),
+        body: []const u8,
+    ) ![]const u8 {
+        const client = self.http_client orelse return error.NoHttpClient;
+        const list = try arena.alloc(provider_utils.HttpHeader, headers.count());
+        var iter = headers.iterator();
+        for (list) |*header| {
+            const entry = iter.next().?;
+            header.* = .{ .name = entry.key_ptr.*, .value = entry.value_ptr.* };
+        }
+
+        const Capture = struct {
+            allocator: std.mem.Allocator,
+            result: error{ NoResponse, HttpRequestFailed, OutOfMemory }![]const u8 = error.NoResponse,
+
+            fn onResponse(ctx: ?*anyopaque, response: provider_utils.HttpResponse) void {
+                const capture: *@This() = @ptrCast(@alignCast(ctx.?));
+                capture.result = if (response.isSuccess())
+                    capture.allocator.dupe(u8, response.body)
+                else
+                    error.HttpRequestFailed;
+            }
+
+            fn onError(ctx: ?*anyopaque, _: provider_utils.HttpError) void {
+                const capture: *@This() = @ptrCast(@alignCast(ctx.?));
+                capture.result = error.HttpRequestFailed;
+            }
+        };
+        var capture = Capture{ .allocator = arena };
+        client.request(.{
+            .method = .POST,
+            .url = url,
+            .headers = list,
+            .body = body,
+        }, arena, Capture.onResponse, Capture.onError, &capture);
+        return capture.result;
+    }
 };
 
 /// Copy `extra` into `headers`, replacing any header whose name differs only by case
