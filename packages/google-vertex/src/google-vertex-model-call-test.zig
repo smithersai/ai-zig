@@ -459,6 +459,31 @@ test {
     _ = provider_interface_tests;
 }
 
+test "Vertex embedding model rejects predictions missing embedding values" {
+    var client = TestHttpClient.init(
+        \\{"predictions":[
+        \\  {"embeddings":{"values":[0.5,-1.5]}},
+        \\  {}
+        \\]}
+    );
+    defer client.deinit();
+    var provider = vertex.createVertexWithSettings(testing.allocator, .{
+        .base_url = base_url,
+        .http_client = client.asInterface(),
+    });
+    defer provider.deinit();
+    var model = provider.embeddingModel("text-embedding-004");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const result = try embed(model.asEmbeddingModel(), arena.allocator(), .{
+        .values = &.{ "alpha", "beta" },
+    });
+    try testing.expect(result == .failure);
+    try testing.expectEqual(@as(anyerror, error.InvalidResponse), result.failure);
+    try testing.expectEqual(@as(usize, 1), client.request_count);
+}
+
 test "Vertex prediction models reject non-success HTTP responses before parsing" {
     var client = TestHttpClient.init("{}");
     defer client.deinit();

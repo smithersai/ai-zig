@@ -248,35 +248,37 @@ pub const GoogleVertexEmbeddingModel = struct {
         };
         const response = parsed.value;
 
-        // Extract embeddings from response
-        var embed_list = std.ArrayList(embedding.EmbeddingModelV3Embedding).empty;
+        // Predictions are positional. Skipping one would shift subsequent
+        // embeddings onto the wrong inputs.
+        const predictions = response.predictions orelse &.{};
+        if (predictions.len != values.len) {
+            callback(callback_context, .{ .failure = error.InvalidResponse });
+            return;
+        }
+        const vectors = result_allocator.alloc(embedding.EmbeddingModelV3Embedding, values.len) catch |err| {
+            callback(callback_context, .{ .failure = err });
+            return;
+        };
         var total_tokens: u32 = 0;
-
-        if (response.predictions) |predictions| {
-            for (predictions) |pred| {
-                if (pred.embeddings) |emb| {
-                    if (emb.values) |emb_values| {
-                        const values_copy = result_allocator.dupe(f32, emb_values) catch |err| {
-                            callback(callback_context, .{ .failure = err });
-                            return;
-                        };
-                        embed_list.append(result_allocator, values_copy) catch |err| {
-                            callback(callback_context, .{ .failure = err });
-                            return;
-                        };
-
-                        if (emb.statistics) |stats| {
-                            if (stats.token_count) |tc| {
-                                total_tokens += tc;
-                            }
-                        }
-                    }
-                }
+        for (predictions, vectors) |pred, *vector| {
+            const emb = pred.embeddings orelse {
+                callback(callback_context, .{ .failure = error.InvalidResponse });
+                return;
+            };
+            const data = emb.values orelse &.{};
+            if (data.len == 0) {
+                callback(callback_context, .{ .failure = error.InvalidResponse });
+                return;
             }
+            vector.* = result_allocator.dupe(f32, data) catch |err| {
+                callback(callback_context, .{ .failure = err });
+                return;
+            };
+            if (emb.statistics) |stats| total_tokens += stats.token_count orelse 0;
         }
 
         const result = embedding.EmbeddingModelV3.EmbedSuccess{
-            .embeddings = embed_list.toOwnedSlice(result_allocator) catch &[_]embedding.EmbeddingModelV3Embedding{},
+            .embeddings = vectors,
             .usage = .{
                 .tokens = total_tokens,
             },

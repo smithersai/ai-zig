@@ -152,8 +152,12 @@ pub const OpenAIEmbeddingModel = struct {
         const response = parsed.value;
 
         // Extract embeddings and sort by index
-        var embeddings = try result_allocator.alloc(em.EmbeddingModelV3Embedding, response.data.len);
+        if (response.data.len != call_options.values.len) return error.InvalidResponse;
+        const embeddings = try result_allocator.alloc(em.EmbeddingModelV3Embedding, response.data.len);
+        @memset(embeddings, &.{});
         for (response.data) |item| {
+            if (item.index >= embeddings.len or item.embedding.len == 0 or embeddings[item.index].len != 0)
+                return error.InvalidResponse;
             embeddings[item.index] = try result_allocator.dupe(f32, item.embedding);
         }
 

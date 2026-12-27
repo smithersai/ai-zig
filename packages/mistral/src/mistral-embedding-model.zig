@@ -129,6 +129,12 @@ pub const MistralEmbeddingModel = struct {
             return;
         };
 
+        // Each input needs exactly one vector. The slot check below catches
+        // missing indices, but extra records could otherwise overwrite a slot.
+        if (response.data.len != values.len) {
+            callback(callback_context, .{ .failure = error.InvalidResponse });
+            return;
+        }
         const embeddings = result_allocator.alloc(embedding.EmbeddingModelV3Embedding, values.len) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
@@ -157,6 +163,49 @@ pub const MistralEmbeddingModel = struct {
         return embedding.asEmbeddingModel(Self, self);
     }
 };
+
+const EmbedResultLog = struct {
+    result: ?embedding.EmbeddingModelV3.EmbedResult = null,
+
+    fn onResult(ctx: ?*anyopaque, result: embedding.EmbeddingModelV3.EmbedResult) void {
+        const self: *EmbedResultLog = @ptrCast(@alignCast(ctx.?));
+        self.result = result;
+    }
+};
+
+test "embedding response accepts a permutation but rejects an extra duplicate index" {
+    const allocator = std.testing.allocator;
+    var mock = @import("provider-utils").MockHttpClient.init(allocator);
+    defer mock.deinit();
+    mock.setResponse(.{ .body =
+        \\{"data":[{"index":0,"embedding":[1.0]},{"index":0,"embedding":[2.0]},{"index":1,"embedding":[3.0]}],"usage":{"prompt_tokens":2}}
+    });
+
+    var model = MistralEmbeddingModel.init(allocator, "mistral-embed", .{
+        .base_url = "https://fixture.invalid/v1",
+        .http_client = mock.asInterface(),
+    });
+    var results = std.heap.ArenaAllocator.init(allocator);
+    defer results.deinit();
+    var log = EmbedResultLog{};
+    model.doEmbed(.{ .values = &.{ "first", "second" } }, results.allocator(), EmbedResultLog.onResult, &log);
+
+    const result = log.result orelse return error.NoResult;
+    try std.testing.expect(result == .failure);
+    try std.testing.expectEqual(error.InvalidResponse, result.failure);
+
+    mock.setResponse(.{ .body =
+        \\{"data":[{"index":1,"embedding":[3.0]},{"index":0,"embedding":[1.0]}]}
+    });
+    log = .{};
+    model.doEmbed(.{ .values = &.{ "first", "second" } }, results.allocator(), EmbedResultLog.onResult, &log);
+    const reply = switch (log.result orelse return error.NoResult) {
+        .success => |value| value,
+        .failure => |err| return err,
+    };
+    try std.testing.expectEqualSlices(f32, &.{1}, reply.embeddings[0]);
+    try std.testing.expectEqualSlices(f32, &.{3}, reply.embeddings[1]);
+}
 
 test "MistralEmbeddingModel init" {
     const allocator = std.testing.allocator;
