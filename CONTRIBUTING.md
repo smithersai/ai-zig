@@ -171,3 +171,7 @@ test "MyProvider basic" {
 ## Questions?
 
 Feel free to open an issue for questions or discussions.
+
+## Checking the consumer example
+
+Run `./scripts/check-quick-start.sh` on Linux with Bash, awk and Zig 0.17.1. It creates a temporary sibling checkout link, compiles the README snippets in a new project, and checks for `Hello!` from the in-memory client. The initial Zig dependency download requires network access. No provider credentials are needed. CI runs this check after the SDK build and tests.
