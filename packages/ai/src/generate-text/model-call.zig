@@ -78,6 +78,13 @@ pub fn toProviderSeed(seed: ?u64) ?i64 {
     return if (seed) |s| @intCast(s & std.math.maxInt(i64)) else null;
 }
 
+fn promptJson(arena: std.mem.Allocator, value: std.json.Value) PromptError!JsonValue {
+    return JsonValue.fromStdJson(arena, value) catch |err| switch (err) {
+        error.Overflow => error.InvalidPrompt,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
 fn toProviderTools(arena: std.mem.Allocator, tools: []const ToolDefinition) PromptError!?[]const CallOptions.Tool {
     if (tools.len == 0) return null;
     const converted = try arena.alloc(CallOptions.Tool, tools.len);
@@ -85,7 +92,7 @@ fn toProviderTools(arena: std.mem.Allocator, tools: []const ToolDefinition) Prom
         out.* = .{ .function = .{
             .name = tool.name,
             .description = tool.description,
-            .input_schema = try JsonValue.fromStdJson(arena, tool.parameters),
+            .input_schema = try promptJson(arena, tool.parameters),
         } };
     }
     return converted;
@@ -139,7 +146,7 @@ fn toAssistantPart(arena: std.mem.Allocator, part: ContentPart) PromptError!Assi
         .tool_call => |call| .{ .tool_call = .{
             .tool_call_id = call.tool_call_id,
             .tool_name = call.tool_name,
-            .input = try JsonValue.fromStdJson(arena, call.input),
+            .input = try promptJson(arena, call.input),
             .provider_executed = call.provider_executed,
         } },
         .tool_result => .{ .tool_result = try toToolPart(arena, part) },
@@ -154,7 +161,7 @@ fn toToolPart(arena: std.mem.Allocator, part: ContentPart) PromptError!ToolResul
         .tool_name = result.tool_name,
         .output = switch (result.output) {
             .string => |text| .{ .text = .{ .value = text } },
-            else => .{ .json = .{ .value = try JsonValue.fromStdJson(arena, result.output) } },
+            else => .{ .json = .{ .value = try promptJson(arena, result.output) } },
         },
     };
 }
@@ -302,8 +309,9 @@ pub fn executeTools(
     arena: std.mem.Allocator,
     tools: ?[]const ToolDefinition,
     context: ?*anyopaque,
+    request: ?*const @import("../context.zig").RequestContext,
     calls: []const ToolCall,
-) error{ ToolExecutionError, OutOfMemory }!ToolRound {
+) error{ ToolExecutionError, OutOfMemory, Cancelled }!ToolRound {
     var results = std.ArrayList(ToolResult).empty;
     var unresolved = false;
     for (calls) |call| {
@@ -312,6 +320,10 @@ pub fn executeTools(
             unresolved = true;
             continue;
         };
+        // A provider callback or an earlier tool may have cancelled this batch.
+        if (request) |ctx| {
+            if (ctx.isDone()) return error.Cancelled;
+        }
         const output = execute(call.input, context) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.ToolExecutionError,
@@ -321,6 +333,10 @@ pub fn executeTools(
             .tool_name = call.tool_name,
             .output = try copyJson(arena, output),
         });
+    }
+    // Also cover cancellation by the last tool or a reply with no local tools.
+    if (request) |ctx| {
+        if (ctx.isDone()) return error.Cancelled;
     }
     return .{
         .can_continue = results.items.len > 0 and !unresolved,

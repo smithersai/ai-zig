@@ -324,7 +324,11 @@ const StepBridge = struct {
             .response_metadata => |metadata| self.setResponse(metadata) catch |err| self.fail(err),
             // Held back until the tools of this step have run
             .finish => |finish| self.finish = finish,
-            .@"error" => |e| self.emit(.{ .@"error" = .{ .message = e.message orelse "Unknown error" } }),
+            .@"error" => |e| {
+                // A provider may still send finish after an error event.
+                self.failed = true;
+                self.emit(.{ .@"error" = .{ .message = e.message orelse "Unknown error" } });
+            },
             else => {},
         }
     }
@@ -416,7 +420,7 @@ pub fn streamText(
         const owned = result.arena.allocator();
         // Only results emitted by the provider belong in assistant content.
         const provider_results_end = result.tool_results.items.len;
-        const round = model_call.executeTools(owned, options.tools, options.context, result.tool_calls.items[calls_start..]) catch |err| {
+        const round = model_call.executeTools(owned, options.tools, options.context, options.request_context, result.tool_calls.items[calls_start..]) catch |err| {
             bridge.fail(err);
             return result;
         };
@@ -445,6 +449,13 @@ pub fn streamText(
             .response = bridge.response orelse .{ .id = "", .model_id = options.model.getModelId(), .timestamp = 0 },
         });
 
+        if (options.request_context) |ctx| {
+            if (ctx.isDone()) {
+                bridge.fail(error.Cancelled);
+                return result;
+            }
+        }
+
         if (!round.can_continue or result.steps.items.len >= options.max_steps) {
             bridge.emit(.{ .finish = .{
                 .finish_reason = finish_reason,
@@ -453,12 +464,6 @@ pub fn streamText(
             } });
             bridge.complete();
             return result;
-        }
-        if (options.request_context) |ctx| {
-            if (ctx.isDone()) {
-                bridge.fail(error.Cancelled);
-                return result;
-            }
         }
         bridge.emit(.{ .step_finish = .{ .finish_reason = finish_reason, .usage = usage, .step_type = step_type } });
         try model_call.appendToolRound(arena_allocator, &messages, content, round.results);

@@ -317,7 +317,7 @@ pub fn generateText(
         const content = try model_call.copyContent(owned, generated.content);
         const tool_calls = try model_call.selectParts(ToolCall, owned, content, "tool_call");
         const provider_results = try model_call.selectParts(ToolResult, owned, content, "tool_result");
-        const round = try model_call.executeTools(owned, options.tools, options.context, tool_calls);
+        const round = try model_call.executeTools(owned, options.tools, options.context, options.request_context, tool_calls);
         const reasoning = try model_call.joinText(owned, content, .reasoning);
         const metadata: @FieldType(LanguageModelV3.ResponseInfo, "metadata") = if (generated.response) |r| r.metadata else .{};
 
