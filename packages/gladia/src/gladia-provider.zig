@@ -478,6 +478,27 @@ test "GladiaTranscriptionModel buildRequestBody with webhook_url" {
     try std.testing.expectEqualStrings("https://example.com/webhook", body.object.get("webhook_url").?.string);
 }
 
+test "Gladia spelling replacements preserve every key and distinguish an empty map from omission" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const model = GladiaTranscriptionModel.init(allocator, "enhanced", "https://api.gladia.io", .{});
+    const url = "https://example.com/audio.mp3";
+    const omitted = try model.buildRequestBody(url, .{});
+    try std.testing.expect(omitted.object.get("custom_spelling") == null);
+
+    var spellings = std.StringHashMap([]const u8).init(allocator);
+    const empty = try model.buildRequestBody(url, .{ .custom_spelling = spellings });
+    try std.testing.expectEqual(0, empty.object.get("custom_spelling").?.object.count());
+    try spellings.put("cafe", "café");
+    try spellings.put("teh", "the");
+    const body = try model.buildRequestBody(url, .{ .custom_spelling = spellings });
+    const replacements = body.object.get("custom_spelling").?.object;
+    try std.testing.expectEqual(2, replacements.count());
+    try std.testing.expectEqualStrings("café", replacements.get("cafe").?.string);
+    try std.testing.expectEqualStrings("the", replacements.get("teh").?.string);
+}
+
 test "Gladia processing toggles distinguish omitted and explicit false" {
     const allocator = std.testing.allocator;
     const model = GladiaTranscriptionModel.init(allocator, "enhanced", "https://api.gladia.io", .{});

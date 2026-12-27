@@ -44,3 +44,9 @@ test "mapMistralFinishReason null" {
     const result = mapMistralFinishReason(null);
     try std.testing.expectEqual(lm.LanguageModelV3FinishReason.unknown, result);
 }
+
+test "mapMistralFinishReason requires exact known strings" {
+    for ([_][]const u8{ "", "stop ", "STOP", "tool_call", "length\x00", "model_length_extra" }) |reason| {
+        try std.testing.expectEqual(lm.LanguageModelV3FinishReason.unknown, mapMistralFinishReason(reason));
+    }
+}

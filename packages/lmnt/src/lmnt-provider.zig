@@ -320,6 +320,23 @@ test "LmntSpeechModel buildRequestBody with defaults" {
     try std.testing.expect(obj.get("return_durations") == null);
 }
 
+test "LmntSpeechModel preserves sample rate bits and text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var prov = createLmnt(arena.allocator());
+    defer prov.deinit();
+    const model = prov.speechModel("aurora");
+    const text = "Say \"café\"\n";
+    for (0..33) |n| {
+        const bit: u32 = if (n == 32) 0 else @as(u32, 1) << @intCast(n);
+        for ([_]u32{ bit, ~bit }) |rate| {
+            const body = try model.buildRequestBody(text, .{ .sample_rate = rate });
+            try std.testing.expectEqual(@as(i64, rate), body.object.get("sample_rate").?.integer);
+            try std.testing.expectEqualStrings(text, body.object.get("text").?.string);
+        }
+    }
+}
+
 test "LmntSpeechModel buildRequestBody with custom voice" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

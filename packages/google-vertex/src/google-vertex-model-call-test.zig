@@ -460,6 +460,32 @@ test {
     _ = provider_interface_tests;
 }
 
+test "Vertex embeddings require exactly one prediction per input" {
+    const prediction = "{\"embeddings\":{\"values\":[0.5,-1.5]}}";
+    for ([_][]const u8{
+        "{\"predictions\":[" ++ prediction ++ "]}",
+        "{\"predictions\":[" ++ prediction ++ "," ++ prediction ++ "," ++ prediction ++ "]}",
+    }) |response| {
+        var client = TestHttpClient.init(response);
+        defer client.deinit();
+        var provider = vertex.createVertexWithSettings(testing.allocator, .{
+            .base_url = base_url,
+            .http_client = client.asInterface(),
+        });
+        defer provider.deinit();
+        var model = provider.embeddingModel("text-embedding-004");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+
+        const result = try embed(model.asEmbeddingModel(), arena.allocator(), .{
+            .values = &.{ "alpha", "beta" },
+        });
+        try testing.expect(result == .failure);
+        try testing.expectEqual(@as(anyerror, error.InvalidResponse), result.failure);
+        try testing.expectEqual(@as(usize, 1), client.request_count);
+    }
+}
+
 test "Vertex embedding model rejects predictions missing embedding values" {
     var client = TestHttpClient.init(
         \\{"predictions":[

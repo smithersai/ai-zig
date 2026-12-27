@@ -652,7 +652,8 @@ test "GroqChatLanguageModel buildRequestBody with system message" {
     var model = GroqChatLanguageModel.init(allocator, "test-model", .{});
 
     const user_parts = [_]lm.language_model_v3_prompt.UserPart{
-        .{ .text = .{ .text = "Hello" } },
+        .{ .text = .{ .text = "Hello, " } },
+        .{ .text = .{ .text = "世界" } },
     };
 
     const prompt = [_]lm.LanguageModelV3Message{
@@ -685,6 +686,9 @@ test "GroqChatLanguageModel buildRequestBody with system message" {
     try std.testing.expect(messages != null);
     try std.testing.expect(messages.?.array.items.len == 2);
 
-    const system_msg = messages.?.array.items[0].object.get("role");
-    try std.testing.expectEqualStrings("system", system_msg.?.string);
+    const items = messages.?.array.items;
+    try std.testing.expectEqualStrings("system", items[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("You are a helpful assistant", items[0].object.get("content").?.string);
+    try std.testing.expectEqualStrings("user", items[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("Hello, 世界", items[1].object.get("content").?.string);
 }
