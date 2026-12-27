@@ -131,7 +131,7 @@ pub const CohereRerankingModel = struct {
         _ = url;
 
         // For now, return placeholder result
-        const result_count = top_n orelse documents.len;
+        const result_count = @min(top_n orelse documents.len, documents.len);
         const results = result_allocator.alloc(RerankResult, result_count) catch |err| {
             callback(null, err, callback_context);
             return;
@@ -158,4 +158,36 @@ test "CohereRerankingModel init" {
     );
 
     try std.testing.expectEqualStrings("rerank-v3.5", model.getModelId());
+}
+
+test "doRerank returns at most one result per submitted document" {
+    const Capture = struct {
+        results: ?[]CohereRerankingModel.RerankResult = null,
+        err: ?anyerror = null,
+
+        fn callback(results: ?[]CohereRerankingModel.RerankResult, err: ?anyerror, context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.results = results;
+            self.err = err;
+        }
+    };
+    const allocator = std.testing.allocator;
+    var model = CohereRerankingModel.init(allocator, "rerank-v3.5", .{ .base_url = "https://api.cohere.com/v2" });
+    const documents = [_][]const u8{ "first", "second", "third" };
+    const Case = struct { count: usize, limit: ?usize, expected: usize };
+    for ([_]Case{
+        .{ .count = 3, .limit = 5, .expected = 3 },
+        .{ .count = 3, .limit = 2, .expected = 2 },
+        .{ .count = 3, .limit = null, .expected = 3 },
+        .{ .count = 3, .limit = 0, .expected = 0 },
+        .{ .count = 0, .limit = 5, .expected = 0 },
+    }) |case| {
+        var capture = Capture{};
+        model.doRerank("query", documents[0..case.count], case.limit, allocator, Capture.callback, &capture);
+        if (capture.err) |err| return err;
+        const results = capture.results orelse return error.MissingResults;
+        defer allocator.free(results);
+        try std.testing.expectEqual(case.expected, results.len);
+        for (results) |result| try std.testing.expect(result.index < case.count);
+    }
 }
