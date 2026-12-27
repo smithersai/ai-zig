@@ -1,0 +1,6 @@
+compatibleTest "packages/xai/src/index.zig"
+compatibleTest "packages/perplexity/src/index.zig"
+compatibleTest "packages/togetherai/src/index.zig"
+compatibleTest "packages/fireworks/src/index.zig"
+compatibleTest "packages/cerebras/src/index.zig"
+compatibleTest "packages/deepinfra/src/index.zig"

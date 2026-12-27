@@ -1,0 +1,3 @@
+packageTest "packages/mistral/src/index.zig"
+packageTest "packages/cohere/src/index.zig"
+packageTest "packages/openai-compatible/src/index.zig"

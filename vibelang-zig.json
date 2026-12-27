@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "forms": {
+    "packageTest": {
+      "fields": {
+        "root": "str"
+      },
+      "key": "root",
+      "emit": "        .{ .path = $root, .imports = &.{ .{ .name = \"provider\", .mod = provider_mod }, .{ .name = \"provider-utils\", .mod = provider_utils_mod } } },\n"
+    },
+    "compatibleTest": {
+      "fields": {
+        "root": "str"
+      },
+      "key": "root",
+      "emit": "        .{ .path = $root, .imports = &.{ .{ .name = \"provider\", .mod = provider_mod }, .{ .name = \"provider-utils\", .mod = provider_utils_mod }, .{ .name = \"openai-compatible\", .mod = openai_compatible_mod } } },\n"
+    },
+    "integration": {
+      "fields": {
+        "provider": "id"
+      },
+      "key": "provider",
+      "emit": "            .{ .name = \"$provider\", .mod = ${provider}_mod },\n"
+    }
+  },
+  "regions": [
+    {
+      "form": "packageTest",
+      "file": "build.zig",
+      "start": 317,
+      "lines": 5,
+      "source": "vibelang-zig/core.vzig"
+    },
+    {
+      "form": "packageTest",
+      "file": "build.zig",
+      "start": 323,
+      "lines": 3,
+      "source": "vibelang-zig/language.vzig"
+    },
+    {
+      "form": "packageTest",
+      "file": "build.zig",
+      "start": 335,
+      "lines": 11,
+      "source": "vibelang-zig/media.vzig"
+    },
+    {
+      "form": "compatibleTest",
+      "file": "build.zig",
+      "start": 326,
+      "lines": 6,
+      "source": "vibelang-zig/compatible.vzig"
+    },
+    {
+      "form": "compatibleTest",
+      "file": "build.zig",
+      "start": 333,
+      "lines": 2,
+      "source": "vibelang-zig/additional-compatible.vzig"
+    },
+    {
+      "form": "integration",
+      "file": "build.zig",
+      "start": 351,
+      "lines": 17,
+      "source": "vibelang-zig/integration.vzig"
+    }
+  ]
+}

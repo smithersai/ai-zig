@@ -1,0 +1,2 @@
+compatibleTest "packages/huggingface/src/index.zig"
+compatibleTest "packages/groq/src/index.zig"

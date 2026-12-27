@@ -1,0 +1,5 @@
+packageTest "packages/ai/src/index.zig"
+packageTest "packages/openai/src/index.zig"
+packageTest "packages/anthropic/src/index.zig"
+packageTest "packages/amazon-bedrock/src/index.zig"
+packageTest "packages/google/src/index.zig"
