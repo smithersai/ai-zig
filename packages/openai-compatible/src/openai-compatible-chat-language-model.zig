@@ -258,6 +258,25 @@ pub const OpenAICompatibleChatLanguageModel = struct {
             try body.put(allocator, "stop", .{ .array = stops_array });
         }
 
+        switch (call_options.response_format) {
+            .text => {},
+            .json => |json| {
+                var format = std.json.ObjectMap.empty;
+                if (json.schema) |schema| {
+                    var definition = std.json.ObjectMap.empty;
+                    try definition.put(allocator, "name", .{ .string = json.name orelse "response" });
+                    if (json.description) |description| try definition.put(allocator, "description", .{ .string = description });
+                    try definition.put(allocator, "schema", try schema.toStdJson(allocator));
+                    try definition.put(allocator, "strict", .{ .bool = false });
+                    try format.put(allocator, "type", .{ .string = "json_schema" });
+                    try format.put(allocator, "json_schema", .{ .object = definition });
+                } else {
+                    try format.put(allocator, "type", .{ .string = "json_object" });
+                }
+                try body.put(allocator, "response_format", .{ .object = format });
+            },
+        }
+
         if (call_options.tools) |tools| {
             var tools_array = std.json.Array.init(allocator);
             for (tools) |tool| {
@@ -282,6 +301,19 @@ pub const OpenAICompatibleChatLanguageModel = struct {
                 }
             }
             try body.put(allocator, "tools", .{ .array = tools_array });
+            if (call_options.tool_choice) |choice| {
+                switch (choice) {
+                    .auto, .none, .required => try body.put(allocator, "tool_choice", .{ .string = choice.getType() }),
+                    .tool => |tool| {
+                        var function = std.json.ObjectMap.empty;
+                        try function.put(allocator, "name", .{ .string = tool.tool_name });
+                        var selected = std.json.ObjectMap.empty;
+                        try selected.put(allocator, "type", .{ .string = "function" });
+                        try selected.put(allocator, "function", .{ .object = function });
+                        try body.put(allocator, "tool_choice", .{ .object = selected });
+                    },
+                }
+            }
         }
 
         return .{ .object = body };

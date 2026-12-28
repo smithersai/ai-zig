@@ -234,3 +234,37 @@ test "chat result leaks nothing when any of its allocations fails" {
     ;
     try testing.checkAllAllocationFailures(testing.allocator, generateAndFree, .{&http});
 }
+
+test "structured chat requests preserve schema metadata and JSON object mode" {
+    var http: Recorder = .{};
+    defer http.arena.deinit();
+    const schema = try http.json("{\"type\":\"object\",\"required\":[\"answer\"]}");
+    const body = try http.request(.{ .prompt = &.{}, .response_format = .{ .json = .{
+        .schema = schema,
+        .name = "reply",
+        .description = "An answer",
+    } } });
+    try expectJson(
+        \\{"type":"json_schema","json_schema":{"name":"reply","description":"An answer","strict":false,
+        \\"schema":{"type":"object","required":["answer"]}}}
+    , body.object.get("response_format") orelse return error.MissingResponseFormat);
+    const plain = try http.request(.{ .prompt = &.{}, .response_format = .{ .json = .{} } });
+    try expectJson("{\"type\":\"json_object\"}", plain.object.get("response_format").?);
+}
+
+test "structured chat requests forward forced function selection and tool policies" {
+    var http: Recorder = .{};
+    defer http.arena.deinit();
+    const tools = [_]Options.Tool{.{ .function = .{
+        .name = "answer",
+        .input_schema = try http.json("{}"),
+    } }};
+    const body = try http.request(.{ .prompt = &.{}, .tools = &tools, .tool_choice = .{ .tool = .{ .tool_name = "answer" } } });
+    try expectJson(
+        \\{"type":"function","function":{"name":"answer"}}
+    , body.object.get("tool_choice") orelse return error.MissingToolChoice);
+    inline for (.{ .auto, .none, .required }) |choice| {
+        const request = try http.request(.{ .prompt = &.{}, .tools = &tools, .tool_choice = choice });
+        try testing.expectEqualStrings(@tagName(choice), request.object.get("tool_choice").?.string);
+    }
+}
