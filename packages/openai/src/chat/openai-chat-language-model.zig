@@ -113,7 +113,9 @@ pub const OpenAIChatLanguageModel = struct {
             filled += 1;
         }
         for (calls) |tc| {
-            const id = try result_allocator.dupe(u8, tc.id orelse "");
+            const call_id = tc.id orelse return error.InvalidResponse;
+            if (call_id.len == 0) return error.InvalidResponse;
+            const id = try result_allocator.dupe(u8, call_id);
             errdefer result_allocator.free(id);
             const name = try result_allocator.dupe(u8, tc.function.name);
             errdefer result_allocator.free(name);

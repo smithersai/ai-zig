@@ -645,3 +645,26 @@ test "image generation rolls back every partially allocated result" {
     };
     try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});
 }
+
+test "chat rejects a tool call without a usable call id" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "", "\"id\":\"\"," }) |id| {
+        const body = try std.mem.concat(arena.allocator(), u8, &.{
+            \\{"id":"r1","object":"chat.completion","created":1,"model":"served","choices":[{"index":0,
+            \\"message":{"role":"assistant","tool_calls":[{
+            ,
+            id,
+            \\"type":"function","function":{"name":"weather","arguments":"{}"}}]}}]}
+        });
+        var client: BorrowedClient = .{ .body = body };
+        var model = openai.OpenAIChatLanguageModel.init(testing.allocator, "fixture", client.config());
+        var result: ?sdk.LanguageModelV3.GenerateResult = null;
+        model.asLanguageModel().doGenerate(.{ .prompt = &.{} }, arena.allocator(), capture(sdk.LanguageModelV3.GenerateResult), &result);
+        switch (result.?) {
+            .success => return error.ExpectedInvalidResponse,
+            .failure => |err| try testing.expectEqual(error.InvalidResponse, err),
+        }
+        try testing.expectEqual(1, client.calls);
+    }
+}
