@@ -22,9 +22,9 @@ const xai = @import("xai");
 // Helpers
 // ============================================================================
 
-fn getEnv(name: [:0]const u8) ?[]const u8 {
-    const val = provider_types.getenv(name) orelse return null;
-    if (val.len == 0) return null;
+fn requireEnv(name: [:0]const u8) error{SkipZigTest}![]const u8 {
+    const val = provider_types.getenv(name) orelse return error.SkipZigTest;
+    if (val.len == 0) return error.SkipZigTest;
     return val;
 }
 
@@ -71,7 +71,7 @@ const StreamTestCtx = struct {
 // ============================================================================
 
 test "live: OpenAI generateText" {
-    const api_key = getEnv("OPENAI_API_KEY") orelse return;
+    const api_key = try requireEnv("OPENAI_API_KEY");
     const allocator = testing.allocator;
 
     var http_client = provider_utils.createStdHttpClient(allocator);
@@ -98,7 +98,7 @@ test "live: OpenAI generateText" {
 }
 
 test "live: OpenAI streamText" {
-    const api_key = getEnv("OPENAI_API_KEY") orelse return;
+    const api_key = try requireEnv("OPENAI_API_KEY");
     const allocator = testing.allocator;
 
     var http_client = provider_utils.createStdHttpClient(allocator);
@@ -138,7 +138,7 @@ test "live: OpenAI streamText" {
 
 test "live: OpenAI error diagnostic on invalid key" {
     const allocator = testing.allocator;
-    _ = getEnv("OPENAI_API_KEY") orelse return;
+    _ = try requireEnv("OPENAI_API_KEY");
 
     var http_client = provider_utils.createStdHttpClient(allocator);
     defer http_client.deinit();
@@ -170,9 +170,9 @@ test "live: OpenAI error diagnostic on invalid key" {
 // ============================================================================
 
 test "live: Azure generateText" {
-    const api_key = getEnv("AZURE_API_KEY") orelse return;
-    const resource_name = getEnv("AZURE_RESOURCE_NAME") orelse return;
-    const deployment_name = getEnv("AZURE_DEPLOYMENT_NAME") orelse return;
+    const api_key = try requireEnv("AZURE_API_KEY");
+    const resource_name = try requireEnv("AZURE_RESOURCE_NAME");
+    const deployment_name = try requireEnv("AZURE_DEPLOYMENT_NAME");
     const allocator = testing.allocator;
 
     var http_client = provider_utils.createStdHttpClient(allocator);
@@ -200,9 +200,9 @@ test "live: Azure generateText" {
 }
 
 test "live: Azure streamText" {
-    const api_key = getEnv("AZURE_API_KEY") orelse return;
-    const resource_name = getEnv("AZURE_RESOURCE_NAME") orelse return;
-    const deployment_name = getEnv("AZURE_DEPLOYMENT_NAME") orelse return;
+    const api_key = try requireEnv("AZURE_API_KEY");
+    const resource_name = try requireEnv("AZURE_RESOURCE_NAME");
+    const deployment_name = try requireEnv("AZURE_DEPLOYMENT_NAME");
     const allocator = testing.allocator;
 
     var http_client = provider_utils.createStdHttpClient(allocator);
@@ -243,9 +243,9 @@ test "live: Azure streamText" {
 
 test "live: Azure error diagnostic on invalid key" {
     const allocator = testing.allocator;
-    _ = getEnv("AZURE_API_KEY") orelse return;
-    const resource_name = getEnv("AZURE_RESOURCE_NAME") orelse return;
-    const deployment_name = getEnv("AZURE_DEPLOYMENT_NAME") orelse return;
+    _ = try requireEnv("AZURE_API_KEY");
+    const resource_name = try requireEnv("AZURE_RESOURCE_NAME");
+    const deployment_name = try requireEnv("AZURE_DEPLOYMENT_NAME");
 
     var http_client = provider_utils.createStdHttpClient(allocator);
     defer http_client.deinit();
@@ -278,7 +278,7 @@ test "live: Azure error diagnostic on invalid key" {
 // ============================================================================
 
 test "live: xAI generateText" {
-    const api_key = getEnv("XAI_API_KEY") orelse return;
+    const api_key = try requireEnv("XAI_API_KEY");
     const allocator = testing.allocator;
 
     var http_client = provider_utils.createStdHttpClient(allocator);
@@ -305,7 +305,7 @@ test "live: xAI generateText" {
 }
 
 test "live: xAI streamText" {
-    const api_key = getEnv("XAI_API_KEY") orelse return;
+    const api_key = try requireEnv("XAI_API_KEY");
     const allocator = testing.allocator;
 
     var http_client = provider_utils.createStdHttpClient(allocator);
@@ -345,7 +345,7 @@ test "live: xAI streamText" {
 
 test "live: xAI error diagnostic on invalid key" {
     const allocator = testing.allocator;
-    _ = getEnv("XAI_API_KEY") orelse return;
+    _ = try requireEnv("XAI_API_KEY");
 
     var http_client = provider_utils.createStdHttpClient(allocator);
     defer http_client.deinit();

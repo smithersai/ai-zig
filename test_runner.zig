@@ -50,12 +50,13 @@ const Icons = struct {
     const clock = "⏱";
 };
 
+const skipped_exit_code = 77;
+
 const TestResult = struct {
     name: []const u8,
     suite: []const u8,
     test_name: []const u8,
-    passed: bool,
-    todo: bool = false, // New field for TODO tests
+    outcome: enum { passed, skipped, failed } = .failed,
     error_msg: ?[]const u8,
     duration_ns: u64,
     file_path: ?[]const u8 = null,
@@ -205,7 +206,6 @@ fn runTestInProcess(init: std.process.Init, allocator: std.mem.Allocator, test_i
         .name = t.name,
         .suite = suite_name,
         .test_name = test_name,
-        .passed = true,
         .error_msg = null,
         .duration_ns = 0,
     };
@@ -221,8 +221,10 @@ fn runTestInProcess(init: std.process.Init, allocator: std.mem.Allocator, test_i
         std.testing.allocator_instance = .init(std.heap.page_allocator, .{});
         std.testing.io_instance = .init(std.testing.allocator, .{ .environ = init.minimal.environ });
         std.testing.environ = init.minimal.environ;
-        t.func() catch {
-            std.process.exit(1);
+        var skipped = false;
+        t.func() catch |err| switch (err) {
+            error.SkipZigTest => skipped = true,
+            else => std.process.exit(1),
         };
 
         std.testing.io_instance.deinit();
@@ -230,7 +232,7 @@ fn runTestInProcess(init: std.process.Init, allocator: std.mem.Allocator, test_i
             std.process.exit(2); // Exit code 2 for memory leak
         }
 
-        std.process.exit(0); // Success
+        std.process.exit(if (skipped) skipped_exit_code else 0);
     } else {
         // Parent process - wait for child
         var status: c_int = undefined;
@@ -243,23 +245,20 @@ fn runTestInProcess(init: std.process.Init, allocator: std.mem.Allocator, test_i
         if (std.posix.W.IFEXITED(@bitCast(status))) {
             const exit_code = std.posix.W.EXITSTATUS(@bitCast(status));
             if (exit_code == 0) {
-                test_result.passed = true;
+                test_result.outcome = .passed;
+            } else if (exit_code == skipped_exit_code) {
+                test_result.outcome = .skipped;
             } else if (exit_code == 1) {
-                test_result.passed = false;
                 test_result.error_msg = try allocator.dupe(u8, "test failed");
             } else if (exit_code == 2) {
-                test_result.passed = false;
                 test_result.error_msg = try allocator.dupe(u8, "memory leak detected");
             } else {
-                test_result.passed = false;
                 test_result.error_msg = try std.fmt.allocPrint(allocator, "exited with code {d}", .{exit_code});
             }
         } else if (std.posix.W.IFSIGNALED(@bitCast(status))) {
             const signal = std.posix.W.TERMSIG(@bitCast(status));
-            test_result.passed = false;
             test_result.error_msg = try std.fmt.allocPrint(allocator, "crashed with signal {d}", .{signal});
         } else {
-            test_result.passed = false;
             test_result.error_msg = try allocator.dupe(u8, "abnormal termination");
         }
     }
@@ -370,22 +369,22 @@ pub fn main(init: std.process.Init) !void {
 
     var passed_count: u32 = 0;
     var failed_count: u32 = 0;
-    var todo_count: u32 = 0;
+    var skipped_count: u32 = 0;
 
     for (suites.items) |suite| {
         const tests = suite_map.get(suite).?;
 
         var suite_passed: u32 = 0;
         var suite_failed: u32 = 0;
-        var suite_todo: u32 = 0;
+        var suite_skipped: u32 = 0;
         var suite_duration: u64 = 0;
 
         for (tests.items) |t| {
             suite_duration += t.duration_ns;
-            if (t.todo) {
-                suite_todo += 1;
-                todo_count += 1;
-            } else if (t.passed) {
+            if (t.outcome == .skipped) {
+                suite_skipped += 1;
+                skipped_count += 1;
+            } else if (t.outcome == .passed) {
                 suite_passed += 1;
                 passed_count += 1;
             } else {
@@ -405,8 +404,8 @@ pub fn main(init: std.process.Init) !void {
                 suite,
                 Color.reset,
             });
-        } else if (suite_todo > 0 and suite_passed == 0) {
-            try stdout.print(" {s}{s} TODO {s} {s}{s}{s} ", .{
+        } else if (suite_skipped > 0 and suite_passed == 0) {
+            try stdout.print(" {s}{s} SKIP {s} {s}{s}{s} ", .{
                 Color.bg_yellow,
                 Color.black,
                 Color.reset,
@@ -437,17 +436,17 @@ pub fn main(init: std.process.Init) !void {
                     Color.reset,
                 });
             }
-            if (suite_todo > 0) {
-                try stdout.print(" {s}|{s} {s}{d} todo{s}", .{
+            if (suite_skipped > 0) {
+                try stdout.print(" {s}|{s} {s}{d} skipped{s}", .{
                     Color.dim,
                     Color.reset,
                     Color.yellow,
-                    suite_todo,
+                    suite_skipped,
                     Color.reset,
                 });
             }
-        } else if (suite_todo > 0) {
-            try stdout.print("{s}{d} todo{s}", .{ Color.yellow, suite_todo, Color.reset });
+        } else if (suite_skipped > 0) {
+            try stdout.print("{s}{d} skipped{s}", .{ Color.yellow, suite_skipped, Color.reset });
             if (suite_passed > 0) {
                 try stdout.print(" {s}|{s} {s}{d} passed{s}", .{
                     Color.dim,
@@ -469,10 +468,10 @@ pub fn main(init: std.process.Init) !void {
         formatDuration(stdout, suite_duration);
         try stdout.print("\n", .{});
 
-        // Print failed and todo test names under suite with better indentation
+        // Print failed and skipped test names under suite with better indentation
         for (tests.items) |t| {
-            if (t.todo) {
-                try stdout.print("   {s}{s}{s} {s}{s} (TODO){s}\n", .{
+            if (t.outcome == .skipped) {
+                try stdout.print("   {s}{s}{s} {s}{s} (SKIP){s}\n", .{
                     Color.yellow,
                     Icons.clock,
                     Color.reset,
@@ -480,7 +479,7 @@ pub fn main(init: std.process.Init) !void {
                     t.test_name,
                     Color.reset,
                 });
-            } else if (!t.passed) {
+            } else if (t.outcome == .failed) {
                 try stdout.print("   {s}{s}{s} {s}{s}{s}\n", .{
                     Color.red,
                     Icons.cross,
@@ -576,12 +575,12 @@ pub fn main(init: std.process.Init) !void {
                 Color.reset,
             });
         }
-        if (todo_count > 0) {
-            try stdout.print(" {s}|{s} {s}{d} todo{s}", .{
+        if (skipped_count > 0) {
+            try stdout.print(" {s}|{s} {s}{d} skipped{s}", .{
                 Color.dim,
                 Color.reset,
                 Color.yellow,
-                todo_count,
+                skipped_count,
                 Color.reset,
             });
         }
@@ -595,9 +594,9 @@ pub fn main(init: std.process.Init) !void {
             Color.bold,
             Color.reset,
         });
-        if (todo_count > 0) {
-            try stdout.print("{s}1 passed{s} {s}({d}){s}\n", .{
-                Color.green,
+        if (skipped_count > 0 and passed_count == 0) {
+            try stdout.print("{s}1 skipped{s} {s}({d}){s}\n", .{
+                Color.yellow,
                 Color.reset,
                 Color.dim,
                 total_tests,
@@ -617,17 +616,17 @@ pub fn main(init: std.process.Init) !void {
             Color.bold,
             Color.reset,
         });
-        if (todo_count > 0) {
+        if (skipped_count > 0) {
             try stdout.print("{s}{d} passed{s}", .{
                 Color.green,
                 passed_count,
                 Color.reset,
             });
-            try stdout.print(" {s}|{s} {s}{d} todo{s}", .{
+            try stdout.print(" {s}|{s} {s}{d} skipped{s}", .{
                 Color.dim,
                 Color.reset,
                 Color.yellow,
-                todo_count,
+                skipped_count,
                 Color.reset,
             });
             try stdout.print(" {s}({d}){s}\n", .{
