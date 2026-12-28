@@ -12,7 +12,7 @@ pub const BedrockEmbeddingModel = struct {
     config: config_mod.BedrockConfig,
 
     /// Maximum embeddings per call
-    pub const max_embeddings_per_call: usize = 512;
+    pub const max_embeddings_per_call: usize = 96;
 
     /// Supports parallel calls
     pub const supports_parallel_calls: bool = true;
@@ -42,7 +42,7 @@ pub const BedrockEmbeddingModel = struct {
 
     /// Get the maximum embeddings per call
     pub fn getMaxEmbeddingsPerCall(self: *const Self) usize {
-        _ = self;
+        if (std.mem.startsWith(u8, self.model_id, "amazon.titan-embed-text-")) return 1;
         return max_embeddings_per_call;
     }
 
@@ -54,67 +54,49 @@ pub const BedrockEmbeddingModel = struct {
         callback: *const fn (?embedding.EmbeddingModelV3.EmbedResult, ?anyerror, ?*anyopaque) void,
         callback_context: ?*anyopaque,
     ) void {
-        const result = self.embed(values, result_allocator) catch |err| {
+        const result = self.embed(.{ .values = values }, result_allocator) catch |err| {
             callback(null, err, callback_context);
             return;
         };
         callback(.{ .success = result }, null, callback_context);
     }
 
-    fn embed(self: *Self, values: []const []const u8, result_allocator: std.mem.Allocator) !embedding.EmbeddingModelV3.EmbedSuccess {
+    fn embed(self: *Self, options: embedding.EmbeddingModelCallOptions, result_allocator: std.mem.Allocator) !embedding.EmbeddingModelV3.EmbedSuccess {
+        const utils = @import("provider-utils");
+        const values = options.values;
         if (values.len == 0) return error.InvalidInput;
-        if (values.len > max_embeddings_per_call) return error.TooManyEmbeddingValues;
-
+        if (values.len > self.getMaxEmbeddingsPerCall()) return error.TooManyEmbeddingValues;
+        const client = self.config.http_client orelse return error.NoHttpClient;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        // Determine if model is Titan or Cohere
-        const is_titan = std.mem.indexOf(u8, self.model_id, "titan") != null;
-        const is_cohere = std.mem.indexOf(u8, self.model_id, "cohere") != null;
-
-        // Build URL
-        const url = try config_mod.buildInvokeModelUrl(
-            request_allocator,
-            self.config.base_url,
-            self.model_id,
-        );
-
-        // For Cohere, we can batch embeddings
-        if (is_cohere and values.len > 1) {
-            var body = std.json.ObjectMap.empty;
-
-            var texts = std.json.Array.init(request_allocator);
-            for (values) |value| {
-                try texts.append(.{ .string = value });
-            }
-            try body.put(request_allocator, "texts", .{ .array = texts });
-            try body.put(request_allocator, "input_type", .{ .string = "search_document" });
-
-            _ = url;
-            // Make request and parse response...
-        } else if (is_titan) {
-            // Titan processes one at a time
-            var body = std.json.ObjectMap.empty;
-            try body.put(request_allocator, "inputText", .{ .string = values[0] });
-
-            _ = url;
-            // Make request and parse response...
+        const req = arena.allocator();
+        var headers = std.StringHashMap([]const u8).init(req);
+        try headers.put("Content-Type", "application/json");
+        if (self.config.headers_fn) |get| {
+            try utils.mergeHeaders(&headers, try get(&self.config, req));
         }
-
-        // For now, return placeholder results.
-        const embeddings = try result_allocator.alloc(embedding.EmbeddingModelV3Embedding, values.len);
-        errdefer result_allocator.free(embeddings);
-        const dimensions: usize = if (is_titan) 1536 else if (is_cohere) 1024 else 768;
-        for (embeddings, 0..) |*emb, i| {
-            const vector = result_allocator.alloc(f32, dimensions) catch |err| {
-                for (embeddings[0..i]) |previous| result_allocator.free(previous);
-                return err;
+        if (options.headers) |extra| try utils.mergeHeaders(&headers, extra);
+        const url = try config_mod.buildInvokeModelUrl(req, self.config.base_url, self.model_id);
+        const titan = std.mem.startsWith(u8, self.model_id, "amazon.titan-embed-text-");
+        const body = if (titan)
+            try std.json.Stringify.valueAlloc(req, .{ .inputText = values[0] }, .{})
+        else if (std.mem.startsWith(u8, self.model_id, "cohere.embed-") and std.mem.indexOf(u8, self.model_id, "-v3") != null)
+            try std.json.Stringify.valueAlloc(req, .{ .texts = values, .input_type = "search_document" }, .{})
+        else
+            return error.UnsupportedEmbeddingModel;
+        const raw = try utils.postForBody(client, url, headers, body, req, self.config.provider, options.error_diagnostic);
+        if (titan) {
+            const Response = struct { embedding: []const f32, inputTextTokenCount: ?u64 = null };
+            const response = std.json.parseFromSliceLeaky(Response, req, raw, .{ .ignore_unknown_fields = true }) catch |err| {
+                return if (err == error.OutOfMemory) err else error.InvalidResponse;
             };
-            @memset(vector, 0.0);
-            emb.* = vector;
+            return utils.copyEmbeddings(result_allocator, values.len, &.{response.embedding}, response.inputTextTokenCount);
         }
-        return .{ .embeddings = embeddings };
+        const Response = struct { embeddings: []const []const f32 };
+        const response = std.json.parseFromSliceLeaky(Response, req, raw, .{ .ignore_unknown_fields = true }) catch |err| {
+            return if (err == error.OutOfMemory) err else error.InvalidResponse;
+        };
+        return utils.copyEmbeddings(result_allocator, values.len, response.embeddings, null);
     }
 
     /// Convert to EmbeddingModelV3 interface
@@ -141,7 +123,7 @@ pub const BedrockEmbeddingModel = struct {
         ctx: ?*anyopaque,
     ) void {
         const self: *Self = @ptrCast(@alignCast(impl));
-        const result = self.embed(options.values, result_allocator) catch |err| {
+        const result = self.embed(options, result_allocator) catch |err| {
             callback(ctx, .{ .failure = err });
             return;
         };
@@ -158,8 +140,9 @@ pub const BedrockEmbeddingModel = struct {
         return self.getProvider();
     }
 
-    fn getMaxEmbeddingsPerCallVtable(_: *anyopaque, callback: *const fn (?*anyopaque, ?u32) void, ctx: ?*anyopaque) void {
-        callback(ctx, max_embeddings_per_call);
+    fn getMaxEmbeddingsPerCallVtable(impl: *anyopaque, callback: *const fn (?*anyopaque, ?u32) void, ctx: ?*anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(impl));
+        callback(ctx, @intCast(self.getMaxEmbeddingsPerCall()));
     }
 
     fn getSupportsParallelCallsVtable(_: *anyopaque, callback: *const fn (?*anyopaque, bool) void, ctx: ?*anyopaque) void {
@@ -177,7 +160,7 @@ test "BedrockEmbeddingModel init" {
     );
 
     try std.testing.expectEqualStrings("amazon.titan-embed-text-v2:0", model.getModelId());
-    try std.testing.expectEqual(@as(usize, 512), model.getMaxEmbeddingsPerCall());
+    try std.testing.expectEqual(@as(usize, 1), model.getMaxEmbeddingsPerCall());
 }
 
 test "Titan rejects empty and oversized batches before constructing a request" {
@@ -225,6 +208,14 @@ test "Bedrock V3 forwards embedding results and errors" {
     var capture = Capture{};
     api.doEmbed(.{ .values = &.{} }, allocator, Capture.callback, &capture);
     try std.testing.expectEqual(@as(anyerror, error.InvalidInput), capture.result.?.failure);
+    api.doEmbed(.{ .values = &.{ "one", "two" } }, allocator, Capture.callback, &capture);
+    try std.testing.expectEqual(@as(anyerror, error.TooManyEmbeddingValues), capture.result.?.failure);
+    var mock = @import("provider-utils").MockHttpClient.init(allocator);
+    defer mock.deinit();
+    mock.setResponse(.{ .body =
+        \\{"embedding":[0.5]}
+    });
+    model.config.http_client = mock.asInterface();
     api.doEmbed(.{ .values = &.{"hello"} }, allocator, Capture.callback, &capture);
     const vectors = capture.result.?.success.embeddings;
     defer {
@@ -238,7 +229,13 @@ test "embedding batches release partial results on allocation failure" {
     const Batch = struct {
         fn run(allocator: std.mem.Allocator) !void {
             var model = BedrockEmbeddingModel.init(allocator, "cohere.embed-english-v3", .{ .base_url = "https://bedrock-runtime.us-east-1.amazonaws.com" });
-            const result = try model.embed(&.{ "one", "two" }, allocator);
+            var mock = @import("provider-utils").MockHttpClient.init(std.testing.allocator);
+            defer mock.deinit();
+            mock.setResponse(.{ .body =
+                \\{"embeddings":[[0.5],[1.5]]}
+            });
+            model.config.http_client = mock.asInterface();
+            const result = try model.embed(.{ .values = &.{ "one", "two" } }, allocator);
             defer {
                 for (result.embeddings) |vector| allocator.free(vector);
                 allocator.free(result.embeddings);
@@ -247,4 +244,49 @@ test "embedding batches release partial results on allocation failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Batch.run, .{});
+}
+
+test "Bedrock embedding submits the requested text, owns the vector and rejects incomplete responses" {
+    const Capture = struct {
+        fn save(ctx: ?*anyopaque, result: embedding.EmbeddingModelV3.EmbedResult) void {
+            const dest: *?embedding.EmbeddingModelV3.EmbedResult = @ptrCast(@alignCast(ctx.?));
+            dest.* = result;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var mock = @import("provider-utils").MockHttpClient.init(alloc);
+    defer mock.deinit();
+    var model = BedrockEmbeddingModel.init(alloc, "amazon.titan-embed-text-v2:0", .{
+        .base_url = "https://fixture.invalid",
+        .http_client = mock.asInterface(),
+    });
+    const api = model.asEmbeddingModel();
+    const opts: embedding.EmbeddingModelCallOptions = .{ .values = &.{"hello"} };
+    var reply: ?embedding.EmbeddingModelV3.EmbedResult = null;
+    mock.setResponse(.{ .body =
+        \\{"embedding":[0.25,0.75],"inputTextTokenCount":7}
+    });
+    api.doEmbed(opts, alloc, Capture.save, &reply);
+    const value = switch (reply.?) {
+        .success => |result| result,
+        .failure => |err| return err,
+    };
+    defer {
+        for (value.embeddings) |vector| alloc.free(vector);
+        alloc.free(value.embeddings);
+    }
+    try std.testing.expectEqual(1, mock.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, mock.lastRequest().?.body.?, "\"inputText\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mock.lastRequest().?.body.?, "\"hello\"") != null);
+    try std.testing.expectEqualSlices(f32, &.{ 0.25, 0.75 }, value.embeddings[0]);
+    try std.testing.expectEqual(7, value.usage.?.tokens);
+    mock.setResponse(.{ .body = "{}" });
+    api.doEmbed(opts, alloc, Capture.save, &reply);
+    try std.testing.expectEqual(@as(anyerror, error.InvalidResponse), reply.?.failure);
+    mock.setResponse(.{ .status_code = 429 });
+    api.doEmbed(opts, alloc, Capture.save, &reply);
+    try std.testing.expectEqual(@as(anyerror, error.ApiCallError), reply.?.failure);
+    model.config.http_client = null;
+    api.doEmbed(opts, alloc, Capture.save, &reply);
+    try std.testing.expectEqual(@as(anyerror, error.NoHttpClient), reply.?.failure);
 }

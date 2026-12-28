@@ -68,6 +68,7 @@ pub const mergeHeaders = combine_headers.mergeHeaders;
 pub const OwnedModels = @import("owned-models.zig").OwnedModels;
 
 // Streaming requests
+pub const copyEmbeddings = @import("copy-embeddings.zig").copyEmbeddings;
 pub const postForBody = @import("post-for-body.zig").postForBody;
 pub const provider_testing = @import("provider-testing.zig");
 pub const post_event_stream = @import("post-event-stream.zig");
