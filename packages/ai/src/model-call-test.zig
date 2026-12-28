@@ -17,6 +17,7 @@ const ScriptedModel = struct {
     cancel_on_reply: ?*ai.RequestContext = null,
     emit_error: bool = false,
     fail_stream: bool = false,
+    initial_failures: []const u16 = &.{},
     stream_metadata: []const StreamMetadata = &.{},
     /// Inspects what the model was sent, given the index of the call
     check: *const fn (call: usize, options: CallOptions) anyerror!void = noCheck,
@@ -68,6 +69,12 @@ const ScriptedModel = struct {
         callback: *const fn (?*anyopaque, LanguageModelV3.GenerateResult) void,
         ctx: ?*anyopaque,
     ) void {
+        if (self.calls < self.initial_failures.len) {
+            const code = self.initial_failures[self.calls];
+            _ = self.next(options);
+            if (options.error_diagnostic) |diag| diag.populateFromResponse(code, "failed");
+            return callback(ctx, .{ .failure = error.ApiCallError });
+        }
         const reply = self.next(options) orelse return callback(ctx, .{ .failure = error.OutOfReplies });
         // Real providers allocate what they return
         const content = allocator.alloc(Content, reply.len) catch |err| return callback(ctx, .{ .failure = err });
@@ -1230,4 +1237,56 @@ test "image options and output formats survive the model boundary" {
     const second = try ai.generateImage(a, .{ .model = &model, .prompt = "cat" });
     try testing.expectEqualStrings("image/jpeg", second.images[0].mime_type);
     try testing.expectEqualStrings("/9j/AA==", second.images[0].base64.?);
+}
+
+test "generateText retries only opted-in transient failures and resets diagnostics" {
+    var scripted = ScriptedModel{ .replies = &.{ &.{}, &.{}, textReply("ok") }, .initial_failures = &.{ 429, 503 } };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var diag: provider_types.ErrorDiagnostic = .{};
+    var opts: ai.GenerateTextOptions = .{ .model = &model, .prompt = "Go", .error_diagnostic = &diag };
+    try testing.expectError(error.ModelError, ai.generateText(testing.allocator, opts));
+    try scripted.expectCalls(1);
+    try testing.expectEqual(429, diag.status_code.?);
+    scripted.calls = 0;
+    opts.retry_policy = .{ .max_retries = 2, .initial_delay_ms = 0 };
+    var result = try ai.generateText(testing.allocator, opts);
+    defer result.deinit(testing.allocator);
+    try scripted.expectCalls(3);
+    try testing.expect(diag.status_code == null);
+    try testing.expectEqualStrings("ok", result.text);
+    try testing.expectEqual(1, result.steps.len);
+
+    scripted.calls = 0;
+    opts.retry_policy.?.max_retries = 1;
+    try testing.expectError(error.ModelError, ai.generateText(testing.allocator, opts));
+    try scripted.expectCalls(2);
+    try testing.expectEqual(503, diag.status_code.?);
+    scripted.calls = 0;
+    opts.error_diagnostic = null;
+    opts.retry_policy.?.retry_on_rate_limit = false;
+    try testing.expectError(error.ModelError, ai.generateText(testing.allocator, opts));
+    try scripted.expectCalls(1);
+    scripted.calls = 0;
+    scripted.initial_failures = &.{400};
+    opts.retry_policy = null;
+    opts.max_retries = 2;
+    try testing.expectError(error.ModelError, ai.generateText(testing.allocator, opts));
+    try scripted.expectCalls(1);
+}
+
+test "generateText retry budget works without an external diagnostic and honors cancellation" {
+    var scripted = ScriptedModel{ .replies = &.{ &.{}, textReply("ok") }, .initial_failures = &.{503} };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var options: ai.GenerateTextOptions = .{ .model = &model, .prompt = "Go", .max_retries = 1 };
+    var result = try ai.generateText(testing.allocator, options);
+    defer result.deinit(testing.allocator);
+    try scripted.expectCalls(2);
+    try testing.expectEqualStrings("ok", result.text);
+    var ctx = ai.RequestContext.init(testing.allocator);
+    defer ctx.deinit();
+    options.request_context = &ctx;
+    scripted.cancel_on_reply = &ctx;
+    scripted.calls = 0;
+    try testing.expectError(error.Cancelled, ai.generateText(testing.allocator, options));
+    try scripted.expectCalls(1);
 }

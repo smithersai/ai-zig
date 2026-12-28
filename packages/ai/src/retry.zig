@@ -34,7 +34,7 @@ pub const RetryPolicy = struct {
 
         if (code == 429 and self.retry_on_rate_limit) return true;
         if (code == 408 and self.retry_on_timeout) return true;
-        if (code >= 500 and self.retry_on_server_error) return true;
+        if (code >= 500 and code < 600 and self.retry_on_server_error) return true;
 
         return false;
     }
@@ -59,8 +59,9 @@ pub const RetryPolicy = struct {
         }
 
         // Clamp to max_delay_ms
-        const delay: u64 = @intFromFloat(@min(delay_f, @as(f64, @floatFromInt(self.max_delay_ms))));
-        return delay;
+        if (!(delay_f > 0)) return 0;
+        if (delay_f >= @as(f64, @floatFromInt(self.max_delay_ms))) return self.max_delay_ms;
+        return @intFromFloat(delay_f);
     }
 
     /// Default policy: 2 retries with exponential backoff
@@ -177,4 +178,10 @@ test "preset policies" {
     // None
     try std.testing.expectEqual(@as(u32, 0), RetryPolicy.none.max_retries);
     try std.testing.expect(!RetryPolicy.none.shouldRetry(0, 500));
+}
+
+test "retry delay handles extreme bounds and limits retries to HTTP server errors" {
+    const policy = RetryPolicy{ .max_delay_ms = std.math.maxInt(u64), .backoff_multiplier = std.math.floatMax(f32) };
+    try std.testing.expectEqual(std.math.maxInt(u64), policy.delayMs(2, null));
+    try std.testing.expect(!policy.shouldRetry(0, 600));
 }

@@ -247,7 +247,7 @@ pub const GenerateTextOptions = struct {
     max_steps: u32 = 1,
 
     /// Maximum retries on failure
-    max_retries: u32 = 2,
+    max_retries: u32 = 0,
 
     /// Context passed to tool execution
     context: ?*anyopaque = null,
@@ -261,7 +261,7 @@ pub const GenerateTextOptions = struct {
     /// Request context for timeout/cancellation
     request_context: ?*const @import("../context.zig").RequestContext = null,
 
-    /// Retry policy for automatic retries
+    /// Explicit retry policy. When present, its budget replaces max_retries.
     retry_policy: ?@import("../retry.zig").RetryPolicy = null,
 
     /// Error diagnostic out-parameter for rich error context on failure.
@@ -278,6 +278,22 @@ pub const GenerateTextError = error{
     Cancelled,
     OutOfMemory,
 };
+
+fn waitForRetry(policy: @import("../retry.zig").RetryPolicy, attempt: u32, context: ?*const @import("../context.zig").RequestContext) error{Cancelled}!void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var seed: u64 = 0;
+    if (policy.jitter) io.random(std.mem.asBytes(&seed));
+    var prng = std.Random.DefaultPrng.init(seed);
+    var random = prng.random();
+    var remaining = policy.delayMs(attempt, &random);
+    while (true) {
+        if (context) |ctx| if (ctx.isDone()) return error.Cancelled;
+        if (remaining == 0) return;
+        const delay = @min(remaining, if (context == null) @as(u64, 60_000) else 25);
+        std.Io.sleep(io, .fromMilliseconds(@intCast(delay)), .awake) catch return error.Cancelled;
+        remaining -= delay;
+    }
+}
 
 /// Generate text using a language model
 pub fn generateText(
@@ -308,13 +324,32 @@ pub fn generateText(
             if (ctx.isDone()) return GenerateTextError.Cancelled;
         }
 
+        const policy = options.retry_policy orelse @import("../retry.zig").RetryPolicy{ .max_retries = options.max_retries };
+        var local_diagnostic: provider_types.ErrorDiagnostic = .{};
+        const diagnostic = options.error_diagnostic orelse &local_diagnostic;
         const call_options = try model_call.buildCallOptions(arena_allocator, messages.items, .{
             .settings = options.settings,
             .tools = options.tools,
             .tool_choice = options.tool_choice,
-            .error_diagnostic = options.error_diagnostic,
+            .error_diagnostic = if (policy.max_retries > 0) diagnostic else options.error_diagnostic,
         });
-        const generated = try model_call.generate(options.model, call_options, arena_allocator);
+
+        // Retrying a model request must never repeat a completed tool or spend a step.
+        var attempt: u32 = 0;
+        var attempt_arena = std.heap.ArenaAllocator.init(allocator);
+        defer attempt_arena.deinit();
+        const generated = while (true) {
+            diagnostic.* = .{};
+            const response = model_call.generate(options.model, call_options, attempt_arena.allocator()) catch |err| {
+                const status = diagnostic.status_code orelse if (diagnostic.kind == .timeout) @as(?u16, 408) else null;
+                if (!policy.shouldRetry(attempt, status)) return err;
+                _ = attempt_arena.reset(.free_all);
+                try waitForRetry(policy, attempt, options.request_context);
+                attempt += 1;
+                continue;
+            };
+            break response;
+        };
 
         const content = try model_call.copyContent(owned, generated.content);
         const tool_calls = try model_call.selectParts(ToolCall, owned, content, "tool_call");
@@ -376,7 +411,7 @@ test "GenerateTextOptions default values" {
         .prompt = "Hello",
     };
     try std.testing.expect(options.max_steps == 1);
-    try std.testing.expect(options.max_retries == 2);
+    try std.testing.expect(options.max_retries == 0);
 }
 
 test "generateText returns text from mock provider" {

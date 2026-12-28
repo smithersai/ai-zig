@@ -101,6 +101,12 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
+`generateText` makes one request per step by default. Set `.max_retries = 1` to
+allow one additional attempt for a timeout, HTTP 408, 429 or 5xx response.
+An explicit `.retry_policy` takes precedence over `.max_retries` and controls
+backoff and jitter. Providers must supply an error diagnostic to trigger a retry.
+An extra attempt can incur a charge. Completed tools do not run again.
+
 ### Structured output
 
 `generateObject` and `streamObject` validate the final JSON object or array. A malformed or unsupported schema returns `error.InvalidSchema` before a model call. A mismatch returns `error.ValidationError` or triggers the stream’s `on_error` callback. Partial updates are provisional. Only a validated result triggers `.finish`.

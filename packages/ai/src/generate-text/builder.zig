@@ -27,7 +27,7 @@ pub const TextGenerationBuilder = struct {
     _messages: ?[]const Message = null,
     _settings: CallSettings = .{},
     _max_steps: u32 = 1,
-    _max_retries: u32 = 2,
+    _max_retries: u32 = 0,
     _request_context: ?*const RequestContext = null,
     _retry_policy: ?RetryPolicy = null,
 
@@ -304,7 +304,7 @@ test "StreamTextBuilder creates valid options" {
 test "TextGenerationBuilder defaults" {
     const builder = TextGenerationBuilder.init(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 1), builder._max_steps);
-    try std.testing.expectEqual(@as(u32, 2), builder._max_retries);
+    try std.testing.expectEqual(@as(u32, 0), builder._max_retries);
     try std.testing.expect(builder._model == null);
     try std.testing.expect(builder._prompt == null);
     try std.testing.expect(builder._system == null);
