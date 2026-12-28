@@ -70,10 +70,14 @@ pub const GenerateSpeechResult = struct {
     /// Warnings from the model
     warnings: ?[]const []const u8 = null,
 
+    /// Owns provider allocations and decoded audio for the lifetime of the result.
+    _arena: ?std.heap.ArenaAllocator = null,
+
     pub fn deinit(self: *GenerateSpeechResult, allocator: std.mem.Allocator) void {
-        _ = self;
         _ = allocator;
-        // Arena allocator handles cleanup
+        if (self._arena) |arena| arena.deinit();
+        self._arena = null;
+        self.audio.data = &.{};
     }
 };
 
@@ -175,9 +179,12 @@ pub fn generateSpeech(
     var cb_ctx = CallbackCtx{};
     const ctx_ptr: *anyopaque = @ptrCast(&cb_ctx);
 
+    var result_arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer result_arena.deinit();
+    const owned = result_arena.allocator();
     options.model.doGenerate(
         call_options,
-        allocator,
+        owned,
         struct {
             fn onResult(ptr: ?*anyopaque, result: SpeechModelV3.GenerateResult) void {
                 const ctx: *CallbackCtx = @ptrCast(@alignCast(ptr.?));
@@ -198,14 +205,14 @@ pub fn generateSpeech(
         .base64 => |encoded| blk: {
             const decoder = std.base64.standard.Decoder;
             const size = decoder.calcSizeForSlice(encoded) catch return GenerateSpeechError.ModelError;
-            const buffer = try allocator.alloc(u8, size);
-            errdefer allocator.free(buffer);
+            const buffer = try owned.alloc(u8, size);
             decoder.decode(buffer, encoded) catch return GenerateSpeechError.ModelError;
             break :blk buffer;
         },
     };
 
     return GenerateSpeechResult{
+        ._arena = result_arena,
         .audio = .{
             .data = audio_data,
             .format = options.format,
@@ -282,9 +289,7 @@ pub fn streamSpeech(
         return GenerateSpeechError.InvalidText;
     }
 
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const result = generateSpeech(arena.allocator(), .{
+    var result = generateSpeech(allocator, .{
         .model = options.model,
         .text = options.text,
         .voice = options.voice,
@@ -296,6 +301,7 @@ pub fn streamSpeech(
         options.callbacks.on_error(err, options.callbacks.context);
         return;
     };
+    defer result.deinit(allocator);
     options.callbacks.on_chunk(result.audio.data, options.callbacks.context);
     options.callbacks.on_complete(options.callbacks.context);
 }
@@ -340,13 +346,14 @@ test "generateSpeech returns audio from mock provider" {
 
         pub fn doGenerate(
             _: *const Self,
-            _: provider_types.SpeechModelV3CallOptions,
-            _: std.mem.Allocator,
+            options: provider_types.SpeechModelV3CallOptions,
+            allocator: std.mem.Allocator,
             callback: *const fn (?*anyopaque, SpeechModelV3.GenerateResult) void,
             ctx: ?*anyopaque,
         ) void {
+            const audio = allocator.dupe(u8, mock_audio) catch |err| return callback(ctx, .{ .failure = err });
             callback(ctx, .{ .success = .{
-                .audio = .{ .binary = mock_audio },
+                .audio = if (std.mem.eql(u8, options.text, "invalid")) .{ .base64 = audio } else .{ .binary = audio },
                 .response = .{
                     .timestamp = 1234567890,
                     .model_id = "mock-tts",
@@ -358,17 +365,15 @@ test "generateSpeech returns audio from mock provider" {
     var mock = MockSpeechModel{};
     var model = provider_types.asSpeechModel(MockSpeechModel, &mock);
 
-    const result = try generateSpeech(std.testing.allocator, .{
+    var result = try generateSpeech(std.testing.allocator, .{
         .model = &model,
         .text = "Hello, world!",
     });
+    defer result.deinit(std.testing.allocator);
 
-    // Should have audio data (currently returns empty - this test should FAIL)
-    try std.testing.expect(result.audio.data.len > 0);
     try std.testing.expectEqualStrings("fake_audio_data_bytes", result.audio.data);
-
-    // Should have model ID from provider
     try std.testing.expectEqualStrings("mock-tts", result.response.model_id);
+    try std.testing.expectError(error.ModelError, generateSpeech(std.testing.allocator, .{ .model = &model, .text = "invalid" }));
 }
 
 test "streamSpeech delivers audio chunks from mock provider" {

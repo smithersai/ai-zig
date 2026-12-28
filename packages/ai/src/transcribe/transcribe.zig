@@ -67,8 +67,16 @@ pub const TranscribeResult = struct {
     /// Warnings from the model
     warnings: ?[]const []const u8 = null,
 
+    /// Owns the provider response and the converted segments.
+    _arena: ?std.heap.ArenaAllocator = null,
+
     pub fn deinit(self: *TranscribeResult, allocator: std.mem.Allocator) void {
-        if (self.segments) |segments| allocator.free(segments);
+        if (self._arena) |arena| {
+            arena.deinit();
+        } else if (self.segments) |segments| {
+            allocator.free(segments);
+        }
+        self._arena = null;
         self.segments = null;
     }
 };
@@ -250,9 +258,12 @@ pub fn transcribe(
     var cb_ctx = CallbackCtx{};
     const ctx_ptr: *anyopaque = @ptrCast(&cb_ctx);
 
+    var result_arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer result_arena.deinit();
+    const owned = result_arena.allocator();
     options.model.doGenerate(
         call_options,
-        allocator,
+        owned,
         struct {
             fn onResult(ptr: ?*anyopaque, result: TranscriptionModelV3.GenerateResult) void {
                 const ctx: *CallbackCtx = @ptrCast(@alignCast(ptr.?));
@@ -269,7 +280,7 @@ pub fn transcribe(
 
     var segments: ?[]const TranscriptionSegment = null;
     if (gen_success.segments.len > 0) {
-        const converted = try allocator.alloc(TranscriptionSegment, gen_success.segments.len);
+        const converted = try owned.alloc(TranscriptionSegment, gen_success.segments.len);
         for (gen_success.segments, converted, 0..) |segment, *out, i| {
             out.* = .{
                 .id = std.math.cast(u32, i),
@@ -282,6 +293,7 @@ pub fn transcribe(
     }
 
     return TranscribeResult{
+        ._arena = result_arena,
         .text = gen_success.text,
         .segments = segments,
         .language = gen_success.language,
@@ -434,13 +446,15 @@ test "transcribe returns text from mock provider" {
         pub fn doGenerate(
             _: *const Self,
             _: provider_types.TranscriptionModelV3CallOptions,
-            _: std.mem.Allocator,
+            allocator: std.mem.Allocator,
             callback: *const fn (?*anyopaque, TranscriptionModelV3.GenerateResult) void,
             ctx: ?*anyopaque,
         ) void {
+            const text = allocator.dupe(u8, "Hello world How are you") catch |err| return callback(ctx, .{ .failure = err });
+            const segments = allocator.dupe(provider_types.TranscriptionSegment, &mock_segments) catch |err| return callback(ctx, .{ .failure = err });
             callback(ctx, .{ .success = .{
-                .text = "Hello world How are you",
-                .segments = &mock_segments,
+                .text = text,
+                .segments = segments,
                 .language = "en",
                 .duration_in_seconds = 3.0,
                 .response = .{
@@ -460,8 +474,8 @@ test "transcribe returns text from mock provider" {
     });
     defer result.deinit(std.testing.allocator);
 
-    // Should have transcription text (currently returns empty - this test should FAIL)
     try std.testing.expectEqualStrings("Hello world How are you", result.text);
+    try std.testing.expectEqualStrings("How are you", result.segments.?[1].text);
 
     // Should have language
     try std.testing.expectEqualStrings("en", result.language.?);

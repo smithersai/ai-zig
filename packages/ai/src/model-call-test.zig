@@ -833,8 +833,8 @@ test "generateSpeech decodes base64 and streamSpeech delivers the audio" {
     };
     var mock: Mock = .{};
     var model = provider_types.asSpeechModel(Mock, &mock);
-    const result = try ai.generateSpeech(testing.allocator, .{ .model = &model, .text = "Hi", .format = .wav });
-    defer testing.allocator.free(result.audio.data);
+    var result = try ai.generateSpeech(testing.allocator, .{ .model = &model, .text = "Hi", .format = .wav });
+    defer result.deinit(testing.allocator);
     try testing.expectEqualStrings("audio", result.audio.data);
 
     const Chunks = struct {
