@@ -1182,3 +1182,52 @@ test "tool mode requires exactly the requested call and reads its arguments inst
     try testing.expect(failed.getObject() == null);
     try scripted.expectCalls(6);
 }
+
+test "image options and output formats survive the model boundary" {
+    const Model = struct {
+        calls: usize = 0,
+        received: bool = false,
+        const Image = provider_types.ImageModelV3;
+        pub fn getProvider(_: *const @This()) []const u8 {
+            return "mock.image";
+        }
+        pub fn getModelId(_: *const @This()) []const u8 {
+            return "mock-1";
+        }
+        pub fn getMaxImagesPerCall(_: *const @This(), cb: *const fn (?*anyopaque, ?u32) void, ctx: ?*anyopaque) void {
+            cb(ctx, 1);
+        }
+        pub fn doGenerate(self: *@This(), opts: provider_types.ImageModelV3CallOptions, _: std.mem.Allocator, cb: *const fn (?*anyopaque, Image.GenerateResult) void, ctx: ?*anyopaque) void {
+            self.calls += 1;
+            if (opts.provider_options) |all| {
+                if (all.get("mock")) |v| {
+                    self.received = std.mem.eql(u8, "hd", v.get("quality").?.string) and
+                        std.mem.eql(u8, "vivid", v.get("style").?.string) and
+                        std.mem.eql(u8, "fog", v.get("negative_prompt").?.string) and
+                        v.get("scale").?.integer == 6 and all.contains("other");
+                }
+            }
+            cb(ctx, .{ .success = .{
+                .images = if (self.calls == 1) .{ .binary = &.{"RIFF1234WEBP"} } else .{ .base64 = &.{"/9j/AA=="} },
+                .response = .{ .timestamp = 1, .model_id = "mock-1" },
+            } });
+        }
+    };
+    var mock = Model{};
+    var model = provider_types.asImageModel(Model, &mock);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.TooManyImages, ai.generateImage(a, .{ .model = &model, .prompt = "cat", .n = 2 }));
+    try testing.expectEqual(0, mock.calls);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"mock":{"scale":6},"other":{"enabled":true}}
+    , .{});
+    const first = try ai.generateImage(a, .{ .model = &model, .prompt = "cat", .negative_prompt = "fog", .quality = .hd, .style = .vivid, .provider_options = parsed.value });
+    try testing.expect(mock.received);
+    try testing.expectEqualStrings("image/webp", first.images[0].mime_type);
+    try testing.expectEqualStrings("RIFF1234WEBP", try first.images[0].getData(a));
+    const second = try ai.generateImage(a, .{ .model = &model, .prompt = "cat" });
+    try testing.expectEqualStrings("image/jpeg", second.images[0].mime_type);
+    try testing.expectEqualStrings("/9j/AA==", second.images[0].base64.?);
+}

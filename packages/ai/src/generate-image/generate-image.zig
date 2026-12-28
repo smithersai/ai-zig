@@ -60,6 +60,10 @@ pub const GenerateImageResult = struct {
     /// Warnings from the model
     warnings: ?[]const []const u8 = null,
 
+    /// Set for results returned by generateImage. An externally constructed
+    /// result can still borrow all of its fields.
+    owns_data: bool = false,
+
     /// Get the first image (convenience method)
     pub fn getImage(self: *const GenerateImageResult) ?GeneratedImage {
         if (self.images.len > 0) {
@@ -69,9 +73,13 @@ pub const GenerateImageResult = struct {
     }
 
     pub fn deinit(self: *GenerateImageResult, allocator: std.mem.Allocator) void {
-        _ = self;
-        _ = allocator;
-        // Arena allocator handles cleanup
+        if (!self.owns_data) return;
+        for (self.images) |image| allocator.free(image.base64.?);
+        allocator.free(self.images);
+        allocator.free(self.response.model_id);
+        self.images = &.{};
+        self.response.model_id = "";
+        self.owns_data = false;
     }
 };
 
@@ -140,7 +148,8 @@ pub const GenerateImageOptions = struct {
     /// Additional headers
     headers: ?std.StringHashMap([]const u8) = null,
 
-    /// Provider-specific options
+    /// JSON object keyed by provider name. Explicit non-default quality,
+    /// style and negative prompt take precedence within the model provider.
     provider_options: ?std.json.Value = null,
 
     /// Request context for timeout/cancellation
@@ -164,7 +173,55 @@ pub const GenerateImageError = error{
     OutOfMemory,
 };
 
-/// Generate images using an image model
+fn imageType(bytes: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff")) return "image/jpeg";
+    if (std.mem.startsWith(u8, bytes, "GIF87a") or std.mem.startsWith(u8, bytes, "GIF89a")) return "image/gif";
+    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
+    if (bytes.len >= 12 and std.mem.eql(u8, bytes[4..12], "ftypavif")) return "image/avif";
+    if (std.mem.startsWith(u8, bytes, "BM")) return "image/bmp";
+    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
+    return "application/octet-stream";
+}
+
+fn encodedImageType(encoded: []const u8) []const u8 {
+    const prefix = encoded[0..@min(encoded.len, 16)];
+    const decoder = std.base64.standard.Decoder;
+    var bytes: [12]u8 = undefined;
+    const size = decoder.calcSizeForSlice(prefix) catch return "application/octet-stream";
+    decoder.decode(bytes[0..size], prefix) catch return "application/octet-stream";
+    return imageType(bytes[0..size]);
+}
+
+fn providerOptions(allocator: std.mem.Allocator, options: GenerateImageOptions) GenerateImageError!?provider_types.SharedV3ProviderOptions {
+    var all = provider_types.SharedV3ProviderOptions.init(allocator);
+    if (options.provider_options) |raw| {
+        const converted = provider_types.JsonValue.fromStdJson(allocator, raw) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ModelError,
+        };
+        if (converted != .null) {
+            const object = converted.asObject() orelse return error.ModelError;
+            var it = object.iterator();
+            while (it.next()) |entry| {
+                try all.put(entry.key_ptr.*, entry.value_ptr.asObject() orelse return error.ModelError);
+            }
+        }
+    }
+    if (options.quality != .standard or options.style != .natural or options.negative_prompt != null) {
+        // Provider IDs may include an endpoint suffix, such as openai.image.
+        const id = options.model.getProvider();
+        const name = id[0 .. std.mem.indexOfScalar(u8, id, '.') orelse id.len];
+        var values = all.get(name) orelse provider_types.JsonObject.init(allocator);
+        if (options.quality != .standard) try values.put("quality", .{ .string = @tagName(options.quality) });
+        if (options.style != .natural) try values.put("style", .{ .string = @tagName(options.style) });
+        if (options.negative_prompt) |v| try values.put("negative_prompt", .{ .string = v });
+        try all.put(name, values);
+    }
+    return if (all.count() == 0) null else all;
+}
+
+/// Generate images using an image model. The caller owns the returned result
+/// and releases it with result.deinit(allocator).
 pub fn generateImage(
     allocator: std.mem.Allocator,
     options: GenerateImageOptions,
@@ -179,6 +236,19 @@ pub fn generateImage(
         return GenerateImageError.InvalidPrompt;
     }
 
+    var limit: ?u32 = null;
+    options.model.getMaxImagesPerCall(struct {
+        fn capture(ptr: ?*anyopaque, max: ?u32) void {
+            const value: *?u32 = @ptrCast(@alignCast(ptr.?));
+            value.* = max;
+        }
+    }.capture, &limit);
+    if (options.n == 0 or options.n > (limit orelse std.math.maxInt(u32))) return error.TooManyImages;
+
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const request = scratch.allocator();
+
     // Build call options for the provider
     const call_options = provider_types.ImageModelV3CallOptions{
         .prompt = options.prompt,
@@ -192,6 +262,7 @@ pub fn generateImage(
         } else null,
         .seed = @import("../generate-text/model-call.zig").toProviderSeed(options.seed),
         .headers = options.headers,
+        .provider_options = try providerOptions(request, options),
         .error_diagnostic = options.error_diagnostic,
     };
 
@@ -202,7 +273,7 @@ pub fn generateImage(
 
     options.model.doGenerate(
         call_options,
-        allocator,
+        request,
         struct {
             fn onResult(ptr: ?*anyopaque, result: ImageModelV3.GenerateResult) void {
                 const ctx: *CallbackCtx = @ptrCast(@alignCast(ptr.?));
@@ -223,25 +294,29 @@ pub fn generateImage(
     };
     const images = allocator.alloc(GeneratedImage, image_count) catch return GenerateImageError.OutOfMemory;
     errdefer allocator.free(images);
+    var initialized: usize = 0;
+    errdefer for (images[0..initialized]) |done| allocator.free(done.base64.?);
     switch (gen_success.images) {
         .base64 => |encoded| for (encoded, images) |b64, *image| {
-            image.* = .{ .base64 = b64 };
+            image.* = .{ .base64 = try allocator.dupe(u8, b64), .mime_type = encodedImageType(b64) };
+            initialized += 1;
         },
-        .binary => |binary| for (binary, images, 0..) |bytes, *image, i| {
-            errdefer for (images[0..i]) |done| allocator.free(done.base64.?);
+        .binary => |binary| for (binary, images) |bytes, *image| {
             const encoder = std.base64.standard.Encoder;
             const buffer = try allocator.alloc(u8, encoder.calcSize(bytes.len));
-            image.* = .{ .base64 = encoder.encode(buffer, bytes) };
+            image.* = .{ .base64 = encoder.encode(buffer, bytes), .mime_type = imageType(bytes) };
+            initialized += 1;
         },
     }
 
     return GenerateImageResult{
         .images = images,
+        .owns_data = true,
         .usage = .{
             .images = @as(u32, @intCast(images.len)),
         },
         .response = .{
-            .model_id = gen_success.response.model_id,
+            .model_id = try allocator.dupe(u8, gen_success.response.model_id),
             .timestamp = gen_success.response.timestamp,
         },
         .warnings = null,
@@ -322,11 +397,11 @@ test "generateImage returns image from mock provider" {
     var mock = MockImageModel{};
     var model = provider_types.asImageModel(MockImageModel, &mock);
 
-    const result = try generateImage(std.testing.allocator, .{
+    var result = try generateImage(std.testing.allocator, .{
         .model = &model,
         .prompt = "A beautiful sunset",
     });
-    defer std.testing.allocator.free(result.images);
+    defer result.deinit(std.testing.allocator);
 
     // Should have 1 image
     try std.testing.expectEqual(@as(usize, 1), result.images.len);
@@ -337,6 +412,15 @@ test "generateImage returns image from mock provider" {
 
     // Should have model ID from provider
     try std.testing.expectEqualStrings("mock-image", result.response.model_id);
+
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator, iface: *ImageModelV3) !void {
+            var owned = try generateImage(allocator, .{ .model = iface, .prompt = "sample", .quality = .hd });
+            defer owned.deinit(allocator);
+            try std.testing.expectEqualStrings("mock-image", owned.response.model_id);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{&model});
 }
 
 test "GeneratedImage.getData decodes base64" {

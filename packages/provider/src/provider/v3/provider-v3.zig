@@ -25,6 +25,11 @@ pub const ProviderV3 = struct {
         /// Get an image model by ID
         imageModel: *const fn (*anyopaque, []const u8) ImageModelResult,
 
+        /// Legacy adapters may install callbacks that always report NoSuchModel.
+        /// Keep their lookup errors without advertising a working model family.
+        supports_speech: bool = true,
+        supports_transcription: bool = true,
+
         /// Get a transcription model by ID (optional)
         transcriptionModel: ?*const fn (*anyopaque, []const u8) TranscriptionModelResult = null,
 
@@ -105,12 +110,12 @@ pub const ProviderV3 = struct {
 
     /// Check if the provider supports transcription models
     pub fn supportsTranscription(self: Self) bool {
-        return self.vtable.transcriptionModel != null;
+        return self.vtable.supports_transcription and self.vtable.transcriptionModel != null;
     }
 
     /// Check if the provider supports speech models
     pub fn supportsSpeech(self: Self) bool {
-        return self.vtable.speechModel != null;
+        return self.vtable.supports_speech and self.vtable.speechModel != null;
     }
 };
 

@@ -290,6 +290,8 @@ test "OpenAIProvider basic" {
     defer provider.deinit();
 
     try std.testing.expectEqualStrings("openai", provider.getProvider());
+    try std.testing.expect(provider.asProvider().supportsSpeech());
+    try std.testing.expect(provider.asProvider().supportsTranscription());
 }
 
 test "OpenAIProvider with custom settings" {

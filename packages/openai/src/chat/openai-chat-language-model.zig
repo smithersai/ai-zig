@@ -96,55 +96,48 @@ pub const OpenAIChatLanguageModel = struct {
         };
         const response = parsed.value;
 
-        // Extract content
-        var content = std.ArrayList(lm.LanguageModelV3Content).empty;
-
-        if (response.choices.len > 0) {
-            const choice = response.choices[0];
-
-            // Add text content
-            if (choice.message.content) |text| {
-                if (text.len > 0) {
-                    const text_copy = try result_allocator.dupe(u8, text);
-                    try content.append(result_allocator, .{
-                        .text = .{
-                            .text = text_copy,
-                        },
-                    });
-                }
-            }
-
-            // Add tool calls
-            if (choice.message.tool_calls) |tool_calls| {
-                for (tool_calls) |tc| {
-                    try content.append(result_allocator, .{
-                        .tool_call = .{
-                            .tool_call_id = try result_allocator.dupe(u8, tc.id orelse ""),
-                            .tool_name = try result_allocator.dupe(u8, tc.function.name),
-                            .input = try result_allocator.dupe(u8, tc.function.arguments orelse "{}"),
-                        },
-                    });
-                }
-            }
-
-            // Add annotations/sources
-            if (choice.message.annotations) |annotations| {
-                for (annotations) |ann| {
-                    try content.append(result_allocator, .{
-                        .source = .{
-                            .source_type = .url,
-                            .id = try provider_utils.generateId(result_allocator),
-                            .data = .{
-                                .url = .{
-                                    .url = try result_allocator.dupe(u8, ann.url_citation.url),
-                                    .title = if (ann.url_citation.title) |t| try result_allocator.dupe(u8, t) else null,
-                                },
-                            },
-                        },
-                    });
-                }
-            }
+        const message = if (response.choices.len > 0) response.choices[0].message else api.OpenAIChatResponse.Message{ .role = "assistant" };
+        const text = message.content orelse "";
+        const calls = message.tool_calls orelse &.{};
+        const annotations = message.annotations orelse &.{};
+        const count = @as(usize, @intFromBool(text.len != 0)) + calls.len + annotations.len;
+        const content = try result_allocator.alloc(lm.LanguageModelV3Content, count);
+        var filled: usize = 0;
+        errdefer {
+            for (content[0..filled]) |*part| part.deinit(result_allocator);
+            result_allocator.free(content);
         }
+
+        if (text.len != 0) {
+            content[filled] = .{ .text = .{ .text = try result_allocator.dupe(u8, text) } };
+            filled += 1;
+        }
+        for (calls) |tc| {
+            const id = try result_allocator.dupe(u8, tc.id orelse "");
+            errdefer result_allocator.free(id);
+            const name = try result_allocator.dupe(u8, tc.function.name);
+            errdefer result_allocator.free(name);
+            content[filled] = .{ .tool_call = .{
+                .tool_call_id = id,
+                .tool_name = name,
+                .input = try result_allocator.dupe(u8, tc.function.arguments orelse "{}"),
+            } };
+            filled += 1;
+        }
+        for (annotations) |ann| {
+            const id = try provider_utils.generateId(result_allocator);
+            errdefer result_allocator.free(id);
+            const url = try result_allocator.dupe(u8, ann.url_citation.url);
+            errdefer result_allocator.free(url);
+            const title = if (ann.url_citation.title) |t| try result_allocator.dupe(u8, t) else null;
+            content[filled] = .{ .source = lm.LanguageModelV3Source.initUrl(id, url, title) };
+            filled += 1;
+        }
+
+        const response_id = if (response.id.len > 0) try result_allocator.dupe(u8, response.id) else null;
+        errdefer if (response_id) |id| result_allocator.free(id);
+        const model_id = if (response.model.len > 0) try result_allocator.dupe(u8, response.model) else null;
+        errdefer if (model_id) |id| result_allocator.free(id);
 
         // Convert usage
         const usage = api.convertOpenAIChatUsage(response.usage);
@@ -156,12 +149,12 @@ pub const OpenAIChatLanguageModel = struct {
             .unknown;
 
         return .{
-            .content = try content.toOwnedSlice(result_allocator),
+            .content = content,
             .finish_reason = finish_reason,
             .usage = usage,
             .warnings = try shared.SharedV3Warning.cloneSlice(result_allocator, call.warnings),
-            .response_id = if (response.id.len > 0) try result_allocator.dupe(u8, response.id) else null,
-            .model_id = if (response.model.len > 0) try result_allocator.dupe(u8, response.model) else null,
+            .response_id = response_id,
+            .model_id = model_id,
         };
     }
 

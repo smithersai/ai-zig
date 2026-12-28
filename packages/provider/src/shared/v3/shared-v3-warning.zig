@@ -58,18 +58,42 @@ pub const SharedV3Warning = union(enum) {
     /// allocator the originals came from.
     pub fn cloneSlice(allocator: std.mem.Allocator, warnings: []const SharedV3Warning) error{OutOfMemory}![]SharedV3Warning {
         const copies = try allocator.alloc(SharedV3Warning, warnings.len);
+        var filled: usize = 0;
+        errdefer {
+            for (copies[0..filled]) |copy| copy.freeClonedText(allocator);
+            allocator.free(copies);
+        }
         for (copies, warnings) |*copy, warning| {
             copy.* = switch (warning) {
-                .unsupported => |w| unsupportedFeature(try allocator.dupe(u8, w.feature), try cloneDetails(allocator, w.details)),
-                .compatibility => |w| compatibilityMode(try allocator.dupe(u8, w.feature), try cloneDetails(allocator, w.details)),
+                inline .unsupported, .compatibility => |w, tag| blk: {
+                    const feature = try allocator.dupe(u8, w.feature);
+                    errdefer allocator.free(feature);
+                    break :blk @unionInit(SharedV3Warning, @tagName(tag), .{
+                        .feature = feature,
+                        .details = if (w.details) |text| try allocator.dupe(u8, text) else null,
+                    });
+                },
                 .other => |w| otherWarning(try allocator.dupe(u8, w.message)),
             };
+            filled += 1;
         }
         return copies;
     }
 
-    fn cloneDetails(allocator: std.mem.Allocator, details: ?[]const u8) error{OutOfMemory}!?[]const u8 {
-        return if (details) |text| try allocator.dupe(u8, text) else null;
+    /// Release a slice returned by cloneSlice, including its owned strings.
+    pub fn freeClonedSlice(allocator: std.mem.Allocator, copies: []const SharedV3Warning) void {
+        for (copies) |copy| copy.freeClonedText(allocator);
+        allocator.free(copies);
+    }
+
+    fn freeClonedText(self: SharedV3Warning, allocator: std.mem.Allocator) void {
+        switch (self) {
+            inline .unsupported, .compatibility => |w| {
+                allocator.free(w.feature);
+                if (w.details) |text| allocator.free(text);
+            },
+            .other => |w| allocator.free(w.message),
+        }
     }
 
     /// Get the warning type as a string
@@ -133,15 +157,18 @@ test "SharedV3Warning other" {
 }
 
 test "SharedV3Warning cloneSlice copies the text" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkCloneSlice, .{});
+}
+
+fn checkCloneSlice(allocator: std.mem.Allocator) !void {
     var feature = "topK".*;
     var details = "not supported".*;
-    const copies = try SharedV3Warning.cloneSlice(arena.allocator(), &.{
+    const copies = try SharedV3Warning.cloneSlice(allocator, &.{
         SharedV3Warning.unsupportedFeature(&feature, &details),
         SharedV3Warning.compatibilityMode(&feature, null),
         SharedV3Warning.otherWarning(&details),
     });
+    defer SharedV3Warning.freeClonedSlice(allocator, copies);
     @memset(&feature, 0);
     @memset(&details, 0);
 

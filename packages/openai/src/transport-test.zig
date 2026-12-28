@@ -127,6 +127,41 @@ test "chat owns the response body and accepts unknown fields" {
     try testing.expectEqual(3, reply.usage.input_tokens.total.?);
 }
 
+test "chat releases partially built text, calls, citations, metadata and warnings" {
+    try testing.checkAllAllocationFailures(testing.allocator, chatWithSources, .{});
+}
+
+fn chatWithSources(allocator: std.mem.Allocator) !void {
+    const Result = openai.chat.language_model.GenerateResult;
+    var client: BorrowedClient = .{ .body =
+        \\{"id":"r1","object":"chat.completion","created":1,"model":"served",
+        \\"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"Hello",
+        \\"tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup","arguments":"{}"}}],
+        \\"annotations":[{"url_citation":{"url":"https://fixture.invalid","title":"Source"}}]}}]}
+    };
+    var model = openai.OpenAIChatLanguageModel.init(testing.allocator, "gpt-4o", client.config());
+    var result: ?Result = null;
+    model.doGenerate(.{ .prompt = &.{}, .top_k = 3 }, allocator, capture(Result), &result);
+    const reply = switch (result.?) {
+        .ok => |r| r,
+        .err => |err| return err,
+    };
+    defer {
+        for (reply.content) |*part| part.deinit(allocator);
+        allocator.free(reply.content);
+        sdk.SharedV3Warning.freeClonedSlice(allocator, reply.warnings);
+        if (reply.response_id) |id| allocator.free(id);
+        if (reply.model_id) |id| allocator.free(id);
+    }
+    try testing.expectEqual(3, reply.content.len);
+    try testing.expectEqualStrings("Hello", reply.content[0].text.text);
+    try testing.expectEqualStrings("lookup", reply.content[1].tool_call.tool_name);
+    try testing.expectEqualStrings("Source", reply.content[2].source.data.url.title.?);
+    try testing.expectEqualStrings("r1", reply.response_id.?);
+    try testing.expectEqualStrings("served", reply.model_id.?);
+    try testing.expectEqualStrings("topK", reply.warnings[0].unsupported.feature);
+}
+
 test "chat reads the error body before the transport releases it" {
     var client: BorrowedClient = .{ .status = 429, .body = "{\"error\":{\"message\":\"slow down\"}}" };
     var model = openai.OpenAIChatLanguageModel.init(testing.allocator, "gpt-4o", client.config());
@@ -538,4 +573,74 @@ test "transcription rejects malformed base64 before sending an HTTP request" {
         try testing.expect(result.? == .failure);
         try testing.expectEqual(0, client.calls);
     }
+}
+
+test "image generation rejects over-limit and edit inputs before transport" {
+    const Result = sdk.image_model.ImageModelV3.GenerateResult;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var client = BorrowedClient{ .body = "{\"data\":[]}" };
+    var model = openai.OpenAIImageModel.init(a, "dall-e-3", client.config());
+    var reply: ?Result = null;
+    const iface = model.asImageModel();
+    iface.doGenerate(.{ .prompt = "cat", .n = 2 }, a, capture(Result), &reply);
+    try testing.expectEqual(error.TooManyImages, reply.?.failure);
+    const edit = sdk.image_model.ImageModelV3File{ .file = .{ .media_type = "image/png", .data = .{ .binary = "cutout" } } };
+    reply = null;
+    iface.doGenerate(.{ .prompt = "cat", .files = &.{edit} }, a, capture(Result), &reply);
+    try testing.expectEqual(error.UnsupportedImageEdit, reply.?.failure);
+    reply = null;
+    iface.doGenerate(.{ .prompt = "cat", .mask = edit }, a, capture(Result), &reply);
+    try testing.expectEqual(error.UnsupportedImageEdit, reply.?.failure);
+    try testing.expectEqual(0, client.calls);
+}
+
+test "image generation applies the selected provider options" {
+    const Result = sdk.image_model.ImageModelV3.GenerateResult;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var client = BorrowedClient{ .body = "{\"data\":[]}", .log = a };
+    var model = openai.OpenAIImageModel.init(a, "dall-e-3", client.config());
+    var opts = sdk.SharedV3ProviderOptions.init(a);
+    var values = sdk.JsonObject.init(a);
+    try values.put("quality", .{ .string = "hd" });
+    try values.put("style", .{ .string = "vivid" });
+    try values.put("user", .{ .string = "test-user" });
+    try opts.put("openai", values);
+    var reply: ?Result = null;
+    model.asImageModel().doGenerate(.{ .prompt = "cat", .provider_options = opts }, a, capture(Result), &reply);
+    try testing.expect(reply.? == .success);
+    const body = try std.json.parseFromSlice(std.json.Value, a, client.sent_body, .{});
+    try testing.expectEqualStrings("hd", body.value.object.get("quality").?.string);
+    try testing.expectEqualStrings("vivid", body.value.object.get("style").?.string);
+    try testing.expectEqualStrings("test-user", body.value.object.get("user").?.string);
+}
+
+test "image generation rolls back every partially allocated result" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const Result = sdk.image_model.ImageModelV3.GenerateResult;
+            var client: BorrowedClient = .{ .body =
+                \\{"data":[{"b64_json":"YQ=="},{"b64_json":"Yg=="}]}
+            };
+            var model = openai.OpenAIImageModel.init(testing.allocator, "gpt-image-1", client.config());
+            var result: ?Result = null;
+            model.asImageModel().doGenerate(.{ .prompt = "landscape", .n = 2, .seed = 42 }, allocator, capture(Result), &result);
+            const reply = switch (result.?) {
+                .success => |value| value,
+                .failure => |failure| return failure,
+            };
+            defer {
+                allocator.free(reply.response.model_id);
+                allocator.free(reply.warnings);
+                for (reply.images.base64) |encoded| allocator.free(encoded);
+                allocator.free(reply.images.base64);
+            }
+            try testing.expectEqual(1, reply.warnings.len);
+            try testing.expectEqualStrings("Yg==", reply.images.base64[1]);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});
 }

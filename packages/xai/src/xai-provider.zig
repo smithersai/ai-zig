@@ -68,6 +68,8 @@ pub const XaiProvider = struct {
         .languageModel = languageModelVtable,
         .embeddingModel = embeddingModelVtable,
         .imageModel = imageModelVtable,
+        .supports_speech = false,
+        .supports_transcription = false,
         .speechModel = speechModelVtable,
         .transcriptionModel = transcriptionModelVtable,
     };
@@ -500,4 +502,14 @@ test "requests use the configured API key and headers" {
     try provider_utils.provider_testing.expectConfiguredHeaders(createXaiWithSettings,
         \\{"id":"r1","object":"chat.completion","created":1,"model":"served","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
     , "Authorization", "Bearer configured-key");
+}
+
+test "generic provider does not advertise unsupported audio models" {
+    var provider = createXai(std.testing.allocator);
+    defer provider.deinit();
+    const iface = provider.asProvider();
+    try std.testing.expect(!iface.supportsSpeech());
+    try std.testing.expect(!iface.supportsTranscription());
+    try std.testing.expect(iface.speechModel("unknown") == .failure);
+    try std.testing.expect(iface.transcriptionModel("unknown") == .failure);
 }

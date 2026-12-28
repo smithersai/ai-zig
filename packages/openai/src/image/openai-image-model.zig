@@ -84,6 +84,12 @@ pub const OpenAIImageModel = struct {
         result_allocator: std.mem.Allocator,
         call_options: im.ImageModelV3CallOptions,
     ) !im.ImageModelV3.GenerateSuccess {
+        if (call_options.n == 0 or call_options.n > options_mod.modelMaxImagesPerCall(self.model_id)) return error.TooManyImages;
+        // Do not turn an edit into a different, billable generation request.
+        if (call_options.mask != null) return error.UnsupportedImageEdit;
+        if (call_options.files) |files| {
+            if (files.len != 0) return error.UnsupportedImageEdit;
+        }
         const timestamp = @import("provider").wallMillis();
         var warnings: std.ArrayList(shared.SharedV3Warning) = .empty;
 
@@ -109,6 +115,21 @@ pub const OpenAIImageModel = struct {
             .output_format = null,
             .output_compression = null,
         };
+
+        if (call_options.provider_options) |all| {
+            if (all.get("openai")) |opts| {
+                if (opts.get("quality")) |v| request.quality = v.asString() orelse return error.InvalidImageOption;
+                if (opts.get("style")) |v| request.style = v.asString() orelse return error.InvalidImageOption;
+                if (opts.get("user")) |v| request.user = v.asString() orelse return error.InvalidImageOption;
+                if (opts.get("background")) |v| request.background = v.asString() orelse return error.InvalidImageOption;
+                if (opts.get("output_format") orelse opts.get("outputFormat")) |v| request.output_format = v.asString() orelse return error.InvalidImageOption;
+                if (opts.get("output_compression") orelse opts.get("outputCompression")) |v| {
+                    const percent = v.asInteger() orelse return error.InvalidImageOption;
+                    if (percent < 0 or percent > 100) return error.InvalidImageOption;
+                    request.output_compression = @intCast(percent);
+                }
+            }
+        }
 
         // Set response format for models that need it
         if (!options_mod.hasDefaultResponseFormat(self.model_id)) {
@@ -147,8 +168,14 @@ pub const OpenAIImageModel = struct {
 
         // Extract images as base64
         var images_list = try result_allocator.alloc([]const u8, response.data.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (images_list[0..initialized]) |bytes| result_allocator.free(bytes);
+            result_allocator.free(images_list);
+        }
         for (response.data, 0..) |item, i| {
             images_list[i] = try result_allocator.dupe(u8, item.b64_json);
+            initialized += 1;
         }
 
         // Convert usage
@@ -160,6 +187,7 @@ pub const OpenAIImageModel = struct {
 
         // Clone warnings
         var result_warnings = try result_allocator.alloc(shared.SharedV3Warning, warnings.items.len);
+        errdefer result_allocator.free(result_warnings);
         for (warnings.items, 0..) |w, i| {
             result_warnings[i] = w;
         }

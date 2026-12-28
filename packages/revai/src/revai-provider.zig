@@ -217,6 +217,8 @@ pub const RevAIProvider = struct {
         .languageModel = languageModelVtable,
         .embeddingModel = embeddingModelVtable,
         .imageModel = imageModelVtable,
+        .supports_speech = false,
+        .supports_transcription = false,
         .speechModel = speechModelVtable,
         .transcriptionModel = transcriptionModelVtable,
     };
