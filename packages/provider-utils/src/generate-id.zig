@@ -17,7 +17,7 @@ pub const IdGeneratorConfig = struct {
     separator: []const u8 = default_separator,
     /// Size of the random part
     size: usize = default_size,
-    /// Alphabet to use for random characters
+    /// Alphabet to use for random characters. May be empty only when size is zero.
     alphabet: []const u8 = default_alphabet,
 };
 
@@ -45,6 +45,7 @@ pub const IdGenerator = struct {
         const random_part = try self.generateRandomPart(allocator);
 
         if (self.config.prefix) |prefix| {
+            defer allocator.free(random_part);
             // Allocate space for prefix + separator + random part
             const total_len = prefix.len + self.config.separator.len + random_part.len;
             var result = try allocator.alloc(u8, total_len);
@@ -56,7 +57,6 @@ pub const IdGenerator = struct {
             // Copy random part
             @memcpy(result[prefix.len + self.config.separator.len ..], random_part);
 
-            allocator.free(random_part);
             return result;
         }
 
@@ -64,8 +64,9 @@ pub const IdGenerator = struct {
     }
 
     fn generateRandomPart(self: *Self, allocator: std.mem.Allocator) ![]u8 {
-        const result = try allocator.alloc(u8, self.config.size);
         const alphabet_len = self.config.alphabet.len;
+        if (alphabet_len == 0 and self.config.size != 0) return error.EmptyAlphabet;
+        const result = try allocator.alloc(u8, self.config.size);
 
         for (result) |*char| {
             const idx = self.prng.random().uintLessThan(usize, alphabet_len);
@@ -333,4 +334,25 @@ test "createCustomIdGenerator" {
     for (random_part) |char| {
         try std.testing.expect(char >= '0' and char <= '9');
     }
+}
+
+test "IdGenerator rejects an empty alphabet only for positive lengths" {
+    var generator = createCustomIdGenerator(.{ .alphabet = "", .size = 1 });
+    try std.testing.expectError(error.EmptyAlphabet, generator.generate(std.testing.failing_allocator));
+
+    generator.config.size = 0;
+    const id = try generator.generate(std.testing.allocator);
+    defer std.testing.allocator.free(id);
+    try std.testing.expectEqualStrings("", id);
+}
+
+test "IdGenerator frees the random part if prefix allocation fails" {
+    const Check = struct {
+        fn generate(allocator: std.mem.Allocator) !void {
+            const id = try generatePrefixedId(allocator, "test");
+            defer allocator.free(id);
+            try std.testing.expect(hasPrefix(id, "test", default_separator));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.generate, .{});
 }

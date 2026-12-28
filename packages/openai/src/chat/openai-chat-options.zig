@@ -213,12 +213,11 @@ pub fn supportsFlexProcessing(model_id: []const u8) bool {
 
 /// Check if a model ID supports priority processing
 pub fn supportsPriorityProcessing(model_id: []const u8) bool {
+    if (std.mem.eql(u8, model_id, "gpt-5-nano")) return false;
     if (std.mem.startsWith(u8, model_id, "gpt-4")) return true;
     if (std.mem.startsWith(u8, model_id, "gpt-5")) return true;
     if (std.mem.startsWith(u8, model_id, "o3")) return true;
     if (std.mem.startsWith(u8, model_id, "o4-mini")) return true;
-    // gpt-5-nano is not supported
-    if (std.mem.eql(u8, model_id, "gpt-5-nano")) return false;
     return false;
 }
 
@@ -254,4 +253,10 @@ test "getDefaultSystemMessageMode" {
         OpenAIChatLanguageModelOptions.SystemMessageMode.system,
         getDefaultSystemMessageMode("gpt-4o"),
     );
+}
+
+test "supportsPriorityProcessing checks the exact exclusion before the GPT-5 family" {
+    try std.testing.expect(!supportsPriorityProcessing("gpt-5-nano"));
+    try std.testing.expect(supportsPriorityProcessing("gpt-5"));
+    try std.testing.expect(supportsPriorityProcessing("gpt-5-mini"));
 }
