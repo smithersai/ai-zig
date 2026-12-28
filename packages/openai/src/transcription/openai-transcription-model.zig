@@ -151,6 +151,14 @@ pub const OpenAITranscriptionModel = struct {
                 }
             }
 
+            if (opts.get("timestamps")) |granularity| {
+                if (granularity == .string and std.mem.eql(u8, response_format, "verbose_json")) {
+                    try form_parts.append(request_allocator, .{
+                        .name = "timestamp_granularities[]",
+                        .value = .{ .text = granularity.string },
+                    });
+                }
+            }
             if (opts.get("temperature")) |temp_value| {
                 if (temp_value == .float) {
                     const temp_str = try std.fmt.allocPrint(request_allocator, "{d}", .{temp_value.float});

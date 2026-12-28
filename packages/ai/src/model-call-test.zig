@@ -857,6 +857,7 @@ test "transcribe reads files and returns segments" {
     const Mock = struct {
         audio_len: usize = 0,
         media_type: []const u8 = "",
+        saw_options: bool = false,
 
         const TranscriptionModelV3 = provider_types.TranscriptionModelV3;
         pub fn getProvider(_: *const @This()) []const u8 {
@@ -874,6 +875,15 @@ test "transcribe reads files and returns segments" {
         ) void {
             self.audio_len = options.audio.binary.len;
             self.media_type = options.media_type;
+            if (options.provider_options) |opts| {
+                self.saw_options = std.mem.eql(u8, opts.get("language").?.string, "fr") and
+                    std.mem.eql(u8, opts.get("prompt").?.string, "Bonjour") and
+                    std.mem.eql(u8, opts.get("timestamps").?.string, "word") and
+                    opts.get("temperature").?.float == 0.25 and
+                    opts.get("diarization").?.bool and
+                    opts.get("max_speakers").?.integer == 2 and
+                    opts.get("extra").?.object.get("flag").?.bool;
+            }
             callback(ctx, .{ .success = .{
                 .text = "hello",
                 .segments = &.{.{ .text = "hello", .start_second = 0.5, .end_second = 1.5 }},
@@ -889,14 +899,52 @@ test "transcribe reads files and returns segments" {
 
     var mock: Mock = .{};
     var model = provider_types.asTranscriptionModel(Mock, &mock);
-    var result = try ai.transcribe(testing.allocator, .{ .model = &model, .audio = .{ .file = path } });
+    const custom = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"language\":\"de\",\"extra\":{\"flag\":true}}", .{});
+    defer custom.deinit();
+    var result = try ai.transcribe(testing.allocator, .{
+        .model = &model,
+        .audio = .{ .file = path },
+        .language = "fr",
+        .prompt = "Bonjour",
+        .timestamps = .word,
+        .diarization = true,
+        .max_speakers = 2,
+        .temperature = 0.25,
+        .provider_options = custom.value,
+    });
     defer result.deinit(testing.allocator);
+    try testing.expect(mock.saw_options);
+    try testing.expectEqualStrings("de", custom.value.object.get("language").?.string);
     try testing.expectEqual(4, mock.audio_len);
     try testing.expectEqualStrings("audio/wav", mock.media_type);
     try testing.expectEqual(1.5, result.segments.?[0].end);
 
     try testing.expectError(error.InvalidAudio, ai.transcribe(testing.allocator, .{ .model = &model, .audio = .{ .file = "missing.mp3" } }));
     try testing.expectError(error.UnsupportedFormat, ai.transcribe(testing.allocator, .{ .model = &model, .audio = .{ .url = "https://example.com/a.mp3" } }));
+}
+
+test "SRT skips malformed and incomplete cues without losing valid neighbors" {
+    try testing.checkAllAllocationFailures(testing.allocator, checkSrt, .{});
+}
+
+fn checkSrt(allocator: std.mem.Allocator) !void {
+    const input = "1\r\n00:00:00,000 --> 00:00:01,001\r\nFirst\r\nline\r\n\r\n" ++
+        "2\n00:60:00,000 --> 01:00:01,000\nBad minute\n\n" ++
+        "3\n00:00:03,000 --> 00:00:01,000\nBackwards\n\n" ++
+        "4\n00:00:04,000 --> 00:00:05,000\n\n" ++
+        "5\n00:00:00,000 --> 00:00:05.000\nBad separator\n\n" ++
+        "6\nbad timing\ntext\n\n" ++
+        "7\n00:00:09,123 --> 00:00:10,000\nLast\n\n8";
+    const cues = try ai.transcribe_mod.parseSrt(allocator, input);
+    defer {
+        for (cues) |cue| allocator.free(cue.text);
+        allocator.free(cues);
+    }
+    try testing.expectEqual(2, cues.len);
+    try testing.expectEqualStrings("First line", cues[0].text);
+    try testing.expectEqual(1.001, cues[0].end);
+    try testing.expectEqual(9.123, cues[1].start);
+    try testing.expectEqualStrings("Last", cues[1].text);
 }
 
 test "embeddings validate response counts, release partial batches and stop on cancellation" {

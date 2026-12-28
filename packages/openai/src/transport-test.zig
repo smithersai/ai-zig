@@ -483,6 +483,7 @@ test "transcription keeps the requested temperature through multipart serializat
         var model = openai.OpenAITranscriptionModel.init(testing.allocator, "whisper-1", client.config());
         var options = sdk.JsonObject.init(a);
         try options.put("temperature", .{ .float = temperature });
+        try options.put("timestamps", .{ .string = "segment" });
         var result: ?Result = null;
         model.asTranscriptionModel().doGenerate(.{
             .audio = .{ .binary = "audio" },
@@ -490,6 +491,7 @@ test "transcription keeps the requested temperature through multipart serializat
             .provider_options = options,
         }, a, capture(Result), &result);
         try testing.expect(result.? == .success);
+        try testing.expect(std.mem.indexOf(u8, client.sent_body, "name=\"timestamp_granularities[]\"\r\n\r\nsegment\r\n") != null);
         const field = try std.fmt.allocPrint(a, "name=\"temperature\"\r\n\r\n{d}\r\n", .{temperature});
         try testing.expect(std.mem.indexOf(u8, client.sent_body, field) != null);
     }

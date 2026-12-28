@@ -88,7 +88,8 @@ pub const AudioData = struct {
     mime_type: []const u8,
 };
 
-/// Options for transcribe
+/// Options for transcribe. Explicit transcription fields take precedence over
+/// the same keys in the provider_options object for this call only.
 pub const TranscribeOptions = struct {
     /// The transcription model to use
     model: *TranscriptionModelV3,
@@ -210,9 +211,36 @@ pub fn transcribe(
     };
 
     // Build call options for the provider
+    // Keep the caller's JSON intact. The provider only borrows options while
+    // generating the response, just as it borrows the input audio bytes.
+    var request_arena = std.heap.ArenaAllocator.init(allocator);
+    defer request_arena.deinit();
+    const request = request_arena.allocator();
+    var provider = provider_types.JsonObject.init(request);
+    if (options.provider_options) |raw| {
+        const converted = provider_types.JsonValue.fromStdJson(request, raw) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.UnsupportedFormat,
+        };
+        switch (converted) {
+            .object => |obj| provider = obj,
+            .null => {},
+            else => return error.UnsupportedFormat,
+        }
+    }
+    if (options.language) |v| try provider.put("language", .{ .string = v });
+    if (options.prompt) |v| try provider.put("prompt", .{ .string = v });
+    if (options.temperature) |v| try provider.put("temperature", .{ .float = v });
+    if (options.timestamps) |v| try provider.put("timestamps", .{ .string = @tagName(v) });
+    if (options.detect_language) |v| try provider.put("detect_language", .{ .bool = v });
+    if (options.diarization) |v| try provider.put("diarization", .{ .bool = v });
+    if (options.max_speakers) |v| try provider.put("max_speakers", .{ .integer = v });
+    if (options.format != .json) try provider.put("format", .{ .string = @tagName(options.format) });
+
     const call_options = provider_types.TranscriptionModelV3CallOptions{
         .audio = audio_data,
         .media_type = media_type,
+        .provider_options = if (provider.count() > 0) provider else null,
         .headers = options.headers,
         .error_diagnostic = options.error_diagnostic,
     };
@@ -286,84 +314,71 @@ fn mediaTypeFromPath(path: []const u8) []const u8 {
     return "audio/mpeg";
 }
 
-/// Parse an SRT timestamp "HH:MM:SS,mmm" to seconds
+/// Parse an SRT timestamp "HH:MM:SS,mmm" to seconds.
 fn parseSrtTimestamp(s: []const u8) ?f64 {
-    // Format: "HH:MM:SS,mmm"
-    if (s.len < 12) return null;
-    const hours = std.fmt.parseFloat(f64, s[0..2]) catch return null;
-    const minutes = std.fmt.parseFloat(f64, s[3..5]) catch return null;
-    const seconds = std.fmt.parseFloat(f64, s[6..8]) catch return null;
-    const millis = std.fmt.parseFloat(f64, s[9..12]) catch return null;
-    return hours * 3600.0 + minutes * 60.0 + seconds + millis / 1000.0;
+    if (s.len != 12 or s[2] != ':' or s[5] != ':' or s[8] != ',') return null;
+    for (s, 0..) |ch, i| {
+        if (i != 2 and i != 5 and i != 8 and !std.ascii.isDigit(ch)) return null;
+    }
+    const hours = std.fmt.parseInt(u32, s[0..2], 10) catch return null;
+    const minutes = std.fmt.parseInt(u32, s[3..5], 10) catch return null;
+    const seconds = std.fmt.parseInt(u32, s[6..8], 10) catch return null;
+    const millis = std.fmt.parseInt(u32, s[9..12], 10) catch return null;
+    if (minutes >= 60 or seconds >= 60) return null;
+    return @as(f64, @floatFromInt(((hours * 60 + minutes) * 60 + seconds) * 1000 + millis)) / 1000;
 }
 
-/// Convert SRT format to segments
+/// Skip malformed or unfinished cues and resume at the next blank line.
+/// The caller owns the returned slice and each segment's text.
 pub fn parseSrt(
     allocator: std.mem.Allocator,
     srt_content: []const u8,
 ) ![]TranscriptionSegment {
     var segments = std.ArrayList(TranscriptionSegment).empty;
-
+    errdefer {
+        for (segments.items) |segment| allocator.free(segment.text);
+        segments.deinit(allocator);
+    }
+    var text = std.ArrayList(u8).empty;
+    defer text.deinit(allocator);
     var lines = std.mem.splitScalar(u8, srt_content, '\n');
-    var current_segment: ?TranscriptionSegment = null;
-    var text_buffer = std.ArrayList(u8).empty;
-    var state: enum { index, timing, text } = .index;
-
-    while (lines.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \r");
-
+    var current: TranscriptionSegment = undefined;
+    var state: enum { index, timing, text, skip } = .index;
+    while (true) {
+        const line = lines.next();
+        const trimmed = std.mem.trim(u8, line orelse "", " \r\t");
         if (trimmed.len == 0) {
-            // Empty line - end of segment
-            if (current_segment) |*seg| {
-                seg.text = try text_buffer.toOwnedSlice(allocator);
-                try segments.append(allocator, seg.*);
-                current_segment = null;
+            if (state == .text and text.items.len != 0) {
+                try segments.ensureUnusedCapacity(allocator, 1);
+                current.text = try text.toOwnedSlice(allocator);
+                segments.appendAssumeCapacity(current);
             }
+            if (line == null) break;
             state = .index;
             continue;
         }
-
         switch (state) {
             .index => {
-                // Parse segment index
+                state = .skip;
                 const idx = std.fmt.parseInt(u32, trimmed, 10) catch continue;
-                current_segment = TranscriptionSegment{
-                    .id = idx,
-                    .text = "",
-                    .start = 0,
-                    .end = 0,
-                };
-                text_buffer.clearRetainingCapacity();
+                current = .{ .id = idx, .text = "", .start = 0, .end = 0 };
                 state = .timing;
             },
             .timing => {
-                // Parse timing line: "00:00:00,000 --> 00:00:02,500"
-                if (std.mem.indexOf(u8, trimmed, " --> ")) |arrow_pos| {
-                    const start_str = trimmed[0..arrow_pos];
-                    const end_str = trimmed[arrow_pos + 5 ..];
-                    if (current_segment) |*seg| {
-                        seg.start = parseSrtTimestamp(start_str) orelse 0;
-                        seg.end = parseSrtTimestamp(end_str) orelse 0;
-                    }
-                }
+                state = .skip;
+                const pos = std.mem.indexOf(u8, trimmed, " --> ") orelse continue;
+                current.start = parseSrtTimestamp(trimmed[0..pos]) orelse continue;
+                current.end = parseSrtTimestamp(trimmed[pos + 5 ..]) orelse continue;
+                if (current.end < current.start) continue;
                 state = .text;
             },
             .text => {
-                // Accumulate text
-                if (text_buffer.items.len > 0) {
-                    try text_buffer.append(allocator, ' ');
-                }
-                try text_buffer.appendSlice(allocator, trimmed);
+                if (text.items.len > 0) try text.append(allocator, ' ');
+                try text.appendSlice(allocator, trimmed);
             },
+            .skip => {},
         }
     }
-
-    // Handle last segment
-    if (current_segment) |*seg| {
-        seg.text = try text_buffer.toOwnedSlice(allocator);
-        try segments.append(allocator, seg.*);
-    }
-
     return segments.toOwnedSlice(allocator);
 }
 
