@@ -1,8 +1,5 @@
-// Luma AI Provider for Zig AI SDK
-//
-// This module provides Luma AI API integration including:
-// - Image generation (Dream Machine)
-// - Video generation
+//! Luma provider configuration and image model metadata.
+//! Image and video generation are unavailable in this module.
 
 pub const provider = @import("luma-provider.zig");
 pub const LumaProvider = provider.LumaProvider;

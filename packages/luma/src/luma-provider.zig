@@ -255,3 +255,15 @@ test "LumaProvider settings default http_client is null" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "Luma model metadata does not imply a callable image model" {
+    var mock = provider_utils.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+    var provider = createLumaWithSettings(std.testing.allocator, .{ .http_client = mock.asInterface() });
+    defer provider.deinit();
+    const metadata = provider.imageModel("photon-1");
+    try std.testing.expectEqualStrings("photon-1", metadata.getModelId());
+    const result = provider.asProvider().imageModel("photon-1");
+    try std.testing.expectEqual(error.NoSuchModel, result.failure);
+    try std.testing.expectEqual(0, mock.requestCount());
+}

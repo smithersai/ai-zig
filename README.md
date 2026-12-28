@@ -4,7 +4,7 @@ A comprehensive AI SDK for Zig, ported from the Vercel AI SDK. This SDK provides
 
 ## Features
 
-- **Multiple Providers**: Support for 30+ AI providers
+- **Multiple providers** share common model and transport interfaces.
 - **Streaming**: Callback-based streaming for real-time responses
 - **Tool Calling**: Full support for function/tool calling
 - **Structured Output**: Generate structured JSON objects
@@ -17,45 +17,25 @@ A comprehensive AI SDK for Zig, ported from the Vercel AI SDK. This SDK provides
 - **Testable**: MockHttpClient for unit testing without network calls
 - **Type-Erased HTTP**: Pluggable HTTP client interface via vtables
 
-## Supported Providers
+## Provider capabilities
 
-### Language Models
-- **OpenAI** - GPT-4, GPT-4o, o1, o3
-- **Anthropic** - Claude 3.5, Claude 4
-- **Google** - Gemini 2.0, Gemini 1.5
-- **Google Vertex AI** - Gemini on Vertex
-- **Azure OpenAI** - Azure-hosted OpenAI models
-- **Amazon Bedrock** - Claude, Titan, Llama
-- **Mistral** - Mistral Large, Codestral
-- **Cohere** - Command R+
-- **Groq** - Llama, Mixtral (fast inference)
-- **DeepSeek** - DeepSeek Chat, Reasoner
-- **xAI** - Grok
-- **Perplexity** - Online search models
-- **Together AI** - Various open models
-- **Fireworks** - Fast inference
-- **Cerebras** - Fast inference
-- **DeepInfra** - Various open models
-- **Replicate** - Model hosting
-- **HuggingFace** - Inference API
-- **OpenAI Compatible** - Any OpenAI-compatible API
+A provider module can expose model IDs or request builders before it can send requests. The following table groups the operations that have a transport implementation. Supply the provider settings and HTTP client required by the adapter. The SDK tests use offline fixtures.
 
-### Image Generation
-- **OpenAI** - DALL-E 3
-- **Fal** - FLUX, Stable Diffusion
-- **Luma** - Dream Machine
-- **Black Forest Labs** - FLUX Pro/Dev/Schnell
-- **Replicate** - Various models
+| Operation | Provider modules |
+| --- | --- |
+| Chat | OpenAI, Azure OpenAI, Anthropic, Google, Google Vertex AI, Mistral |
+| OpenAI-compatible chat | OpenAI Compatible, Groq, DeepSeek, xAI, Perplexity, Together AI, Fireworks, Cerebras, DeepInfra, Hugging Face |
+| Embeddings | OpenAI, Azure OpenAI, Google, Google Vertex AI, Mistral, Amazon Bedrock, Cohere, OpenAI Compatible, Together AI, Fireworks, DeepInfra |
+| Image generation | OpenAI, Azure OpenAI, Google Vertex AI |
+| Speech synthesis and transcription | OpenAI, Azure OpenAI |
+| Transcription through the concrete model | Groq |
+| Reranking through the concrete model | Cohere |
 
-### Speech & Audio
-- **OpenAI** - TTS, Whisper
-- **ElevenLabs** - High-quality TTS
-- **LMNT** - Aurora, Blizzard voices
-- **Hume** - Empathic voice
-- **Deepgram** - Nova 2, Aura TTS
-- **AssemblyAI** - Transcription + LeMUR
-- **Gladia** - Transcription
-- **Rev AI** - Transcription
+Streaming support varies by adapter. The OpenAI-compatible chat adapter returns `UnsupportedStreaming`, including for xAI. Amazon Bedrock and Cohere chat return `UnsupportedGeneration` for ordinary calls and `UnsupportedStreaming` for streaming calls.
+
+### Modules with configuration or request helpers only
+
+AssemblyAI, Black Forest Labs, Deepgram, ElevenLabs, Fal, Gladia, Hume, LMNT, Luma, Replicate and Rev AI have no generation transport in this SDK. Their generic provider factories do not return callable models. For example, `LumaProvider.imageModel` exposes model metadata, while `asProvider().imageModel` returns `NoSuchModel`. Luma image and video generation are unavailable.
 
 ## Installation
 
