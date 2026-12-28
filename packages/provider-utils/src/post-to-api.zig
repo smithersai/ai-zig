@@ -131,6 +131,7 @@ pub fn postJsonToApi(
             .headers = headers_list.items,
             .body = body,
             .timeout_ms = options.timeout_ms,
+            .abort_signal = options.abort_signal,
             .max_response_size = options.max_response_size,
         },
         allocator,
@@ -253,6 +254,7 @@ pub fn postToApi(
             .headers = headers_list.items,
             .body = options.body,
             .timeout_ms = options.timeout_ms,
+            .abort_signal = options.abort_signal,
             .max_response_size = options.max_response_size,
         },
         allocator,
@@ -387,6 +389,7 @@ pub fn postJsonToApiStreaming(
             .headers = headers_list.items,
             .body = body,
             .timeout_ms = options.timeout_ms,
+            .abort_signal = options.abort_signal,
             .max_response_size = options.max_response_size,
         },
         allocator,
@@ -593,4 +596,50 @@ test "streaming API enforces a cumulative size limit even when the transport ign
         try std.testing.expectEqual(@as(usize, @intFromBool(limit == 7)), capture.completed);
         try std.testing.expectEqual(@as(usize, @intFromBool(limit == 3)), capture.errors);
     }
+}
+
+test "POST abort and zero timeout reject before dispatch for both response modes" {
+    const Capture = struct {
+        canceled: usize = 0,
+        timed_out: usize = 0,
+        fn success(_: ?*anyopaque, _: ApiResponse) void {}
+        fn chunk(_: ?*anyopaque, _: []const u8) void {}
+        fn complete(_: ?*anyopaque) void {}
+        fn fail(ctx: ?*anyopaque, err: ApiError) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, err.info.message(), "Canceled")) self.canceled += 1;
+            if (std.mem.eql(u8, err.info.message(), "Timeout")) self.timed_out += 1;
+        }
+    };
+    const allocator = std.testing.allocator;
+    var mock = mock_client_mod.MockHttpClient.init(allocator);
+    defer mock.deinit();
+    var capture: Capture = .{};
+    const callbacks: ApiCallbacks = .{ .ctx = &capture, .on_success = Capture.success, .on_error = Capture.fail };
+    var signal: std.Io.Event = .unset;
+    signal.set(std.testing.io);
+    for ([_]bool{ true, false }) |abort| {
+        const options: PostJsonToApiOptions = .{
+            .url = "fixture",
+            .body = .{ .string = "x" },
+            .abort_signal = if (abort) &signal else null,
+            .timeout_ms = if (abort) null else 0,
+        };
+        postToApi(mock.asInterface(), .{
+            .url = options.url,
+            .body = "x",
+            .abort_signal = options.abort_signal,
+            .timeout_ms = options.timeout_ms,
+        }, allocator, callbacks);
+        postJsonToApi(mock.asInterface(), options, allocator, callbacks);
+        postJsonToApiStreaming(mock.asInterface(), options, allocator, .{
+            .ctx = &capture,
+            .on_chunk = Capture.chunk,
+            .on_complete = Capture.complete,
+            .on_error = Capture.fail,
+        });
+    }
+    try std.testing.expectEqual(0, mock.requestCount());
+    try std.testing.expectEqual(3, capture.canceled);
+    try std.testing.expectEqual(3, capture.timed_out);
 }

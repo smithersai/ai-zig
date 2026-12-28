@@ -54,7 +54,10 @@ pub const HttpClient = struct {
         url: []const u8,
         headers: []const Header,
         body: ?[]const u8 = null,
+        /// Optional end-to-end deadline. Zero expires before dispatch.
         timeout_ms: ?u64 = null,
+        /// The caller owns this event for the duration of the request.
+        abort_signal: ?*std.Io.Event = null,
         /// Maximum allowed response body size in bytes. null = no limit.
         max_response_size: ?usize = null,
     };
@@ -177,6 +180,7 @@ pub const HttpClient = struct {
         on_error: *const fn (ctx: ?*anyopaque, err: HttpError) void,
         ctx: ?*anyopaque,
     ) void {
+        if (preflight(req)) |err| return on_error(ctx, err);
         self.vtable.request(self.impl, req, allocator, on_response, on_error, ctx);
     }
 
@@ -187,7 +191,16 @@ pub const HttpClient = struct {
         allocator: std.mem.Allocator,
         callbacks: StreamCallbacks,
     ) void {
+        if (preflight(req)) |err| return callbacks.on_error(callbacks.ctx, err);
         self.vtable.requestStreaming(self.impl, req, allocator, callbacks);
+    }
+
+    fn preflight(req: Request) ?HttpError {
+        if (req.abort_signal) |signal| {
+            if (signal.isSet()) return .{ .kind = .aborted, .message = "Canceled" };
+        }
+        if (req.timeout_ms == 0) return .{ .kind = .timeout, .message = "Timeout" };
+        return null;
     }
 
     /// Cancel an ongoing request (if supported)
