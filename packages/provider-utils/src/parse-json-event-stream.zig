@@ -6,6 +6,8 @@ const parse_json = @import("parse-json.zig");
 /// Parses text/event-stream format and extracts JSON data payloads.
 pub const EventSourceParser = struct {
     buffer: std.ArrayList(u8),
+    /// Prefix of the buffered partial line already checked for CR and LF.
+    scanned: usize = 0,
     data_buffer: std.ArrayList(u8),
     event_type: ?[]const u8,
     has_data_field: bool,
@@ -50,6 +52,7 @@ pub const EventSourceParser = struct {
     /// Reset the parser state for reuse
     pub fn reset(self: *Self) void {
         self.buffer.clearRetainingCapacity();
+        self.scanned = 0;
         self.data_buffer.clearRetainingCapacity();
         self.has_data_field = false;
         self.skip_next_lf = false;
@@ -92,15 +95,23 @@ pub const EventSourceParser = struct {
         // Process complete lines, then remove them from the buffer in one move
         var consumed: usize = 0;
         defer {
-            const rest = self.buffer.items[consumed..];
-            std.mem.copyForwards(u8, self.buffer.items[0..rest.len], rest);
-            self.buffer.shrinkRetainingCapacity(rest.len);
+            if (consumed != 0) {
+                const rest = self.buffer.items[consumed..];
+                std.mem.copyForwards(u8, self.buffer.items[0..rest.len], rest);
+                self.buffer.shrinkRetainingCapacity(rest.len);
+            }
         }
-        while (self.findLineEnd(consumed)) |line_end| {
+        // Keep the full line for processLine, but search only the new bytes.
+        // If processing fails, the retained tail may still contain complete lines.
+        var search_from = self.scanned;
+        self.scanned = 0;
+        while (self.findLineEnd(search_from)) |line_end| {
             const line = self.buffer.items[consumed..line_end.end];
             consumed = line_end.next;
+            search_from = consumed;
             try self.processLine(line, on_event, ctx);
         }
+        self.scanned = self.buffer.items.len - consumed;
     }
 
     const LineEnd = struct {
@@ -620,6 +631,25 @@ test "EventSourceParser chunked input" {
 
     try std.testing.expectEqual(@as(usize, 1), events.items.len);
     try std.testing.expectEqualStrings("hello world", events.items[0]);
+}
+
+test "EventSourceParser resets after a partial line and keeps subsequent split data" {
+    var parser = EventSourceParser.init(std.testing.allocator);
+    defer parser.deinit();
+    const Check = struct {
+        fn onEvent(ctx: ?*anyopaque, event: EventSourceParser.Event) void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, event.data, "new")) count.* += 1;
+        }
+    };
+    var count: usize = 0;
+    try parser.feed("data: unfinished line", Check.onEvent, &count);
+    parser.reset();
+    try parser.feed("data: n", Check.onEvent, &count);
+    try parser.feed("", Check.onEvent, &count);
+    try parser.feed("ew\r", Check.onEvent, &count);
+    try parser.feed("\n\r\n", Check.onEvent, &count);
+    try std.testing.expectEqual(@as(usize, 1), count);
 }
 
 test "EventSourceParser reset" {

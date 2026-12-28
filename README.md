@@ -247,6 +247,14 @@ zig build test-examples
 zig build run-example
 ```
 
+Run `zig build bench -Doptimize=ReleaseFast` to benchmark the offline SSE
+parser. Each batch feeds 32 events with 8 KiB text fields in 64-byte chunks,
+4 KiB chunks or whole frames. Callbacks verify the event type, payload and
+count, including suppression of the final markers. After warming up once,
+the benchmark reports nine samples and the median nanoseconds per batch.
+`buffer_bytes` sums the retained capacities of the line and data buffers.
+Compare runs on the same machine and Zig version.
+
 ## Architecture
 
 The SDK uses several key patterns:

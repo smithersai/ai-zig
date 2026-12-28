@@ -309,6 +309,17 @@ pub fn build(b: *std.Build) void {
     revai_mod.addImport("provider", provider_mod);
     revai_mod.addImport("provider-utils", provider_utils_mod);
 
+    const benchmark = b.addExecutable(.{
+        .name = "bench-sse",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/bench-sse.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    benchmark.root_module.addImport("provider-utils", provider_utils_mod);
+    b.step("bench", "Benchmark offline event stream parsing").dependOn(&b.addRunArtifact(benchmark).step);
+
     // Test step
     const test_step = b.step("test", "Run unit tests");
 
