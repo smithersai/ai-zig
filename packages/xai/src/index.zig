@@ -2,9 +2,9 @@
 //
 // This module provides xAI (Grok) API integration including:
 // - Chat models (grok-2, grok-2-mini, etc.)
-// - Image models
-// - Responses API for agentic tool calling
 // - OpenAI-compatible API format
+//
+// Image models and the Responses API are not currently supported.
 
 pub const provider = @import("xai-provider.zig");
 pub const XaiProvider = provider.XaiProvider;

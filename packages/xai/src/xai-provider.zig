@@ -105,7 +105,9 @@ fn getApiKeyFromEnv() ?[]const u8 {
     return getenv("XAI_API_KEY");
 }
 
-/// Caller owns the returned HashMap and must call deinit() when done.
+/// `allocator` should be an arena that outlives the returned map. The map mixes
+/// allocated, static and borrowed values, and its deinit() frees none of them;
+/// the allocated Authorization value is released with the arena.
 fn getHeadersFn(config: *const openai_compat.OpenAICompatibleConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
@@ -450,6 +452,9 @@ test "XaiProvider model with special characters in id" {
 }
 
 test "getHeadersFn creates headers with Content-Type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
     const config = openai_compat.OpenAICompatibleConfig{
         .provider = "xai.chat",
         .base_url = "https://api.x.ai/v1",
@@ -457,12 +462,29 @@ test "getHeadersFn creates headers with Content-Type" {
         .http_client = null,
     };
 
-    var headers = try getHeadersFn(&config, std.testing.allocator);
+    var headers = try getHeadersFn(&config, arena.allocator());
     defer headers.deinit();
 
     const content_type = headers.get("Content-Type");
     try std.testing.expect(content_type != null);
     try std.testing.expectEqualStrings("application/json", content_type.?);
+}
+
+test "getHeadersFn creates Authorization from configured API key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const config = openai_compat.OpenAICompatibleConfig{
+        .provider = "xai.chat",
+        .base_url = "https://api.x.ai/v1",
+        .headers_fn = getHeadersFn,
+        .api_key = "test-key",
+        .http_client = null,
+    };
+
+    const headers = try getHeadersFn(&config, arena.allocator());
+    const authorization = headers.get("Authorization") orelse return error.MissingAuthorization;
+    try std.testing.expectEqualStrings("Bearer test-key", authorization);
 }
 
 test "XaiProvider languageModel uses correct base_url" {
