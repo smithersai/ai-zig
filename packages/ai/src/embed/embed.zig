@@ -154,6 +154,7 @@ pub fn embed(
     const values = [_][]const u8{options.value};
     const call_options = provider_types.EmbeddingModelCallOptions{
         .values = &values,
+        .headers = options.headers,
         .error_diagnostic = options.error_diagnostic,
     };
 
@@ -253,6 +254,7 @@ pub fn embedMany(
 
         const call_options = provider_types.EmbeddingModelCallOptions{
             .values = batch,
+            .headers = options.headers,
             .error_diagnostic = options.error_diagnostic,
         };
 
@@ -491,11 +493,12 @@ test "embed returns embeddings from mock provider" {
     try std.testing.expectEqualStrings("mock-embedding", result.response.model_id);
 }
 
-test "embedMany batches requests per provider limits" {
+test "embed and embedMany forward headers on each provider call within batch limits" {
     const MockBatchEmbeddingModel = struct {
         const Self = @This();
 
         call_count: u32 = 0,
+        with_header: u32 = 0,
 
         pub fn getProvider(_: *const Self) []const u8 {
             return "mock";
@@ -529,6 +532,9 @@ test "embedMany batches requests per provider limits" {
             ctx: ?*anyopaque,
         ) void {
             self.call_count += 1;
+            if (options.headers) |headers| {
+                if (std.mem.eql(u8, headers.get("X-Trace") orelse "", "embedding")) self.with_header += 1;
+            }
 
             // Return one embedding per input value
             const embeddings = alloc.alloc(provider_types.EmbeddingModelV3Embedding, options.values.len) catch {
@@ -559,10 +565,14 @@ test "embedMany batches requests per provider limits" {
     var mock = MockBatchEmbeddingModel{};
     var model = provider_types.asEmbeddingModel(MockBatchEmbeddingModel, &mock);
 
+    var headers = std.StringHashMap([]const u8).init(std.testing.allocator);
+    defer headers.deinit();
+    try headers.put("X-Trace", "embedding");
     const values = [_][]const u8{ "hello", "world", "test" };
     const result = try embedMany(std.testing.allocator, .{
         .model = &model,
         .values = &values,
+        .headers = headers,
     });
     // Free all allocated embedding values
     defer {
@@ -572,11 +582,15 @@ test "embedMany batches requests per provider limits" {
         std.testing.allocator.free(result.embeddings);
     }
 
-    // Should have 3 embeddings (currently returns empty - this test should FAIL)
     try std.testing.expectEqual(@as(usize, 3), result.embeddings.len);
 
     // With max 2 per call and 3 values, should require 2 calls
     try std.testing.expectEqual(@as(u32, 2), mock.call_count);
+    try std.testing.expectEqual(2, mock.with_header);
+
+    const single = try embed(std.testing.allocator, .{ .model = &model, .value = "single", .headers = headers });
+    defer std.testing.allocator.free(single.embedding.values);
+    try std.testing.expectEqual(3, mock.with_header);
 
     // Should have model ID from provider
     try std.testing.expectEqualStrings("mock-batch", result.response.model_id);

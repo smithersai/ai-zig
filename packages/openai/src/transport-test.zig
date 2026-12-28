@@ -473,6 +473,28 @@ test "per-call headers replace configured ones regardless of case" {
     try testing.expectEqual(5, client.calls);
 }
 
+test "transcription keeps the requested temperature through multipart serialization" {
+    const Result = sdk.transcription_model.TranscriptionModelV3.GenerateResult;
+    for ([_]f64{ 0.375, 1e-35 }) |temperature| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var client: BorrowedClient = .{ .body = "{\"text\":\"ok\"}", .log = a };
+        var model = openai.OpenAITranscriptionModel.init(testing.allocator, "whisper-1", client.config());
+        var options = sdk.JsonObject.init(a);
+        try options.put("temperature", .{ .float = temperature });
+        var result: ?Result = null;
+        model.asTranscriptionModel().doGenerate(.{
+            .audio = .{ .binary = "audio" },
+            .media_type = "audio/mpeg",
+            .provider_options = options,
+        }, a, capture(Result), &result);
+        try testing.expect(result.? == .success);
+        const field = try std.fmt.allocPrint(a, "name=\"temperature\"\r\n\r\n{d}\r\n", .{temperature});
+        try testing.expect(std.mem.indexOf(u8, client.sent_body, field) != null);
+    }
+}
+
 test "transcription sends exactly the decoded audio bytes in the multipart file" {
     const Result = sdk.transcription_model.TranscriptionModelV3.GenerateResult;
     const header = "name=\"file\"; filename=\"audio.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\n";

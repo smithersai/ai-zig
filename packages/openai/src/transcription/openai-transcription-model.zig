@@ -153,8 +153,7 @@ pub const OpenAITranscriptionModel = struct {
 
             if (opts.get("temperature")) |temp_value| {
                 if (temp_value == .float) {
-                    var temp_buf: [32]u8 = undefined;
-                    const temp_str = std.fmt.bufPrint(&temp_buf, "{d}", .{temp_value.float}) catch "0";
+                    const temp_str = try std.fmt.allocPrint(request_allocator, "{d}", .{temp_value.float});
                     try form_parts.append(request_allocator, .{
                         .name = "temperature",
                         .value = .{ .text = temp_str },
