@@ -69,6 +69,10 @@ exe.root_module.addImport("provider-utils", sdk.module("provider-utils"));
 
 Run `zig build quick-start` in the checkout. This [example](examples/quick-start.zig) sends a request to an in-memory HTTP client and prints `Hello!` without a provider account. The first build downloads the pinned JSON Schema validator. If the dependency is missing, run `zig build --fetch` with network access.
 
+To try these snippets as a consumer, run [`./scripts/check-quick-start.sh`](scripts/check-quick-start.sh) from the repository root. It creates a temporary project, reads the two installation blocks and the example below from this README, builds them together and checks that the program prints `Hello!`.
+
+Update the affected pages in the same change as a [linked test](.smithers/doc-tests.json). [Smithers dependency checks](https://github.com/smithersai/action/blob/9ffe28243c293febcd2731bfdc5abe06d56b2dc0/docs/impact.md)
+
 ```zig
 const std = @import("std");
 const ai = @import("ai");
