@@ -100,14 +100,21 @@ pub fn OwnedResult(comptime T: type) type {
     };
 }
 
-/// Create a user-owned copy of data.
-/// Use this when you need to return data to the user that outlives the request.
+/// Copy a value or the backing storage of a slice. Free a copied slice with
+/// allocator.free(result.get()) or release its response arena. Nested pointers
+/// remain shallow copies and require a type-specific clone to outlive their source.
 pub fn makeUserOwned(
     comptime T: type,
     allocator: std.mem.Allocator,
     data: T,
 ) !UserOwned(T) {
-    _ = allocator;
+    if (@typeInfo(T) == .pointer and @typeInfo(T).pointer.size == .slice) {
+        const pointer = @typeInfo(T).pointer;
+        const alignment = comptime std.mem.Alignment.fromByteUnits(pointer.attrs.@"align" orelse @alignOf(pointer.child));
+        const copy = try allocator.allocWithOptions(pointer.child, data.len, alignment, pointer.sentinel());
+        @memcpy(copy, data);
+        return UserOwned(T).init(copy);
+    }
     return UserOwned(T).init(data);
 }
 
@@ -190,4 +197,27 @@ test "transferOwnership" {
     const transferred = try transferOwnership(u8, &response_arena, original);
 
     try std.testing.expectEqualStrings("original data", transferred);
+}
+
+test "makeUserOwned copies slice storage and preserves sentinels" {
+    var arena = arena_mod.ResponseArena.init(std.testing.allocator);
+    defer arena.deinit();
+    var text = "temporary".*;
+    const plain = try makeUserOwned([]const u8, arena.allocator(), &text);
+    const terminated = try makeUserOwned([:0]const u8, arena.allocator(), &text);
+    @memset(text[0..text.len], 'x');
+    try std.testing.expectEqualStrings("temporary", plain.get());
+    try std.testing.expectEqualStrings("temporary", terminated.get());
+    try std.testing.expectEqual(0, terminated.get()[terminated.get().len]);
+
+    var numbers: [2]u16 align(16) = .{ 1, 2 };
+    const copy = try makeUserOwned([]align(16) u16, arena.allocator(), &numbers);
+    copy.get()[0] = 3;
+    try std.testing.expectEqual(1, numbers[0]);
+}
+
+test "makeUserOwned propagates slice allocation failure and copies scalars by value" {
+    try std.testing.expectError(error.OutOfMemory, makeUserOwned([]const u8, std.testing.failing_allocator, "text"));
+    const number = try makeUserOwned(i32, std.testing.failing_allocator, 42);
+    try std.testing.expectEqual(42, number.get());
 }

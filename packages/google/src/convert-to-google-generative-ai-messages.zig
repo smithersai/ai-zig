@@ -25,6 +25,7 @@ pub fn convertToGoogleGenerativeAIMessages(
     options: ConvertOptions,
 ) !ConvertResult {
     var system_instruction_parts = std.ArrayList(prompt_types.GoogleGenerativeAIPrompt.SystemInstruction.TextPart).empty;
+    defer system_instruction_parts.deinit(allocator);
     var contents = std.ArrayList(prompt_types.GoogleGenerativeAIContent).empty;
     var system_messages_allowed = true;
 
@@ -40,6 +41,17 @@ pub fn convertToGoogleGenerativeAIMessages(
                 system_messages_allowed = false;
 
                 var parts = std.ArrayList(prompt_types.GoogleGenerativeAIContentPart).empty;
+
+                // Gemma has no separate system field. Without a leading text part
+                // to merge into, insert the instructions before the user's files.
+                if (options.is_gemma_model and contents.items.len == 0 and
+                    (msg.content.user.len == 0 or msg.content.user[0] != .text))
+                {
+                    for (system_instruction_parts.items) |instruction| {
+                        try parts.append(allocator, .{ .text = .{ .text = instruction.text } });
+                    }
+                    system_instruction_parts.clearRetainingCapacity();
+                }
 
                 for (msg.content.user) |part| {
                     switch (part) {
@@ -272,6 +284,33 @@ test "convertToGoogleGenerativeAIMessages user message" {
     try std.testing.expect(result.system_instruction == null);
     try std.testing.expectEqual(@as(usize, 1), result.contents.len);
     try std.testing.expectEqualStrings("user", result.contents[0].role);
+}
+
+test "Gemma preserves leading instructions before user files" {
+    const messages = [_]lm.LanguageModelV3Message{
+        .{ .role = .system, .content = .{ .system = "Be concise." } },
+        .{ .role = .system, .content = .{ .system = "Use plain text." } },
+        .{ .role = .user, .content = .{ .user = &.{
+            .{ .file = .{ .media_type = "image/png", .data = .{ .base64 = "YQ==" } } },
+            .{ .text = .{ .text = "Describe this." } },
+        } } },
+    };
+    for ([_]bool{ true, false }) |gemma| {
+        var result = try convertToGoogleGenerativeAIMessages(std.testing.allocator, &messages, .{ .is_gemma_model = gemma });
+        defer freeConvertResult(std.testing.allocator, &result);
+        const parts = result.contents[0].parts;
+        const prefix: usize = if (gemma) 2 else 0;
+        try std.testing.expectEqual(2 + prefix, parts.len);
+        if (gemma) {
+            try std.testing.expect(result.system_instruction == null);
+            try std.testing.expectEqualStrings("Be concise.", parts[0].text.text);
+            try std.testing.expectEqualStrings("Use plain text.", parts[1].text.text);
+        } else {
+            try std.testing.expectEqual(2, result.system_instruction.?.parts.len);
+        }
+        try std.testing.expectEqualStrings("YQ==", parts[prefix].inline_data.data);
+        try std.testing.expectEqualStrings("Describe this.", parts[prefix + 1].text.text);
+    }
 }
 
 test "system instructions must precede every conversational role" {

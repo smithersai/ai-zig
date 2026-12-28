@@ -24,7 +24,13 @@ pub fn parseMistralError(allocator: std.mem.Allocator, json_str: []const u8) !Mi
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
     defer parsed.deinit();
 
+    if (parsed.value != .object) return error.InvalidErrorResponse;
     const obj = parsed.value.object;
+    for ([_][]const u8{ "object", "message", "type" }) |key| {
+        if (obj.get(key)) |value| {
+            if (value != .string) return error.InvalidErrorResponse;
+        }
+    }
 
     // Duplicate strings since parsed data will be freed
     const object_str = if (obj.get("object")) |v| try allocator.dupe(u8, v.string) else try allocator.dupe(u8, "error");
@@ -73,4 +79,15 @@ test "parseMistralError" {
     try std.testing.expectEqualStrings("error", err.object);
     try std.testing.expectEqualStrings("Invalid API key", err.message);
     try std.testing.expectEqualStrings("authentication_error", err.type);
+}
+
+test "parseMistralError rejects invalid shapes and preserves defaults" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "null", "[]", "{\"message\":null}", "{\"message\":42}", "{\"object\":[]}", "{\"type\":false}" }) |json| {
+        try std.testing.expectError(error.InvalidErrorResponse, parseMistralError(allocator, json));
+    }
+    const empty = try parseMistralError(allocator, "{}");
+    defer freeMistralError(allocator, empty);
+    try std.testing.expectEqualStrings("Unknown error", empty.message);
+    try std.testing.expectEqualStrings("unknown", empty.type);
 }

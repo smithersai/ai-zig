@@ -25,6 +25,9 @@ pub const ConvertResult = struct {
 
     /// Any warnings generated during conversion
     warnings: []shared.SharedV3Warning,
+
+    /// Owns nested buffers created during conversion. Prompt strings stay borrowed.
+    _arena: ?std.heap.ArenaAllocator = null,
 };
 
 /// Convert language model prompt to OpenAI chat messages
@@ -32,26 +35,33 @@ pub fn convertToOpenAIChatMessages(
     allocator: std.mem.Allocator,
     options: ConvertOptions,
 ) !ConvertResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const nested = arena.allocator();
     var messages = std.ArrayList(api.OpenAIChatRequest.RequestMessage).empty;
+    defer messages.deinit(allocator);
     var warnings = std.ArrayList(shared.SharedV3Warning).empty;
 
     for (options.prompt) |msg| {
         if (msg.role == .tool) {
             // Every tool call needs its own answer
             for (msg.content.tool) |part| {
-                try messages.append(allocator, try convertToolResult(allocator, part, &warnings));
+                try messages.append(allocator, try convertToolResult(nested, part, &warnings));
             }
             continue;
         }
-        const converted = try convertMessage(allocator, msg, options.system_message_mode);
+        const converted = try convertMessage(nested, msg, options.system_message_mode);
         if (converted) |m| {
             try messages.append(allocator, m);
         }
     }
 
+    const converted_messages = try messages.toOwnedSlice(allocator);
+    errdefer allocator.free(converted_messages);
     return .{
-        .messages = try messages.toOwnedSlice(allocator),
-        .warnings = try warnings.toOwnedSlice(allocator),
+        .messages = converted_messages,
+        .warnings = try allocator.dupe(shared.SharedV3Warning, warnings.items),
+        ._arena = arena,
     };
 }
 
@@ -208,6 +218,7 @@ fn convertUserPart(allocator: std.mem.Allocator, part: lm.language_model_v3_prom
 
 /// Free the converted result
 pub fn freeConvertResult(allocator: std.mem.Allocator, result: *ConvertResult) void {
+    if (result._arena) |arena| arena.deinit();
     allocator.free(result.messages);
     allocator.free(result.warnings);
 }
@@ -222,12 +233,11 @@ test "convertToOpenAIChatMessages system message" {
         },
     };
 
-    const result = try convertToOpenAIChatMessages(allocator, .{
+    var result = try convertToOpenAIChatMessages(allocator, .{
         .prompt = &messages,
         .system_message_mode = .system,
     });
-    defer allocator.free(result.messages);
-    defer allocator.free(result.warnings);
+    defer freeConvertResult(allocator, &result);
 
     try std.testing.expectEqual(@as(usize, 1), result.messages.len);
     try std.testing.expectEqualStrings("system", result.messages[0].role);
@@ -243,12 +253,41 @@ test "convertToOpenAIChatMessages remove system" {
         },
     };
 
-    const result = try convertToOpenAIChatMessages(allocator, .{
+    var result = try convertToOpenAIChatMessages(allocator, .{
         .prompt = &messages,
         .system_message_mode = .remove,
     });
-    defer allocator.free(result.messages);
-    defer allocator.free(result.warnings);
+    defer freeConvertResult(allocator, &result);
 
     try std.testing.expectEqual(@as(usize, 0), result.messages.len);
+}
+
+test "freeConvertResult releases multipart data, joined text and serialized calls" {
+    const messages = [_]lm.LanguageModelV3Message{
+        .{ .role = .user, .content = .{ .user = &.{
+            .{ .text = .{ .text = "Describe" } },
+            .{ .file = .{ .media_type = "image/png", .data = .{ .binary = "abc" } } },
+        } } },
+        .{ .role = .assistant, .content = .{ .assistant = &.{
+            .{ .text = .{ .text = "a" } },
+            .{ .text = .{ .text = "b" } },
+            .{ .text = .{ .text = "c" } },
+            .{ .tool_call = .{ .tool_call_id = "id", .tool_name = "count", .input = .{ .integer = 7 } } },
+        } } },
+    };
+    var result = try convertToOpenAIChatMessages(std.testing.allocator, .{ .prompt = &messages });
+    defer freeConvertResult(std.testing.allocator, &result);
+    try std.testing.expectEqualStrings("abc", result.messages[1].content.?.text);
+    try std.testing.expectEqualStrings("7", result.messages[1].tool_calls.?[0].function.arguments.?);
+}
+
+test "conversion rolls back earlier buffers on an unsupported file" {
+    const messages = [_]lm.LanguageModelV3Message{.{
+        .role = .user,
+        .content = .{ .user = &.{
+            .{ .file = .{ .media_type = "image/png", .data = .{ .binary = "abc" } } },
+            .{ .file = .{ .media_type = "application/pdf", .data = .{ .binary = "pdf" } } },
+        } },
+    }};
+    try std.testing.expectError(error.UnsupportedFileType, convertToOpenAIChatMessages(std.testing.allocator, .{ .prompt = &messages }));
 }
