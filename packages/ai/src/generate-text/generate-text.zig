@@ -341,7 +341,8 @@ pub fn generateText(
         const generated = while (true) {
             diagnostic.* = .{};
             const response = model_call.generate(options.model, call_options, attempt_arena.allocator()) catch |err| {
-                const status = diagnostic.status_code orelse if (diagnostic.kind == .timeout) @as(?u16, 408) else null;
+                if (options.request_context) |ctx| if (ctx.isDone()) return error.Cancelled;
+                const status = if (diagnostic.kind == .timeout) @as(?u16, 408) else diagnostic.status_code;
                 if (!policy.shouldRetry(attempt, status)) return err;
                 _ = attempt_arena.reset(.free_all);
                 try waitForRetry(policy, attempt, options.request_context);

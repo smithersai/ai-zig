@@ -308,7 +308,8 @@ test "chat captures the transport diagnostic before the callback returns" {
     var result: ?sdk.LanguageModelV3.GenerateResult = null;
     model.asLanguageModel().doGenerate(.{ .prompt = &.{}, .error_diagnostic = &diag }, testing.allocator, capture(sdk.LanguageModelV3.GenerateResult), &result);
     try testing.expectEqual(error.ApiCallError, result.?.failure);
-    try testing.expectEqual(.network, diag.kind);
+    try testing.expectEqual(.timeout, diag.kind);
+    try testing.expect(diag.is_retryable);
     try testing.expectEqualStrings("request timed out", diag.message().?);
 }
 

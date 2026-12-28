@@ -75,6 +75,12 @@ test "chat fails on invalid data, transport and HTTP errors" {
     try testing.expectEqual(error.ApiCallError, result.?.failure);
     try testing.expectEqual(.timeout, diag.kind);
     result = null;
+    mock.setError(.{ .kind = .aborted, .message = "stopped", .status_code = 503 });
+    model.doGenerate(options, testing.allocator, capture(Chat.GenerateResult), &result);
+    try testing.expectEqual(error.ApiCallError, result.?.failure);
+    try testing.expect(!diag.is_retryable);
+    try testing.expect(diag.status_code == null);
+    result = null;
     mock.setResponse(.{ .status_code = 429, .body = "{\"error\":{\"message\":\"slow down\"}}" });
     model.doGenerate(options, testing.allocator, capture(Chat.GenerateResult), &result);
     try testing.expect(result.? == .failure);

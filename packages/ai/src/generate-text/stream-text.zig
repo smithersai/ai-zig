@@ -128,7 +128,7 @@ pub const StreamTextOptions = struct {
     /// Maximum number of steps for tool use loops
     max_steps: u32 = 1,
 
-    /// Maximum retries on failure
+    /// Reserved for compatibility. Streaming requests are not retried.
     max_retries: u32 = 2,
 
     /// Context passed to tool execution
@@ -140,7 +140,7 @@ pub const StreamTextOptions = struct {
     /// Request context for timeout/cancellation
     request_context: ?*const @import("../context.zig").RequestContext = null,
 
-    /// Retry policy for automatic retries
+    /// Reserved for compatibility. Streaming requests are not retried.
     retry_policy: ?@import("../retry.zig").RetryPolicy = null,
 
     /// Error diagnostic out-parameter for rich error context on failure.
@@ -384,7 +384,7 @@ const StepBridge = struct {
 
     fn onError(ctx: ?*anyopaque, err: anyerror) void {
         const self: *StepBridge = @ptrCast(@alignCast(ctx.?));
-        self.fail(err);
+        if (!self.stopped()) self.fail(err);
     }
 
     fn onComplete(ctx: ?*anyopaque, _: ?LanguageModelV3.StreamCompleteInfo) void {

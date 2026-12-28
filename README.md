@@ -26,7 +26,7 @@ A provider module can expose model IDs or request builders before it can send re
 | Chat | OpenAI, Azure OpenAI, Anthropic, Google, Google Vertex AI, Mistral |
 | OpenAI-compatible chat | OpenAI Compatible, Groq, DeepSeek, xAI, Perplexity, Together AI, Fireworks, Cerebras, DeepInfra, Hugging Face |
 | Embeddings | OpenAI, Azure OpenAI, Google, Google Vertex AI, Mistral, Amazon Bedrock, Cohere, OpenAI Compatible, Together AI, Fireworks, DeepInfra |
-| Image generation | OpenAI, Azure OpenAI, Google Vertex AI |
+| Image generation | OpenAI, Azure OpenAI, Google, Google Vertex AI |
 | Speech synthesis and transcription | OpenAI, Azure OpenAI |
 | Transcription through the concrete model | Groq |
 | Reranking through the concrete model | Cohere |
@@ -105,7 +105,13 @@ pub fn main(init: std.process.Init) !void {
 allow one additional attempt for a timeout, HTTP 408, 429 or 5xx response.
 An explicit `.retry_policy` takes precedence over `.max_retries` and controls
 backoff and jitter. Providers must supply an error diagnostic to trigger a retry.
-An extra attempt can incur a charge. Completed tools do not run again.
+An extra attempt can incur a charge. A retry repeats only the failed model call.
+`streamText` never replays a stream. Its retry fields remain for compatibility.
+
+A `RequestContext` stops generation at model and tool boundaries, during
+retry backoff and between stream callbacks. It cannot interrupt a blocked
+provider call. For cancellation during HTTP I/O, use the request controls
+described under [HTTP Client Interface](#http-client-interface).
 
 ### Structured output
 
@@ -207,7 +213,7 @@ var result = try ai.generateText(allocator, .{
 defer result.deinit(allocator);
 ```
 
-Tools run while steps remain, and their results are sent back to the model. A call to a tool without `execute` ends the loop and is returned in `result.tool_calls`. `streamText` accepts the same options.
+Tools run while steps remain, and their results are sent back to the model. A call to a tool without `execute` ends the loop and is returned in `result.tool_calls`. `streamText` accepts the same tool settings.
 
 ## Embeddings Example
 
@@ -215,10 +221,11 @@ Tools run while steps remain, and their results are sent back to the model. A ca
 const embed = @import("ai").embed;
 
 // Generate embedding
-const result = try embed(allocator, .{
+var result = try embed(allocator, .{
     .model = &embedding_model,
     .value = "Hello, world!",
 });
+defer result.deinit(allocator);
 
 // Calculate similarity
 const similarity = ai.cosineSimilarity(result.embedding.values, other_embedding);
@@ -246,33 +253,37 @@ The SDK uses several key patterns:
 
 1. **Arena Allocators**: Request-scoped memory management
 2. **Vtable Pattern**: Interface abstraction for models and HTTP clients
-3. **Callback-based Streaming**: Non-blocking I/O with SSE parsing
+3. **Callback-based Streaming** with SSE parsing and synchronous completion
 4. **Provider Abstraction**: Unified interface across providers
 5. **Type-Erased HTTP**: Pluggable `HttpClient` interface for real and mock implementations
 
 ### HTTP Client Interface
 
-The SDK uses a type-erased HTTP client interface that allows dependency injection:
+OpenAI chat requires an HTTP client. `createOpenAI(allocator)` leaves it unset.
+To use Zig's standard HTTP client, pass its interface in the provider settings.
+Keep the client alive until all provider calls have returned.
 
 ```zig
 const provider_utils = @import("provider-utils");
-
-// Use the standard HTTP client (default)
-var provider = openai.createOpenAI(allocator);
-
-// Or inject a mock client for testing
-var mock = provider_utils.MockHttpClient.init(allocator);
-defer mock.deinit();
-
-mock.setResponse(.{
-    .status_code = 200,
-    .body = "{\"choices\":[{\"message\":{\"content\":\"Hello!\"}}]}",
-});
-
+var http = provider_utils.createStdHttpClient(allocator);
+defer http.deinit();
 var provider = openai.createOpenAIWithSettings(allocator, .{
-    .http_client = mock.asInterface(),
+    .http_client = http.asInterface(),
 });
+defer provider.deinit();
 ```
+
+For direct `HttpClient.Request` calls and the `postToApi`, `postJsonToApi` and
+`postJsonToApiStreaming` helpers, set `timeout_ms` or pass an `abort_signal`
+pointing to a `std.Io.Event`. A zero timeout or an already set event prevents
+dispatch. Keep the event alive until the call returns.
+
+The standard client uses a concurrent I/O task for these options. Its response
+and stream callbacks can run on that task. The call waits for it to finish.
+A custom I/O backend must support concurrency and cancellation. Without either
+option the standard client runs inline and observes `cancel()` at I/O and
+callback boundaries. Calling `cancel()` affects all active requests on the
+client. Use a separate event to cancel just one request.
 
 ## Memory Management
 
@@ -341,34 +352,16 @@ zig-ai-sdk/
 The SDK includes comprehensive unit tests for all providers:
 
 ```bash
-# Run all tests
+# Run all offline tests
 zig build test
 ```
 
 ### MockHttpClient
 
-For unit testing provider implementations without network calls:
+The [quick start](#quick-start) exercises a complete mock request. After
+`generateText` returns, inspect the recorded request before freeing the mock.
 
 ```zig
-const allocator = std.testing.allocator;
-
-var mock = provider_utils.MockHttpClient.init(allocator);
-defer mock.deinit();
-
-// Configure expected response
-mock.setResponse(.{
-    .status_code = 200,
-    .body = "{\"id\":\"123\",\"choices\":[...]}",
-});
-
-// Pass to provider
-var provider = openai.createOpenAIWithSettings(allocator, .{
-    .http_client = mock.asInterface(),
-});
-
-// Make request...
-
-// Verify request was made correctly
 const req = mock.lastRequest().?;
 try std.testing.expectEqualStrings("POST", req.method.toString());
 ```

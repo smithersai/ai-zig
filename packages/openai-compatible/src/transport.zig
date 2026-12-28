@@ -55,11 +55,8 @@ pub fn postJson(
         fn fail(ctx: ?*anyopaque, err: HttpClient.HttpError) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (self.diag) |d| {
-                d.kind = if (err.kind == .timeout) .timeout else .network;
-                d.status_code = err.status_code;
+                err.writeDiagnostic(d, d.provider);
                 d.is_retryable = err.isRetryable();
-                d.setMessage(err.message);
-                if (err.response_body) |data| d.setResponseBody(data);
             }
             self.result = error.ApiCallError;
         }

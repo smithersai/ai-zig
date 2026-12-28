@@ -1290,3 +1290,35 @@ test "generateText retry budget works without an external diagnostic and honors 
     try testing.expectError(error.Cancelled, ai.generateText(testing.allocator, options));
     try scripted.expectCalls(1);
 }
+
+test "cancellation wins over a simultaneous provider failure even without retry budget" {
+    var request = ai.RequestContext.init(testing.allocator);
+    defer request.deinit();
+    var scripted = ScriptedModel{ .replies = &.{}, .initial_failures = &.{503}, .cancel_on_reply = &request };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    try testing.expectError(error.Cancelled, ai.generateText(testing.allocator, .{
+        .model = &model,
+        .prompt = "Go",
+        .request_context = &request,
+    }));
+    try scripted.expectCalls(1);
+
+    var stream_request = ai.RequestContext.init(testing.allocator);
+    defer stream_request.deinit();
+    scripted.cancel_on_reply = &stream_request;
+    var log: StreamLog = .{};
+    defer log.deinit();
+    const result = try ai.streamText(testing.allocator, .{
+        .model = &model,
+        .prompt = "Go",
+        .request_context = &stream_request,
+        .callbacks = .{ .on_part = StreamLog.onPart, .on_error = StreamLog.onError, .on_complete = StreamLog.onComplete, .context = &log },
+    });
+    defer {
+        result.deinit();
+        testing.allocator.destroy(result);
+    }
+    try scripted.expectCalls(2);
+    try testing.expectEqual(@as(?anyerror, error.Cancelled), log.failure);
+    try testing.expect(!result.is_complete);
+}

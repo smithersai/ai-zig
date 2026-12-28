@@ -188,3 +188,34 @@ test "Replicate provider interface" {
 
     try testing.expectEqualStrings("replicate", provider.getProvider());
 }
+
+test "generateText retries native timeouts but never replays an aborted HTTP request" {
+    const ai = @import("ai");
+    const utils = @import("provider-utils");
+    var mock = utils.MockHttpClient.init(testing.allocator);
+    defer mock.deinit();
+    var provider = @import("openai").createOpenAIWithSettings(testing.allocator, .{
+        .api_key = "mock",
+        .http_client = mock.asInterface(),
+    });
+    defer provider.deinit();
+    var chat = provider.languageModel("gpt-4o");
+    var model = chat.asLanguageModel();
+    var diagnostic: @import("provider").ErrorDiagnostic = .{};
+    const options: ai.GenerateTextOptions = .{
+        .model = &model,
+        .prompt = "Go",
+        .retry_policy = .{ .max_retries = 1, .initial_delay_ms = 0, .jitter = false },
+        .error_diagnostic = &diagnostic,
+    };
+    mock.setError(.{ .kind = .timeout, .message = "timed out" });
+    try testing.expectError(error.ModelError, ai.generateText(testing.allocator, options));
+    try testing.expectEqual(2, mock.requestCount());
+    try testing.expectEqual(.timeout, diagnostic.kind);
+
+    mock.setError(.{ .kind = .aborted, .message = "stopped", .status_code = 503 });
+    try testing.expectError(error.ModelError, ai.generateText(testing.allocator, options));
+    try testing.expectEqual(3, mock.requestCount());
+    try testing.expect(!diagnostic.is_retryable);
+    try testing.expect(diagnostic.status_code == null);
+}

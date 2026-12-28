@@ -21,6 +21,7 @@ pub fn postEventStream(
     on_event: *const fn (ctx: ?*anyopaque, event: EventSourceParser.Event) void,
     ctx: ?*anyopaque,
 ) !void {
+    if (request.diagnostic) |diagnostic| diagnostic.* = .{};
     var headers = std.ArrayList(HttpClient.Header).empty;
     defer headers.deinit(allocator);
     var iter = request.headers.iterator();
@@ -106,14 +107,47 @@ const State = struct {
     fn onError(ctx: ?*anyopaque, err: HttpClient.HttpError) void {
         const self = from(ctx);
         if (self.request.diagnostic) |diagnostic| {
-            diagnostic.provider = self.request.provider;
-            diagnostic.kind = .network;
-            diagnostic.setMessage(err.message);
-            if (err.status_code) |code| {
-                diagnostic.status_code = code;
-                diagnostic.classifyStatus();
-            }
+            err.writeDiagnostic(diagnostic, self.request.provider);
         }
         self.failure = error.ApiCallError;
     }
 };
+
+test "transport diagnostics preserve timeouts and drop stale retry status on cancellation and success" {
+    const Mock = @import("http/mock-client.zig").MockHttpClient;
+    const Ignore = struct {
+        fn event(_: ?*anyopaque, _: EventSourceParser.Event) void {}
+    };
+    const allocator = std.testing.allocator;
+    var mock = Mock.init(allocator);
+    defer mock.deinit();
+    var diagnostic = ErrorDiagnostic{};
+    const request: EventStreamRequest = .{
+        .provider = "fixture",
+        .url = "fixture",
+        .body = "{}",
+        .headers = std.StringHashMap([]const u8).init(allocator),
+        .diagnostic = &diagnostic,
+    };
+    mock.setResponse(.{ .status_code = 429, .body = "retry" });
+    try std.testing.expectError(error.ApiCallError, postEventStream(mock.asInterface(), allocator, request, Ignore.event, null));
+    try std.testing.expect(diagnostic.is_retryable);
+    try std.testing.expectEqualStrings("retry", diagnostic.responseBody().?);
+
+    mock.setError(.{ .kind = .timeout, .message = "timed out" });
+    try std.testing.expectError(error.ApiCallError, postEventStream(mock.asInterface(), allocator, request, Ignore.event, null));
+    try std.testing.expectEqual(.timeout, diagnostic.kind);
+    try std.testing.expect(diagnostic.is_retryable);
+    try std.testing.expect(diagnostic.status_code == null);
+    try std.testing.expect(diagnostic.responseBody() == null);
+
+    mock.setError(.{ .kind = .aborted, .message = "stopped", .status_code = 503 });
+    try std.testing.expectError(error.ApiCallError, postEventStream(mock.asInterface(), allocator, request, Ignore.event, null));
+    try std.testing.expect(!diagnostic.is_retryable);
+    try std.testing.expect(diagnostic.status_code == null);
+
+    mock.setResponse(.{ .body = "" });
+    try postEventStream(mock.asInterface(), allocator, request, Ignore.event, null);
+    try std.testing.expectEqual(.none, diagnostic.kind);
+    try std.testing.expect(diagnostic.message() == null);
+}

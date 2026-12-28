@@ -44,13 +44,7 @@ const ResponseCapture = struct {
     fn onError(ctx: ?*anyopaque, err: http.HttpClient.HttpError) void {
         const self: *ResponseCapture = @ptrCast(@alignCast(ctx.?));
         if (self.diagnostic) |diag| {
-            diag.provider = self.provider;
-            diag.kind = .network;
-            diag.setMessage(err.message);
-            if (err.status_code) |code| {
-                diag.status_code = code;
-                diag.classifyStatus();
-            }
+            err.writeDiagnostic(diag, self.provider);
         }
         self.result = error.ApiCallError;
     }

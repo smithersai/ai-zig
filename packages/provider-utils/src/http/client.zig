@@ -143,9 +143,26 @@ pub const HttpClient = struct {
             unknown,
         };
 
+        /// Copy borrowed transport details before the callback returns.
+        /// A canceled operation must not inherit a retry from a response status.
+        pub fn writeDiagnostic(self: HttpError, diagnostic: *@import("provider").ErrorDiagnostic, provider: ?[]const u8) void {
+            diagnostic.* = .{
+                .provider = provider,
+                .kind = .network,
+                .status_code = if (self.kind == .aborted) null else self.status_code,
+            };
+            diagnostic.setMessage(self.message);
+            if (self.response_body) |body| diagnostic.setResponseBody(body);
+            if (self.kind == .timeout) {
+                diagnostic.kind = .timeout;
+                diagnostic.is_retryable = true;
+            } else diagnostic.classifyStatus();
+        }
+
         /// Check if the error is retryable
         pub fn isRetryable(self: HttpError) bool {
             return switch (self.kind) {
+                .aborted => false,
                 .timeout, .connection_failed, .server_error => true,
                 else => {
                     if (self.status_code) |code| {
