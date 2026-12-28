@@ -76,6 +76,17 @@ pub const DeepgramTranscriptionModel = struct {
         return "deepgram.transcription";
     }
 
+    /// Percent-encode each UTF-8 byte except URI unreserved characters.
+    fn writeParam(writer: *std.Io.Writer, key: []const u8, value: []const u8) !void {
+        const hex = "0123456789ABCDEF";
+        try writer.writeAll(key);
+        try writer.writeByte('=');
+        for (value) |byte| switch (byte) {
+            'a'...'z', 'A'...'Z', '0'...'9', '-', '.', '_', '~' => try writer.writeByte(byte),
+            else => try writer.writeAll(&.{ '%', hex[byte >> 4], hex[byte & 0xf] }),
+        };
+    }
+
     /// Build query parameters for transcription
     pub fn buildQueryParams(
         self: *const Self,
@@ -85,10 +96,10 @@ pub const DeepgramTranscriptionModel = struct {
         defer params.deinit();
         const writer = &params.writer;
 
-        try writer.print("model={s}", .{self.model_id});
+        try writeParam(writer, "model", self.model_id);
 
         if (options.language) |l| {
-            try writer.print("&language={s}", .{l});
+            try writeParam(writer, "&language", l);
         }
         if (options.detect_language) |dl| {
             try writer.print("&detect_language={}", .{dl});
@@ -101,14 +112,14 @@ pub const DeepgramTranscriptionModel = struct {
         }
         if (options.redact) |r| {
             for (r) |item| {
-                try writer.print("&redact={s}", .{item});
+                try writeParam(writer, "&redact", item);
             }
         }
         if (options.diarize) |d| {
             try writer.print("&diarize={}", .{d});
         }
         if (options.diarize_version) |dv| {
-            try writer.print("&diarize_version={s}", .{dv});
+            try writeParam(writer, "&diarize_version", dv);
         }
         if (options.smart_format) |sf| {
             try writer.print("&smart_format={}", .{sf});
@@ -127,17 +138,17 @@ pub const DeepgramTranscriptionModel = struct {
         }
         if (options.search) |s| {
             for (s) |term| {
-                try writer.print("&search={s}", .{term});
+                try writeParam(writer, "&search", term);
             }
         }
         if (options.replace) |r| {
             for (r) |item| {
-                try writer.print("&replace={s}", .{item});
+                try writeParam(writer, "&replace", item);
             }
         }
         if (options.keywords) |k| {
             for (k) |kw| {
-                try writer.print("&keywords={s}", .{kw});
+                try writeParam(writer, "&keywords", kw);
             }
         }
         if (options.utterances) |u| {
@@ -1067,3 +1078,24 @@ test "DeepgramSpeechModel buildRequestBody edge case: zero values" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "Deepgram encodes query values and preserves repeated search parameters" {
+    const allocator = std.testing.allocator;
+    const model = DeepgramTranscriptionModel.init(allocator, "nova-2&x", "", .{});
+    const params = try model.buildQueryParams(.{
+        .language = "en+uk",
+        .redact = &.{"a=b"},
+        .diarize_version = "v#1",
+        .search = &.{ "C++ & Zig", "café=100%", "a_b.~" },
+        .replace = &.{"one:two"},
+        .keywords = &.{"a/b?c"},
+    });
+    defer allocator.free(params);
+
+    try std.testing.expectEqualStrings(
+        "model=nova-2%26x&language=en%2Buk&redact=a%3Db&diarize_version=v%231" ++
+            "&search=C%2B%2B%20%26%20Zig&search=caf%C3%A9%3D100%25&search=a_b.~" ++
+            "&replace=one%3Atwo&keywords=a%2Fb%3Fc",
+        params,
+    );
+}

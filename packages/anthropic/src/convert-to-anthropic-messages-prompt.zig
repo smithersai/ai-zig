@@ -25,18 +25,23 @@ pub const ConvertResult = struct {
 
     /// Beta features used
     betas: std.StringHashMap(void),
+
+    /// Owns converted arrays and encoded image data, including partial output on failure.
+    _arena: ?std.heap.ArenaAllocator = null,
 };
 
 /// Convert language model prompt to Anthropic messages format
 pub fn convertToAnthropicMessagesPrompt(
-    allocator: std.mem.Allocator,
+    backing: std.mem.Allocator,
     options: ConvertOptions,
 ) !ConvertResult {
+    var arena = std.heap.ArenaAllocator.init(backing);
+    errdefer arena.deinit();
+    const allocator = arena.allocator();
     var messages = std.ArrayList(api.AnthropicMessagesRequest.RequestMessage).empty;
     var warnings = std.ArrayList(shared.SharedV3Warning).empty;
     var system_content = std.ArrayList(api.AnthropicMessagesRequest.SystemContent).empty;
     defer system_content.deinit(allocator);
-    var betas = std.StringHashMap(void).init(allocator);
 
     for (options.prompt) |msg| {
         switch (msg.role) {
@@ -61,30 +66,19 @@ pub fn convertToAnthropicMessagesPrompt(
                             });
                         },
                         .file => |f| {
-                            // Convert file to image if applicable
-                            if (std.mem.startsWith(u8, f.media_type, "image/")) {
-                                const data = switch (f.data) {
-                                    .base64 => |b64| b64,
-                                    .url => |url| url, // Would need to download
-                                    .binary => "", // Would need to encode
-                                };
-
-                                try content_parts.append(allocator, .{
-                                    .image = .{
-                                        .type = "image",
-                                        .source = .{
-                                            .type = "base64",
-                                            .media_type = f.media_type,
-                                            .data = data,
-                                        },
-                                    },
-                                });
-
-                                // Add beta for PDF support
-                                if (std.mem.eql(u8, f.media_type, "application/pdf")) {
-                                    try betas.put("pdfs-2024-09-25", {});
-                                }
-                            }
+                            // The request type can only represent inline images.
+                            if (!std.mem.startsWith(u8, f.media_type, "image/")) return error.UnsupportedMediaType;
+                            const data = switch (f.data) {
+                                .base64 => |encoded| encoded,
+                                else => (try f.data.getBase64(allocator)) orelse return error.UnsupportedImageUrl,
+                            };
+                            try content_parts.append(allocator, .{
+                                .image = .{ .source = .{
+                                    .type = "base64",
+                                    .media_type = f.media_type,
+                                    .data = data,
+                                } },
+                            });
                         },
                     }
                 }
@@ -183,16 +177,23 @@ pub fn convertToAnthropicMessagesPrompt(
         }
     }
 
-    return .{
+    var result = ConvertResult{
         .messages = try messages.toOwnedSlice(allocator),
         .warnings = try warnings.toOwnedSlice(allocator),
-        .betas = betas,
+        .betas = std.StringHashMap(void).init(backing),
         .system = if (system_content.items.len == 0) null else try system_content.toOwnedSlice(allocator),
     };
+    result._arena = arena;
+    return result;
 }
 
 /// Free the converted result
 pub fn freeConvertResult(allocator: std.mem.Allocator, result: *ConvertResult) void {
+    result.betas.deinit();
+    if (result._arena) |arena| {
+        arena.deinit();
+        return;
+    }
     if (result.system) |sys| {
         allocator.free(sys);
     }
@@ -201,7 +202,6 @@ pub fn freeConvertResult(allocator: std.mem.Allocator, result: *ConvertResult) v
     }
     allocator.free(result.messages);
     allocator.free(result.warnings);
-    result.betas.deinit();
 }
 
 test "convertToAnthropicMessagesPrompt system message" {
@@ -251,4 +251,44 @@ test "convertToAnthropicMessagesPrompt omits absent system content" {
     var result = try convertToAnthropicMessagesPrompt(allocator, .{ .prompt = &.{} });
     defer freeConvertResult(allocator, &result);
     try std.testing.expect(result.system == null);
+}
+
+test "Anthropic converts binary images and preserves existing base64" {
+    const allocator = std.testing.allocator;
+    const messages = [_]lm.LanguageModelV3Message{.{
+        .role = .user,
+        .content = .{ .user = &.{
+            .{ .file = .{ .media_type = "image/png", .data = .{ .binary = "\x00\xff" } } },
+            .{ .file = .{ .media_type = "image/jpeg", .data = .{ .base64 = "YWJj" } } },
+        } },
+    }};
+    var result = try convertToAnthropicMessagesPrompt(allocator, .{ .prompt = &messages });
+    defer freeConvertResult(allocator, &result);
+    const content = result.messages[0].content;
+    try std.testing.expectEqual(2, content.len);
+    try std.testing.expectEqualStrings("AP8=", content[0].image.source.data);
+    try std.testing.expectEqualStrings("YWJj", content[1].image.source.data);
+    const encoded = try std.json.Stringify.valueAlloc(allocator, content, .{});
+    defer allocator.free(encoded);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"type\":\"base64\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"data\":\"AP8=\"") != null);
+}
+
+test "Anthropic rejects unrepresentable URL images and documents without losing earlier allocations" {
+    const Part = lm.language_model_v3_prompt.UserPart;
+    const unsupported = [_]Part{
+        .{ .file = .{ .media_type = "image/png", .data = .{ .url = "https://example.com/image" } } },
+        .{ .file = .{ .media_type = "application/pdf", .data = .{ .binary = "pdf" } } },
+    };
+    for (unsupported) |part| {
+        const messages = [_]lm.LanguageModelV3Message{.{
+            .role = .user,
+            .content = .{ .user = &.{
+                .{ .file = .{ .media_type = "image/png", .data = .{ .binary = "first" } } },
+                part,
+            } },
+        }};
+        const expected = if (part.file.data == .url) error.UnsupportedImageUrl else error.UnsupportedMediaType;
+        try std.testing.expectError(expected, convertToAnthropicMessagesPrompt(std.testing.allocator, .{ .prompt = &messages }));
+    }
 }
