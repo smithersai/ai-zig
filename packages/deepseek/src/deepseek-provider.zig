@@ -74,6 +74,8 @@ pub const DeepSeekProvider = struct {
             .provider = provider_name,
             .base_url = self.base_url,
             .headers_fn = getHeadersFn,
+            .api_key = self.settings.api_key,
+            .headers = self.settings.headers,
             .http_client = self.settings.http_client,
         };
     }
@@ -127,13 +129,12 @@ fn getApiKeyFromEnv() ?[]const u8 {
 
 /// Caller owns the returned HashMap and must call deinit() when done.
 fn getHeadersFn(config: *const config_mod.DeepSeekConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
-    _ = config;
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
 
     try headers.put("Content-Type", "application/json");
 
-    if (getApiKeyFromEnv()) |api_key| {
+    if (config.api_key orelse getApiKeyFromEnv()) |api_key| {
         const auth_header = try std.fmt.allocPrint(
             allocator,
             "Bearer {s}",
@@ -142,6 +143,7 @@ fn getHeadersFn(config: *const config_mod.DeepSeekConfig, allocator: std.mem.All
         try headers.put("Authorization", auth_header);
     }
 
+    if (config.headers) |extra| try provider_utils.mergeHeaders(&headers, extra);
     return headers;
 }
 

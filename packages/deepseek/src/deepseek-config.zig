@@ -14,6 +14,10 @@ pub const DeepSeekConfig = struct {
     /// Caller owns the returned HashMap and must call deinit() when done.
     headers_fn: ?*const fn (*const DeepSeekConfig, std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) = null,
 
+    /// Explicit settings take precedence over provider defaults.
+    api_key: ?[]const u8 = null,
+    headers: ?std.StringHashMap([]const u8) = null,
+
     /// HTTP client (optional)
     http_client: ?HttpClient = null,
 

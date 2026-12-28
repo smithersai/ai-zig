@@ -1,6 +1,7 @@
 const std = @import("std");
 const lm = @import("provider").language_model;
 const provider_utils = @import("provider-utils");
+const compatible = @import("openai-compatible");
 
 const config_mod = @import("deepseek-config.zig");
 const options_mod = @import("deepseek-options.zig");
@@ -38,15 +39,33 @@ pub const DeepSeekChatLanguageModel = struct {
         return self.config.provider;
     }
 
-    /// This adapter has no generation transport. Never report a fabricated completion.
+    /// DeepSeek uses the OpenAI chat completions protocol with its own endpoint and headers.
     pub fn doGenerate(
-        _: *const Self,
-        _: lm.LanguageModelV3CallOptions,
-        _: std.mem.Allocator,
+        self: *const Self,
+        call_options: lm.LanguageModelV3CallOptions,
+        result_allocator: std.mem.Allocator,
         callback: *const fn (?*anyopaque, lm.LanguageModelV3.GenerateResult) void,
         callback_context: ?*anyopaque,
     ) void {
-        callback(callback_context, .{ .failure = error.UnsupportedGeneration });
+        const client = self.config.http_client orelse {
+            callback(callback_context, .{ .failure = error.UnsupportedGeneration });
+            return;
+        };
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const headers = if (self.config.headers_fn) |get| get(&self.config, arena.allocator()) catch |err| {
+            callback(callback_context, .{ .failure = err });
+            return;
+        } else self.config.headers;
+        var model = compatible.OpenAICompatibleChatLanguageModel.init(self.allocator, self.model_id, .{
+            .provider = self.config.provider,
+            .base_url = self.config.base_url,
+            .http_client = client,
+            .headers = headers,
+            .api_key = if (self.config.headers_fn == null) self.config.api_key else null,
+            .generate_id = self.config.generate_id,
+        });
+        model.doGenerate(call_options, result_allocator, callback, callback_context);
     }
 
     pub fn doStream(
@@ -248,4 +267,57 @@ test "DeepSeek builds nested tool schemas and serializes structured tool argumen
     const message = body.object.get("messages").?.array.items[0].object;
     const call = message.get("tool_calls").?.array.items[0].object.get("function").?.object;
     try std.testing.expectEqualStrings("{\"x\":7}", call.get("arguments").?.string);
+}
+
+test "DeepSeek chat forwards explicit settings and propagates response failures" {
+    const Result = lm.LanguageModelV3.GenerateResult;
+    const Capture = struct {
+        fn save(ctx: ?*anyopaque, result: Result) void {
+            const out: *?Result = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(out.* == null);
+            out.* = result;
+        }
+    };
+    var mock = provider_utils.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var headers = std.StringHashMap([]const u8).init(arena.allocator());
+    try headers.put("X-Test", "extra");
+    var provider = @import("deepseek-provider.zig").createDeepSeekWithSettings(std.testing.allocator, .{
+        .base_url = "https://fixture.invalid/v1",
+        .api_key = "explicit",
+        .headers = headers,
+        .http_client = mock.asInterface(),
+    });
+    defer provider.deinit();
+    var chat = provider.languageModel("fixture-model");
+    const model = chat.asLanguageModel();
+    try std.testing.expectEqualStrings("deepseek.chat", model.getProvider());
+    const options: lm.LanguageModelV3CallOptions = .{ .prompt = &.{lm.systemMessage("hello")} };
+    var result: ?Result = null;
+    mock.setResponse(.{ .body =
+        \\{"choices":[{"message":{"role":"assistant","content":"fixture reply"},"finish_reason":"stop"}]}
+    });
+    model.doGenerate(options, arena.allocator(), Capture.save, &result);
+    try std.testing.expectEqual(1, mock.requestCount());
+    const sent = mock.lastRequest().?;
+    try std.testing.expectEqualStrings("https://fixture.invalid/v1/chat/completions", sent.url);
+    try std.testing.expectEqualStrings("Bearer explicit", sent.header("Authorization").?);
+    try std.testing.expectEqualStrings("extra", sent.header("X-Test").?);
+    try std.testing.expectEqualStrings("fixture reply", result.?.success.content[0].text.text);
+
+    result = null;
+    mock.setResponse(.{ .status_code = 429 });
+    var overrides = std.StringHashMap([]const u8).init(arena.allocator());
+    try overrides.put("x-test", "override");
+    model.doGenerate(.{ .prompt = &.{}, .headers = overrides }, arena.allocator(), Capture.save, &result);
+    try std.testing.expectEqual(error.ApiCallError, result.?.failure);
+    try std.testing.expectEqualStrings("override", mock.lastRequest().?.header("X-Test").?);
+
+    result = null;
+    chat.config.http_client = null;
+    model.doGenerate(options, arena.allocator(), Capture.save, &result);
+    try std.testing.expectEqual(error.UnsupportedGeneration, result.?.failure);
+    try std.testing.expectEqual(2, mock.requestCount());
 }
