@@ -155,8 +155,15 @@ pub const OpenAIEmbeddingModel = struct {
         if (response.data.len != call_options.values.len) return error.InvalidResponse;
         const embeddings = try result_allocator.alloc(em.EmbeddingModelV3Embedding, response.data.len);
         @memset(embeddings, &.{});
+        errdefer {
+            for (embeddings) |vector| result_allocator.free(vector);
+            result_allocator.free(embeddings);
+        }
         for (response.data) |item| {
-            if (item.index >= embeddings.len or item.embedding.len == 0 or embeddings[item.index].len != 0)
+            // The model and output dimensions apply to the entire request.
+            if (item.embedding.len == 0 or item.embedding.len != response.data[0].embedding.len)
+                return error.InvalidResponse;
+            if (item.index >= embeddings.len or embeddings[item.index].len != 0)
                 return error.InvalidResponse;
             embeddings[item.index] = try result_allocator.dupe(f32, item.embedding);
         }

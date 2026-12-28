@@ -157,31 +157,43 @@ test "embedding owns the response body and accepts unknown fields" {
     try testing.expectEqual(4, reply.usage.?.tokens);
 }
 
-test "embedding returns shuffled response entries in index order" {
+test "embedding orders shuffled entries and releases partial results on allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, embedShuffled, .{});
+}
+
+fn embedShuffled(allocator: std.mem.Allocator) !void {
     const Embed = sdk.embedding_model.EmbeddingModelV3;
     var client: BorrowedClient = .{ .body =
         \\{"object":"list","model":"m","data":[{"object":"embedding","index":1,"embedding":[2,3]},{"object":"embedding","index":0,"embedding":[0,1]}],"usage":{"prompt_tokens":4,"total_tokens":4}}
     };
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
     var model = openai.OpenAIEmbeddingModel.init(testing.allocator, "text-embedding-3-small", client.config());
     var result: ?Embed.EmbedResult = null;
-    model.asEmbeddingModel().doEmbed(.{ .values = &.{ "first", "second" } }, arena.allocator(), capture(Embed.EmbedResult), &result);
+    model.asEmbeddingModel().doEmbed(.{ .values = &.{ "first", "second" } }, allocator, capture(Embed.EmbedResult), &result);
     const reply = switch (result.?) {
         .success => |r| r,
         .failure => |err| return err,
     };
+    defer {
+        for (reply.embeddings) |vector| allocator.free(vector);
+        allocator.free(reply.embeddings);
+    }
     try testing.expectEqualSlices(f32, &.{ 0, 1 }, reply.embeddings[0]);
     try testing.expectEqualSlices(f32, &.{ 2, 3 }, reply.embeddings[1]);
 }
 
-test "embedding requires exactly one nonempty vector per input" {
+test "embedding requires one nonempty vector of the same dimension per input" {
     const Embed = sdk.embedding_model.EmbeddingModelV3;
     const first =
         \\{"object":"embedding","index":0,"embedding":[0,1]}
     ;
     const empty =
         \\{"object":"embedding","index":1,"embedding":[]}
+    ;
+    const short =
+        \\{"object":"embedding","index":1,"embedding":[2]}
+    ;
+    const out_of_range =
+        \\{"object":"embedding","index":2,"embedding":[2,3]}
     ;
     const prefix =
         \\{"object":"list","model":"m","data":[
@@ -190,14 +202,14 @@ test "embedding requires exactly one nonempty vector per input" {
         prefix ++ first ++ "]}",
         prefix ++ first ++ "," ++ first ++ "]}",
         prefix ++ first ++ "," ++ empty ++ "]}",
+        prefix ++ first ++ "," ++ short ++ "]}",
+        prefix ++ first ++ "," ++ out_of_range ++ "]}",
     };
     for (cases) |body| {
         var client: BorrowedClient = .{ .body = body };
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
         var model = openai.OpenAIEmbeddingModel.init(testing.allocator, "text-embedding-3-small", client.config());
         var result: ?Embed.EmbedResult = null;
-        model.asEmbeddingModel().doEmbed(.{ .values = &.{ "first", "second" } }, arena.allocator(), capture(Embed.EmbedResult), &result);
+        model.asEmbeddingModel().doEmbed(.{ .values = &.{ "first", "second" } }, testing.allocator, capture(Embed.EmbedResult), &result);
         try testing.expect(result.? == .failure);
         try testing.expectEqual(error.InvalidResponse, result.?.failure);
     }
