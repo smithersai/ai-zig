@@ -88,10 +88,12 @@ pub const ResponseArena = struct {
 /// Each chunk can be allocated and freed independently while maintaining
 /// efficient memory usage for streaming operations.
 pub const StreamingArena = struct {
-    /// List of chunk arenas - each chunk gets its own arena
-    chunk_arenas: std.ArrayListUnmanaged(std.heap.ArenaAllocator),
+    /// Allocator handles point at the arenas, so their addresses must survive list growth.
+    chunk_arenas: std.ArrayListUnmanaged(*std.heap.ArenaAllocator),
     /// The backing allocator for creating new arenas
     backing_allocator: std.mem.Allocator,
+    /// Absolute index of the first slot after releasing a prefix.
+    first_chunk: usize = 0,
     /// Index of the current chunk being written to
     current_chunk: usize,
 
@@ -109,10 +111,14 @@ pub const StreamingArena = struct {
     /// Get an allocator for the current chunk.
     /// Creates a new chunk arena if needed.
     pub fn chunkAllocator(self: *Self) !std.mem.Allocator {
-        while (self.current_chunk >= self.chunk_arenas.items.len) {
-            try self.chunk_arenas.append(self.backing_allocator, std.heap.ArenaAllocator.init(self.backing_allocator));
+        const index = self.current_chunk - self.first_chunk;
+        while (index >= self.chunk_arenas.items.len) {
+            try self.chunk_arenas.ensureUnusedCapacity(self.backing_allocator, 1);
+            const arena = try self.backing_allocator.create(std.heap.ArenaAllocator);
+            arena.* = std.heap.ArenaAllocator.init(self.backing_allocator);
+            self.chunk_arenas.appendAssumeCapacity(arena);
         }
-        return self.chunk_arenas.items[self.current_chunk].allocator();
+        return self.chunk_arenas.items[index].allocator();
     }
 
     /// Advance to the next chunk.
@@ -121,25 +127,31 @@ pub const StreamingArena = struct {
         self.current_chunk += 1;
     }
 
-    /// Release all chunks up to (but not including) the specified index.
-    /// This resets the memory but retains capacity for reuse.
+    /// Release all chunks below the absolute index. Handles to released chunks
+    /// become invalid. The storage for unreleased chunks does not move.
     pub fn releaseProcessedChunks(self: *Self, up_to: usize) void {
-        const end = @min(up_to, self.chunk_arenas.items.len);
-        for (self.chunk_arenas.items[0..end]) |*arena| {
-            _ = arena.reset(.retain_capacity);
+        if (up_to <= self.first_chunk) return;
+        const chunks = self.chunk_arenas.items;
+        const count = @min(up_to - self.first_chunk, chunks.len);
+        for (chunks[0..count]) |arena| {
+            arena.deinit();
+            self.backing_allocator.destroy(arena);
         }
+        const live = chunks[count..];
+        std.mem.copyForwards(*std.heap.ArenaAllocator, chunks[0..live.len], live);
+        self.chunk_arenas.items.len = live.len;
+        // Releasing the current chunk does not advance the writer.
+        self.first_chunk = @min(up_to, self.current_chunk);
     }
 
-    /// Get the total number of allocated chunks
+    /// Get the number of currently allocated chunks.
     pub fn chunkCount(self: Self) usize {
         return self.chunk_arenas.items.len;
     }
 
     /// Free all memory and deinitialize the streaming arena
     pub fn deinit(self: *Self) void {
-        for (self.chunk_arenas.items) |*arena| {
-            arena.deinit();
-        }
+        self.releaseProcessedChunks(std.math.maxInt(usize));
         self.chunk_arenas.deinit(self.backing_allocator);
     }
 
@@ -243,4 +255,54 @@ test "StreamingArena allows skipping chunks" {
     arena.nextChunk();
     arena.nextChunk();
     try std.testing.expectEqualStrings("x", try arena.dupe(u8, "x"));
+}
+
+test "StreamingArena retains early allocator handles across list growth" {
+    var arena = StreamingArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const first = try arena.chunkAllocator();
+    const early = try first.dupe(u8, "early");
+    const capacity = arena.chunk_arenas.capacity;
+    for (0..capacity) |_| {
+        arena.nextChunk();
+        _ = try arena.chunkAllocator();
+    }
+    try std.testing.expect(arena.chunk_arenas.capacity > capacity);
+    try std.testing.expect(first.ptr == arena.chunk_arenas.items[0].allocator().ptr);
+    try std.testing.expectEqualStrings("late", try first.dupe(u8, "late"));
+    try std.testing.expectEqualStrings("early", early);
+}
+
+test "StreamingArena releases partially created chunks on allocation failure" {
+    const Scenario = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var arena = StreamingArena.init(allocator);
+            defer arena.deinit();
+            arena.nextChunk();
+            arena.nextChunk();
+            _ = try arena.dupe(u8, "x");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
+}
+
+test "StreamingArena bounds retained chunks and preserves live handles across releases" {
+    var arena = StreamingArena.init(std.testing.allocator);
+    defer arena.deinit();
+    var previous = try arena.chunkAllocator();
+    for (1..100) |index| {
+        arena.nextChunk();
+        const current = try arena.chunkAllocator();
+        _ = try current.alloc(u8, 4096);
+        arena.releaseProcessedChunks(index - 1);
+        try std.testing.expectEqual(2, arena.chunkCount());
+        try std.testing.expectEqualStrings("ok", try previous.dupe(u8, "ok"));
+        try std.testing.expect(current.ptr == (try arena.chunkAllocator()).ptr);
+        previous = current;
+    }
+    arena.releaseProcessedChunks(1);
+    try std.testing.expectEqual(2, arena.chunkCount());
+    arena.releaseProcessedChunks(1000);
+    try std.testing.expectEqual(0, arena.chunkCount());
+    try std.testing.expectEqualStrings("again", try arena.dupe(u8, "again"));
 }

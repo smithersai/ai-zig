@@ -49,10 +49,10 @@ pub const EmbedResult = struct {
         return self.embedding.values.len;
     }
 
+    /// Release the vectors returned by embed with the allocator passed to it.
     pub fn deinit(self: *EmbedResult, allocator: std.mem.Allocator) void {
-        _ = self;
-        _ = allocator;
-        // Arena allocator handles cleanup
+        allocator.free(self.embedding.values);
+        self.embedding.values = &.{};
     }
 };
 
@@ -70,10 +70,11 @@ pub const EmbedManyResult = struct {
     /// Warnings from the model
     warnings: ?[]const []const u8 = null,
 
+    /// Release the vectors returned by embedMany with the allocator passed to it.
     pub fn deinit(self: *EmbedManyResult, allocator: std.mem.Allocator) void {
-        _ = self;
-        _ = allocator;
-        // Arena allocator handles cleanup
+        for (self.embeddings) |embedding| allocator.free(embedding.values);
+        allocator.free(self.embeddings);
+        self.embeddings = &.{};
     }
 };
 
@@ -474,11 +475,11 @@ test "embed returns embeddings from mock provider" {
     var mock = MockEmbeddingModel{};
     var model = provider_types.asEmbeddingModel(MockEmbeddingModel, &mock);
 
-    const result = try embed(std.testing.allocator, .{
+    var result = try embed(std.testing.allocator, .{
         .model = &model,
         .value = "test input",
     });
-    defer std.testing.allocator.free(result.embedding.values);
+    defer result.deinit(std.testing.allocator);
 
     // Should have 3 embedding values
     try std.testing.expectEqual(@as(usize, 3), result.embedding.values.len);
@@ -569,18 +570,12 @@ test "embed and embedMany forward headers on each provider call within batch lim
     defer headers.deinit();
     try headers.put("X-Trace", "embedding");
     const values = [_][]const u8{ "hello", "world", "test" };
-    const result = try embedMany(std.testing.allocator, .{
+    var result = try embedMany(std.testing.allocator, .{
         .model = &model,
         .values = &values,
         .headers = headers,
     });
-    // Free all allocated embedding values
-    defer {
-        for (result.embeddings) |emb| {
-            std.testing.allocator.free(emb.values);
-        }
-        std.testing.allocator.free(result.embeddings);
-    }
+    defer result.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 3), result.embeddings.len);
 
@@ -588,8 +583,8 @@ test "embed and embedMany forward headers on each provider call within batch lim
     try std.testing.expectEqual(@as(u32, 2), mock.call_count);
     try std.testing.expectEqual(2, mock.with_header);
 
-    const single = try embed(std.testing.allocator, .{ .model = &model, .value = "single", .headers = headers });
-    defer std.testing.allocator.free(single.embedding.values);
+    var single = try embed(std.testing.allocator, .{ .model = &model, .value = "single", .headers = headers });
+    defer single.deinit(std.testing.allocator);
     try std.testing.expectEqual(3, mock.with_header);
 
     // Should have model ID from provider
@@ -759,11 +754,11 @@ test "embed sequential requests don't leak memory" {
     // Run 50 sequential embed calls - testing allocator detects leaks
     var i: u32 = 0;
     while (i < 50) : (i += 1) {
-        const result = try embed(std.testing.allocator, .{
+        var result = try embed(std.testing.allocator, .{
             .model = &model,
             .value = "test embedding text",
         });
-        defer std.testing.allocator.free(result.embedding.values);
+        defer result.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(usize, 4), result.embedding.values.len);
     }
 }
@@ -836,16 +831,11 @@ test "embedMany large batch with batching doesn't leak memory" {
         t.* = "embedding text";
     }
 
-    const result = try embedMany(std.testing.allocator, .{
+    var result = try embedMany(std.testing.allocator, .{
         .model = &model,
         .values = &texts,
     });
-    defer {
-        for (result.embeddings) |emb| {
-            std.testing.allocator.free(emb.values);
-        }
-        std.testing.allocator.free(result.embeddings);
-    }
+    defer result.deinit(std.testing.allocator);
 
     // Should have 50 embeddings
     try std.testing.expectEqual(@as(usize, 50), result.embeddings.len);

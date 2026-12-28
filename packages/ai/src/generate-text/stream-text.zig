@@ -282,6 +282,10 @@ pub const StreamTextError = error{
 const StepBridge = struct {
     result: *StreamTextResult,
     callbacks: StreamCallbacks,
+    content: std.ArrayList(ContentPart) = .empty,
+    warnings: ?[]const []const u8 = null,
+    text_start: usize,
+    reasoning_start: usize,
     finish: ?@FieldType(provider_types.LanguageModelV3StreamPart, "finish") = null,
     response: ?ResponseMetadata = null,
     state: enum { active, error_part, failed } = .active,
@@ -310,11 +314,25 @@ const StepBridge = struct {
         self.callbacks.on_error(err, self.callbacks.context);
     }
 
+    // Coalesce consecutive deltas without borrowing the growable stream buffers.
+    fn flush(self: *StepBridge, comptime kind: enum { text, reasoning }) !void {
+        const start = if (kind == .text) &self.text_start else &self.reasoning_start;
+        const buffer = if (kind == .text) self.result.text.items else self.result.reasoning_text.items;
+        if (buffer.len == start.*) return;
+        const owned = self.result.arena.allocator();
+        const text = try owned.dupe(u8, buffer[start.*..]);
+        try self.content.append(owned, @unionInit(ContentPart, @tagName(kind), .{ .text = text }));
+        start.* = buffer.len;
+    }
+
     fn onPart(ctx: ?*anyopaque, part: provider_types.LanguageModelV3StreamPart) void {
         const self: *StepBridge = @ptrCast(@alignCast(ctx.?));
         if (self.stopped()) return;
         const owned = self.result.arena.allocator();
+        if (part != .text_delta) self.flush(.text) catch |err| return self.fail(err);
+        if (part != .reasoning_delta) self.flush(.reasoning) catch |err| return self.fail(err);
         switch (part) {
+            .stream_start => |start| self.warnings = model_call.describeWarnings(owned, start.warnings) catch |err| return self.fail(err),
             .text_delta => |d| self.emit(.{ .text_delta = .{ .text = d.delta } }),
             .reasoning_delta => |d| self.emit(.{ .reasoning_delta = .{ .text = d.delta } }),
             .tool_input_start => |start| self.emit(.{ .tool_call_start = .{
@@ -327,13 +345,19 @@ const StepBridge = struct {
             } }),
             .tool_call => |call| {
                 const copy = model_call.copyToolCall(owned, call) catch |err| return self.fail(err);
+                self.content.append(owned, .{ .tool_call = copy }) catch |err| return self.fail(err);
                 self.emit(.{ .tool_call_complete = copy });
             },
             .tool_result => |result| {
                 // A final result follows a preliminary one
                 if (result.preliminary) return;
                 const copy = model_call.copyToolResult(owned, result) catch |err| return self.fail(err);
+                self.content.append(owned, .{ .tool_result = copy }) catch |err| return self.fail(err);
                 self.emit(.{ .tool_result = copy });
+            },
+            .file => |file| {
+                const copy = model_call.copyContent(owned, &.{.{ .file = file }}) catch |err| return self.fail(err);
+                self.content.appendSlice(owned, copy) catch |err| return self.fail(err);
             },
             .response_metadata => |metadata| self.setResponse(metadata) catch |err| self.fail(err),
             // Held back until the tools of this step have run
@@ -414,9 +438,12 @@ pub fn streamText(
         // Safety: bridge is stack-allocated but this is safe because doStream
         // completes all callbacks synchronously before returning. See the
         // doStream contract in LanguageModelV3.VTable.
-        var bridge = StepBridge{ .result = result, .callbacks = options.callbacks };
-        const text_start = result.text.items.len;
-        const reasoning_start = result.reasoning_text.items.len;
+        var bridge = StepBridge{
+            .result = result,
+            .callbacks = options.callbacks,
+            .text_start = result.text.items.len,
+            .reasoning_start = result.reasoning_text.items.len,
+        };
         const calls_start = result.tool_calls.items.len;
         const results_start = result.tool_results.items.len;
         options.model.doStream(call_options, arena_allocator, .{
@@ -435,8 +462,7 @@ pub fn streamText(
         };
 
         const owned = result.arena.allocator();
-        // Only results emitted by the provider belong in assistant content.
-        const provider_results_end = result.tool_results.items.len;
+        // Only provider parts went through onPart. Local results belong to the tool message.
         const round = model_call.executeTools(owned, options.tools, options.context, options.request_context, result.tool_calls.items[calls_start..]) catch |err| {
             bridge.fail(err);
             return result;
@@ -444,22 +470,16 @@ pub fn streamText(
         for (round.results) |tool_result| bridge.emit(.{ .tool_result = tool_result });
         if (bridge.stopped()) return result;
 
-        const reasoning = result.reasoning_text.items[reasoning_start..];
-        const step_reasoning: ?[]const u8 = if (reasoning.len == 0) null else try owned.dupe(u8, reasoning);
-        const content = try stepContent(
-            owned,
-            step_reasoning,
-            result.text.items[text_start..],
-            result.tool_calls.items[calls_start..],
-            result.tool_results.items[results_start..provider_results_end],
-        );
+        const content = bridge.content.items;
+        const reasoning = try model_call.joinText(owned, content, .reasoning);
         const usage = model_call.mapUsage(finish.usage);
         const finish_reason = model_call.mapFinishReason(finish.finish_reason);
         const step_type: StepType = if (result.steps.items.len == 0) .initial else .tool_result;
         try result.steps.append(allocator, .{
             .content = content,
             .text = try model_call.joinText(owned, content, .text),
-            .reasoning_text = step_reasoning,
+            .reasoning_text = if (reasoning.len == 0) null else reasoning,
+            .warnings = bridge.warnings,
             .finish_reason = finish_reason,
             .usage = usage,
             .tool_calls = try owned.dupe(ToolCall, result.tool_calls.items[calls_start..]),
@@ -482,39 +502,27 @@ pub fn streamText(
     }
 }
 
-fn stepContent(
-    arena: std.mem.Allocator,
-    reasoning: ?[]const u8,
-    text: []const u8,
-    calls: []const ToolCall,
-    provider_results: []const ToolResult,
-) ![]const ContentPart {
-    var parts = std.ArrayList(ContentPart).empty;
-    if (reasoning) |value| try parts.append(arena, .{ .reasoning = .{ .text = value } });
-    if (text.len > 0) try parts.append(arena, .{ .text = .{ .text = try arena.dupe(u8, text) } });
-    for (calls) |call| try parts.append(arena, .{ .tool_call = call });
-    for (provider_results) |result| try parts.append(arena, .{ .tool_result = result });
-    return parts.toOwnedSlice(arena);
-}
-
-/// Helper to convert streaming result to non-streaming result
+/// Borrow the final step like generateText. Incomplete streams retain partial output.
+/// The returned slices are valid until the stream result is deinitialized.
 pub fn toGenerateTextResult(stream_result: *StreamTextResult) generate_text.GenerateTextResult {
+    const steps = stream_result.steps.items;
+    const final: ?StepResult = if (stream_result.is_complete and steps.len != 0) steps[steps.len - 1] else null;
     return .{
-        .text = stream_result.getText(),
-        .reasoning_text = stream_result.getReasoningText(),
-        .content = &[_]ContentPart{},
-        .tool_calls = stream_result.tool_calls.items,
-        .tool_results = stream_result.tool_results.items,
+        .text = if (final) |step| step.text else stream_result.getText(),
+        .reasoning_text = if (final) |step| step.reasoning_text else stream_result.getReasoningText(),
+        .content = if (final) |step| step.content else &.{},
+        .tool_calls = if (final) |step| step.tool_calls else stream_result.tool_calls.items,
+        .tool_results = if (final) |step| step.tool_results else stream_result.tool_results.items,
         .finish_reason = stream_result.finish_reason orelse .other,
         .usage = stream_result.usage,
         .total_usage = stream_result.total_usage,
-        .response = stream_result.response orelse .{
+        .response = if (final) |step| step.response else stream_result.response orelse .{
             .id = "",
             .model_id = "",
             .timestamp = 0,
         },
-        .steps = stream_result.steps.items,
-        .warnings = null,
+        .steps = steps,
+        .warnings = if (final) |step| step.warnings else null,
     };
 }
 
@@ -582,9 +590,20 @@ test "streamText delivers chunks from mock provider" {
             _: std.mem.Allocator,
             callbacks: LanguageModelV3.StreamCallbacks,
         ) void {
-            // Emit text deltas
-            callbacks.on_part(callbacks.ctx, provider_types.language_model.textDelta("t1", "Hello"));
-            callbacks.on_part(callbacks.ctx, provider_types.language_model.textDelta("t1", " World"));
+            callbacks.on_part(callbacks.ctx, .{ .stream_start = .{
+                .warnings = &.{provider_types.SharedV3Warning.otherWarning("sample warning")},
+            } });
+            callbacks.on_part(callbacks.ctx, .{ .response_metadata = .{ .id = "response-id" } });
+            callbacks.on_part(callbacks.ctx, provider_types.language_model.textDelta("t1", "Hel"));
+            callbacks.on_part(callbacks.ctx, provider_types.language_model.textDelta("t1", "lo"));
+            callbacks.on_part(callbacks.ctx, .{ .reasoning_delta = .{ .id = "r1", .delta = "thinking" } });
+            var bytes = "data".*;
+            callbacks.on_part(callbacks.ctx, .{ .file = .{
+                .media_type = "application/octet-stream",
+                .data = .{ .binary = &bytes },
+            } });
+            @memset(&bytes, 0);
+            callbacks.on_part(callbacks.ctx, provider_types.language_model.textDelta("t2", " World"));
             // Emit finish
             callbacks.on_part(callbacks.ctx, provider_types.language_model.finish(
                 provider_types.LanguageModelV3Usage.initWithTotals(5, 10),
@@ -639,6 +658,51 @@ test "streamText delivers chunks from mock provider" {
 
     // The streaming should have delivered "Hello World" via the model's doStream
     try std.testing.expectEqualStrings("Hello World", result.getText());
+    try std.testing.expectEqualStrings("Hello World", test_ctx.text_buf.items);
+    const converted = toGenerateTextResult(result);
+    try std.testing.expectEqual(4, converted.content.len);
+    try std.testing.expectEqualStrings("Hello", converted.content[0].text.text);
+    try std.testing.expectEqualStrings("thinking", converted.content[1].reasoning.text);
+    try std.testing.expectEqualStrings("application/octet-stream", converted.content[2].file.mime_type);
+    try std.testing.expectEqualStrings("data", converted.content[2].file.data);
+    try std.testing.expectEqualStrings(" World", converted.content[3].text.text);
+    try std.testing.expectEqualStrings("Hello World", converted.text);
+    try std.testing.expectEqualStrings("thinking", converted.reasoning_text.?);
+    try std.testing.expectEqualStrings("response-id", converted.response.id);
+    try std.testing.expectEqualStrings("Warning: sample warning", converted.warnings.?[0]);
+    try std.testing.expectEqualStrings("Warning: sample warning", converted.steps[0].warnings.?[0]);
+}
+
+test "toGenerateTextResult uses the final step only after completion" {
+    var result = StreamTextResult.init(std.testing.allocator, undefined);
+    defer result.deinit();
+    const first = StepResult{
+        .text = "first",
+        .content = &.{.{ .text = .{ .text = "first" } }},
+        .tool_calls = &.{},
+        .tool_results = &.{},
+        .finish_reason = .tool_calls,
+        .usage = .{},
+        .response = .{ .id = "id", .model_id = "mock", .timestamp = 0 },
+        .warnings = &.{"first warning"},
+    };
+    try result.steps.append(result.allocator, first);
+    try result.processPart(.{ .text_delta = .{ .text = "firstlast" } });
+    const partial = toGenerateTextResult(&result);
+    try std.testing.expect(!partial.isComplete());
+    try std.testing.expectEqualStrings("firstlast", partial.text);
+    var last = first;
+    last.text = "last";
+    last.content = &.{.{ .text = .{ .text = "last" } }};
+    last.finish_reason = .stop;
+    last.warnings = null;
+    try result.steps.append(result.allocator, last);
+    try result.processPart(.{ .finish = .{ .finish_reason = .stop, .usage = .{}, .total_usage = .{} } });
+    const complete = toGenerateTextResult(&result);
+    try std.testing.expectEqualStrings("last", complete.text);
+    try std.testing.expectEqualStrings("last", complete.content[0].text.text);
+    try std.testing.expect(complete.warnings == null);
+    try std.testing.expectEqualStrings("first warning", complete.steps[0].warnings.?[0]);
 }
 
 test "StreamTextResult process text delta" {
