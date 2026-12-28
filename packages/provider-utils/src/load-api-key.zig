@@ -1,11 +1,11 @@
 const std = @import("std");
-const errors = @import("provider").errors;
+const getenv = @import("provider").getenv;
 const url_validation = @import("url-validation.zig");
 
-fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+fn getEnvVarOwned(allocator: std.mem.Allocator, name: []const u8, comptime lookup: anytype) ![]u8 {
     const zname = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(zname);
-    const value = @import("provider").getenv(zname) orelse return error.EnvironmentVariableNotFound;
+    const value = lookup(zname) orelse return error.EnvironmentVariableNotFound;
     return allocator.dupe(u8, value);
 }
 
@@ -25,8 +25,12 @@ pub const LoadApiKeyOptions = struct {
 };
 
 /// Load an API key from the provided value or environment variable.
-/// Returns the API key or an error.
+/// Direct values are borrowed. Free an environment fallback with options.allocator.
 pub fn loadApiKey(options: LoadApiKeyOptions) ![]const u8 {
+    return loadApiKeyFrom(options, getenv) catch error.LoadApiKeyError;
+}
+
+fn loadApiKeyFrom(options: LoadApiKeyOptions, comptime lookup: anytype) ![]const u8 {
     // If API key is provided directly, use it
     if (options.api_key) |key| {
         if (key.len == 0) {
@@ -39,6 +43,7 @@ pub fn loadApiKey(options: LoadApiKeyOptions) ![]const u8 {
     const env_value = getEnvVarOwned(
         options.allocator,
         options.environment_variable_name,
+        lookup,
     ) catch |err| {
         switch (err) {
             error.EnvironmentVariableNotFound => {
@@ -52,7 +57,7 @@ pub fn loadApiKey(options: LoadApiKeyOptions) ![]const u8 {
                 );
                 return error.LoadApiKeyError;
             },
-            else => return error.LoadApiKeyError,
+            else => return err,
         }
     };
 
@@ -82,6 +87,7 @@ pub fn hasApiKey(options: LoadApiKeyOptions) bool {
     const env_value = getEnvVarOwned(
         options.allocator,
         options.environment_variable_name,
+        getenv,
     ) catch return false;
     defer options.allocator.free(env_value);
 
@@ -100,8 +106,12 @@ pub const LoadSettingOptions = struct {
     allocator: std.mem.Allocator = std.heap.page_allocator,
 };
 
-/// Load an optional setting from value or environment
+/// Direct values are borrowed. Free an environment fallback with options.allocator.
 pub fn loadOptionalSetting(options: LoadSettingOptions) ?[]const u8 {
+    return loadOptionalSettingFrom(options, getenv) catch null;
+}
+
+fn loadOptionalSettingFrom(options: LoadSettingOptions, comptime lookup: anytype) !?[]const u8 {
     // If setting is provided directly, use it
     if (options.setting_value) |value| {
         return value;
@@ -112,7 +122,11 @@ pub fn loadOptionalSetting(options: LoadSettingOptions) ?[]const u8 {
         const env_value = getEnvVarOwned(
             options.allocator,
             env_name,
-        ) catch return null;
+            lookup,
+        ) catch |err| switch (err) {
+            error.EnvironmentVariableNotFound => return null,
+            else => return err,
+        };
 
         if (env_value.len == 0) {
             options.allocator.free(env_value);
@@ -142,10 +156,32 @@ pub const ProviderConfig = struct {
     base_url: []const u8,
     organization: ?[]const u8 = null,
     project: ?[]const u8 = null,
+    allocator: std.mem.Allocator = std.heap.page_allocator,
+    owned_api_key: ?[]const u8 = null,
+    owned_base_url: ?[]const u8 = null,
+
+    /// Release only environment fallbacks, including the original untrimmed URL.
+    pub fn deinit(self: *ProviderConfig) void {
+        if (self.owned_api_key) |key| self.allocator.free(key);
+        if (self.owned_base_url) |url| self.allocator.free(url);
+        self.* = undefined;
+    }
 };
 
-/// Load configuration for OpenAI-style providers
+/// Direct settings and defaults are borrowed. Call deinit on the returned
+/// configuration to release any environment fallbacks.
 pub fn loadOpenAIStyleConfig(
+    api_key: ?[]const u8,
+    base_url: ?[]const u8,
+    env_prefix: []const u8,
+    default_base_url: []const u8,
+) !ProviderConfig {
+    return loadConfigFrom(std.heap.page_allocator, getenv, api_key, base_url, env_prefix, default_base_url);
+}
+
+fn loadConfigFrom(
+    allocator: std.mem.Allocator,
+    comptime lookup: anytype,
     api_key: ?[]const u8,
     base_url: ?[]const u8,
     env_prefix: []const u8,
@@ -162,26 +198,30 @@ pub fn loadOpenAIStyleConfig(
         return error.LoadApiKeyError;
     };
 
-    const loaded_key = try loadApiKey(.{
+    const loaded_key = try loadApiKeyFrom(.{
         .api_key = api_key,
         .environment_variable_name = api_key_env,
         .description = env_prefix,
-    });
-
-    const loaded_base_url = withoutTrailingSlash(
-        loadOptionalSetting(.{
-            .setting_value = base_url,
-            .environment_variable_name = base_url_env,
-        }),
-    ) orelse default_base_url;
-
-    // Validate the base URL
-    try url_validation.validateUrl(loaded_base_url, false);
-
-    return .{
+        .allocator = allocator,
+    }, lookup);
+    var config: ProviderConfig = .{
         .api_key = loaded_key,
-        .base_url = loaded_base_url,
+        .base_url = default_base_url,
+        .allocator = allocator,
+        .owned_api_key = if (api_key == null) loaded_key else null,
     };
+    errdefer config.deinit();
+
+    if (try loadOptionalSettingFrom(.{
+        .setting_value = base_url,
+        .environment_variable_name = base_url_env,
+        .allocator = allocator,
+    }, lookup)) |url| {
+        if (base_url == null) config.owned_base_url = url;
+        config.base_url = withoutTrailingSlash(url).?;
+    }
+    try url_validation.validateUrl(config.base_url, false);
+    return config;
 }
 
 test "withoutTrailingSlash" {
@@ -234,10 +274,32 @@ test "loadApiKey rejects empty string" {
     try std.testing.expectError(error.LoadApiKeyError, result);
 }
 
-test "loadApiKey from environment variable" {
-    // Set an environment variable for testing
-    var env_map = try std.testing.environ.createMap(std.testing.allocator);
-    defer env_map.deinit();
+fn fixtureSetting(name: [:0]const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "FIXTURE_API_KEY")) return "fallback";
+    if (std.mem.eql(u8, name, "FIXTURE_BASE_URL")) return "https://fixture.invalid/v1/";
+    if (std.mem.eql(u8, name, "INVALID_API_KEY")) return "fallback";
+    if (std.mem.eql(u8, name, "INVALID_BASE_URL")) return "ftp://fixture.invalid/";
+    return null;
+}
+
+test "provider configuration releases fallback values and borrows explicit settings" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkConfig, .{});
+    try std.testing.expectError(error.InvalidUrl, loadConfigFrom(std.testing.allocator, fixtureSetting, null, null, "INVALID", "https://default.invalid"));
+}
+
+fn checkConfig(allocator: std.mem.Allocator) !void {
+    const default = "https://default.invalid";
+    for ([_]?[]const u8{ null, "explicit" }) |key| {
+        for ([_]?[]const u8{ null, "https://direct.invalid/" }) |url| {
+            var config = try loadConfigFrom(allocator, fixtureSetting, key, url, "FIXTURE", default);
+            defer config.deinit();
+            try std.testing.expectEqualStrings(key orelse "fallback", config.api_key);
+            try std.testing.expectEqualStrings(if (url == null) "https://fixture.invalid/v1" else "https://direct.invalid", config.base_url);
+        }
+    }
+    var config = try loadConfigFrom(allocator, fixtureSetting, "direct", null, "MISSING", default);
+    defer config.deinit();
+    try std.testing.expectEqualStrings(default, config.base_url);
 }
 
 test "loadApiKey missing from environment" {
@@ -339,12 +401,13 @@ test "loadOpenAIStyleConfig rejects invalid base URL" {
 }
 
 test "loadOpenAIStyleConfig accepts valid https URL" {
-    const config = try loadOpenAIStyleConfig(
+    var config = try loadOpenAIStyleConfig(
         "test-api-key",
         "https://custom.example.com/v1",
         "TEST",
         "https://default.example.com",
     );
+    defer config.deinit();
     try std.testing.expectEqualStrings("https://custom.example.com/v1", config.base_url);
     try std.testing.expectEqualStrings("test-api-key", config.api_key);
 }
