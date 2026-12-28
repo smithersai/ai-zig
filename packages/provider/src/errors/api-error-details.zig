@@ -1,4 +1,5 @@
 const std = @import("std");
+const ai_sdk_error = @import("ai-sdk-error.zig");
 
 /// Enhanced error details for API responses, providing richer information
 /// for debugging and retry logic. Wraps status codes, provider info,
@@ -24,10 +25,7 @@ pub const ApiErrorDetails = struct {
 
     /// Check if this error is retryable based on status code
     pub fn isRetryable(self: *const ApiErrorDetails) bool {
-        return self.status_code == 408 or // request timeout
-            self.status_code == 409 or // conflict
-            self.status_code == 429 or // too many requests
-            self.status_code >= 500; // server error
+        return ai_sdk_error.isRetryableStatusCode(self.status_code);
     }
 
     /// Get the suggested retry delay in milliseconds.
@@ -43,6 +41,7 @@ pub const ApiErrorDetails = struct {
         if (self.status_code == 429) return 5000; // rate limit: 5s
         if (self.status_code >= 500) return 1000; // server error: 1s
         if (self.status_code == 408) return 2000; // timeout: 2s
+        if (self.status_code == 409) return 1000; // conflict: 1s
 
         return 0; // non-retryable, no delay
     }
@@ -92,19 +91,29 @@ pub const ApiErrorDetails = struct {
 
         if (headers) |hdrs| {
             // Try common request-id headers
-            if (hdrs.get("x-request-id")) |req_id| {
+            if (getHeader(hdrs, "x-request-id")) |req_id| {
                 details.request_id = req_id;
-            } else if (hdrs.get("request-id")) |req_id| {
+            } else if (getHeader(hdrs, "request-id")) |req_id| {
                 details.request_id = req_id;
             }
 
             // Parse retry-after header
-            if (hdrs.get("retry-after")) |retry_val| {
+            if (getHeader(hdrs, "retry-after")) |retry_val| {
                 details.retry_after_seconds = parseRetryAfter(retry_val);
             }
         }
 
         return details;
+    }
+
+    /// HTTP header names are case-insensitive. Prefers an exact (lowercase) match.
+    fn getHeader(headers: std.StringHashMap([]const u8), name: []const u8) ?[]const u8 {
+        if (headers.get(name)) |value| return value;
+        var iter = headers.iterator();
+        while (iter.next()) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, name)) return entry.value_ptr.*;
+        }
+        return null;
     }
 };
 
@@ -213,6 +222,18 @@ test "suggestedRetryDelayMs returns 0 for non-retryable" {
     try std.testing.expectEqual(@as(u64, 0), details.suggestedRetryDelayMs());
 }
 
+test "suggestedRetryDelayMs is positive for every retryable status" {
+    for ([_]u16{ 408, 409, 429, 500 }) |status_code| {
+        const details = ApiErrorDetails{
+            .status_code = status_code,
+            .message = "Retry",
+            .provider = "openai",
+        };
+        try std.testing.expect(details.isRetryable());
+        try std.testing.expect(details.suggestedRetryDelayMs() > 0);
+    }
+}
+
 test "parseRetryAfter parses integer seconds" {
     try std.testing.expectEqual(@as(?u32, 30), ApiErrorDetails.parseRetryAfter("30"));
     try std.testing.expectEqual(@as(?u32, 1), ApiErrorDetails.parseRetryAfter("1"));
@@ -278,6 +299,18 @@ test "fromResponse extracts headers" {
     try std.testing.expectEqualStrings("openai", details.provider);
     try std.testing.expectEqualStrings("req-xyz789", details.request_id.?);
     try std.testing.expectEqual(@as(?u32, 60), details.retry_after_seconds);
+}
+
+test "fromResponse matches header names case-insensitively" {
+    var headers = std.StringHashMap([]const u8).init(std.testing.allocator);
+    defer headers.deinit();
+    try headers.put("X-Request-Id", "req-xyz789");
+    try headers.put("Retry-After", "60");
+
+    const details = ApiErrorDetails.fromResponse(429, "Too many requests", "openai", headers);
+
+    try std.testing.expectEqualStrings("req-xyz789", details.request_id orelse "");
+    try std.testing.expectEqual(@as(u64, 60000), details.suggestedRetryDelayMs());
 }
 
 test "fromResponse works without headers" {

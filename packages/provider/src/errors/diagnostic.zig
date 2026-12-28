@@ -1,4 +1,5 @@
 const std = @import("std");
+const ai_sdk_error = @import("ai-sdk-error.zig");
 
 /// Stack-allocated diagnostic for rich error context alongside Zig error unions.
 ///
@@ -98,7 +99,7 @@ pub const ErrorDiagnostic = struct {
                 500...599 => .server_error,
                 else => .api_call,
             };
-            self.is_retryable = (code == 408 or code == 429 or code >= 500);
+            self.is_retryable = ai_sdk_error.isRetryableStatusCode(code);
         }
     }
 
@@ -133,21 +134,21 @@ pub const ErrorDiagnostic = struct {
         if (root.object.get("error")) |err_val| {
             if (err_val == .object) {
                 if (err_val.object.get("message")) |msg| {
-                    if (msg == .string) {
+                    if (msg == .string and msg.string.len > 0) {
                         self.setMessage(msg.string);
                         return true;
                     }
                 }
             }
             // {"error": "string message"}
-            if (err_val == .string) {
+            if (err_val == .string and err_val.string.len > 0) {
                 self.setMessage(err_val.string);
                 return true;
             }
         }
         // {"message": "..."}
         if (root.object.get("message")) |msg| {
-            if (msg == .string) {
+            if (msg == .string and msg.string.len > 0) {
                 self.setMessage(msg.string);
                 return true;
             }
@@ -287,6 +288,31 @@ test "ErrorDiagnostic populateFromResponse with message at root" {
     var diag: ErrorDiagnostic = .{};
     diag.populateFromResponse(403, "{\"message\":\"Forbidden resource\"}");
     try std.testing.expectEqualStrings("Forbidden resource", diag.message().?);
+}
+
+test "ErrorDiagnostic empty provider message falls back to status text" {
+    const bodies = [_][]const u8{
+        "{\"error\":{\"message\":\"\"}}",
+        "{\"error\":\"\"}",
+        "{\"message\":\"\"}",
+    };
+    for (bodies) |body| {
+        var diag: ErrorDiagnostic = .{};
+        diag.populateFromResponse(500, body);
+        try std.testing.expectEqualStrings("Internal Server Error", diag.message() orelse "");
+    }
+}
+
+test "ErrorDiagnostic retryability matches the other classifiers" {
+    const ApiErrorDetails = @import("api-error-details.zig").ApiErrorDetails;
+    for ([_]u16{ 400, 408, 409, 429, 500 }) |code| {
+        var diag: ErrorDiagnostic = .{ .status_code = code };
+        diag.classifyStatus();
+        const details = ApiErrorDetails{ .status_code = code, .message = "", .provider = "test" };
+        const expected = ai_sdk_error.isRetryableStatusCode(code);
+        try std.testing.expectEqual(expected, diag.is_retryable);
+        try std.testing.expectEqual(expected, details.isRetryable());
+    }
 }
 
 test "ErrorDiagnostic format" {

@@ -21,6 +21,8 @@ pub const JsonValue = union(enum) {
     }
 
     /// Convert from std.json.Value to our JsonValue type.
+    /// Integers beyond i64 become the nearest f64. Numbers beyond the f64 range
+    /// return `error.Overflow`.
     pub fn fromStdJson(allocator: std.mem.Allocator, value: std.json.Value) !Self {
         return switch (value) {
             .null => .null,
@@ -89,7 +91,7 @@ pub const JsonValue = union(enum) {
             .null => .null,
             .bool => |b| .{ .bool = b },
             .integer => |i| .{ .integer = i },
-            .float => |f| .{ .float = f },
+            .float => |f| if (std.math.isFinite(f)) .{ .float = f } else .null,
             .string => |s| .{ .string = s },
             .array => |arr| blk: {
                 var result = std.json.Array.init(allocator);
@@ -140,12 +142,13 @@ pub const JsonValue = union(enum) {
     }
 
     /// Write the JSON value to a writer.
+    /// Non-finite floats have no JSON form and are written as null, like JSON.stringify.
     pub fn stringifyTo(self: Self, writer: anytype) !void {
         switch (self) {
             .null => try writer.writeAll("null"),
             .bool => |b| try writer.writeAll(if (b) "true" else "false"),
             .integer => |i| try writer.print("{d}", .{i}),
-            .float => |f| try writer.print("{d}", .{f}),
+            .float => |f| if (std.math.isFinite(f)) try writer.print("{d}", .{f}) else try writer.writeAll("null"),
             .string => |s| try writeJsonString(writer, s),
             .array => |arr| {
                 try writer.writeByte('[');
@@ -266,7 +269,7 @@ pub const JsonValue = union(enum) {
             .null => try writer.write(null),
             .bool => |b| try writer.write(b),
             .integer => |i| try writer.write(i),
-            .float => |f| try writer.write(f),
+            .float => |f| if (std.math.isFinite(f)) try writer.write(f) else try writer.write(null),
             .string => |s| try writer.write(s),
             .array => |arr| {
                 try writer.beginArray();
@@ -367,6 +370,7 @@ pub const JsonObject = std.StringHashMap(JsonValue);
 pub const JsonArray = []const JsonValue;
 
 /// Helper to create a JsonValue from a Zig value.
+/// Strings are borrowed, not copied.
 pub fn jsonValue(value: anytype) JsonValue {
     const T = @TypeOf(value);
     return switch (@typeInfo(T)) {
@@ -375,7 +379,15 @@ pub fn jsonValue(value: anytype) JsonValue {
         .int, .comptime_int => .{ .integer = @intCast(value) },
         .float, .comptime_float => .{ .float = @floatCast(value) },
         .pointer => |ptr| {
-            if (ptr.size == .Slice and ptr.child == u8) {
+            const is_string = comptime switch (ptr.size) {
+                .slice => ptr.child == u8,
+                .one => switch (@typeInfo(ptr.child)) {
+                    .array => |arr| arr.child == u8,
+                    else => false,
+                },
+                else => false,
+            };
+            if (is_string) {
                 return .{ .string = value };
             }
             @compileError("Unsupported pointer type for jsonValue");
@@ -418,6 +430,33 @@ test "JsonValue stringifyTo escapes object keys" {
     // Keys with special chars must be escaped
     try std.testing.expect(std.mem.indexOf(u8, result, "has\\\"quote") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "has\\\\backslash") != null);
+}
+
+test "JsonValue rejects numbers outside the f64 range" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.Overflow, JsonValue.parse(allocator, "1e999"));
+    try std.testing.expectError(error.Overflow, JsonValue.parse(allocator, "[\"a\",-1e999]"));
+}
+
+test "JsonValue writes non-finite floats as null" {
+    const allocator = std.testing.allocator;
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |f| {
+        const value = JsonValue{ .float = f };
+        const direct = try value.stringify(allocator);
+        defer allocator.free(direct);
+        try std.testing.expectEqualStrings("null", direct);
+
+        const via_std = try std.json.Stringify.valueAlloc(allocator, value, .{});
+        defer allocator.free(via_std);
+        try std.testing.expectEqualStrings("null", via_std);
+
+        try std.testing.expect((try value.toStdJson(allocator)) == .null);
+    }
+}
+
+test "jsonValue accepts string slices and literals" {
+    try std.testing.expectEqualStrings("x", jsonValue(@as([]const u8, "x")).asString().?);
+    try std.testing.expectEqualStrings("literal", jsonValue("literal").asString().?);
 }
 
 test "JsonValue null and primitives" {

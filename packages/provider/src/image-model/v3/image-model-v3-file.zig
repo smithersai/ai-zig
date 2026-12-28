@@ -92,21 +92,24 @@ pub const ImageModelV3File = union(enum) {
     /// Clone the file
     pub fn clone(self: Self, allocator: std.mem.Allocator) !Self {
         return switch (self) {
-            .file => |f| .{
-                .file = .{
-                    .media_type = try allocator.dupe(u8, f.media_type),
-                    .data = switch (f.data) {
-                        .base64 => |d| .{ .base64 = try allocator.dupe(u8, d) },
-                        .binary => |d| .{ .binary = try allocator.dupe(u8, d) },
-                    },
-                    .provider_options = if (f.provider_options) |po| try shared.cloneProviderMetadata(allocator, po) else null,
-                },
+            .file => |f| blk: {
+                const media_type = try allocator.dupe(u8, f.media_type);
+                errdefer allocator.free(media_type);
+                const data: FileData.Data = switch (f.data) {
+                    .base64 => |d| .{ .base64 = try allocator.dupe(u8, d) },
+                    .binary => |d| .{ .binary = try allocator.dupe(u8, d) },
+                };
+                errdefer switch (data) {
+                    .base64, .binary => |d| allocator.free(d),
+                };
+                const provider_options: ?shared.SharedV3ProviderMetadata = if (f.provider_options) |po| try shared.cloneProviderMetadata(allocator, po) else null;
+                break :blk .{ .file = .{ .media_type = media_type, .data = data, .provider_options = provider_options } };
             },
-            .url => |u| .{
-                .url = .{
-                    .url = try allocator.dupe(u8, u.url),
-                    .provider_options = if (u.provider_options) |po| try shared.cloneProviderMetadata(allocator, po) else null,
-                },
+            .url => |u| blk: {
+                const url = try allocator.dupe(u8, u.url);
+                errdefer allocator.free(url);
+                const provider_options: ?shared.SharedV3ProviderMetadata = if (u.provider_options) |po| try shared.cloneProviderMetadata(allocator, po) else null;
+                break :blk .{ .url = .{ .url = url, .provider_options = provider_options } };
             },
         };
     }
@@ -138,6 +141,32 @@ test "ImageModelV3File url" {
     const file = ImageModelV3File.fromUrl("https://example.com/image.png");
     try std.testing.expect(file.isUrl());
     try std.testing.expectEqualStrings("https://example.com/image.png", file.getUrl().?);
+}
+
+test "ImageModelV3File clone frees earlier copies on allocation failure" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var metadata = shared.SharedV3ProviderMetadata.init(arena.allocator());
+    var data = @import("../../json-value/index.zig").JsonObject.init(arena.allocator());
+    try data.put("key", .{ .string = "value" });
+    try shared.setProviderData(&metadata, "test", data);
+
+    const file = ImageModelV3File{ .file = .{
+        .media_type = "image/png",
+        .data = .{ .base64 = "YQ==" },
+        .provider_options = metadata,
+    } };
+    const url = ImageModelV3File{ .url = .{ .url = "https://example.com", .provider_options = metadata } };
+
+    const cases = [_]struct { source: ImageModelV3File, fail_index: usize }{
+        .{ .source = file, .fail_index = 1 },
+        .{ .source = file, .fail_index = 2 },
+        .{ .source = url, .fail_index = 1 },
+    };
+    for (cases) |case| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = case.fail_index });
+        try std.testing.expectError(error.OutOfMemory, case.source.clone(failing.allocator()));
+    }
 }
 
 test "ImageModelV3File binary" {

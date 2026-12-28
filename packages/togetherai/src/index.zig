@@ -3,8 +3,6 @@
 // This module provides Together AI API integration including:
 // - Chat models (Llama, Mixtral, etc.)
 // - Embedding models
-// - Image models
-// - Reranking models
 // - OpenAI-compatible API format
 
 pub const provider = @import("togetherai-provider.zig");

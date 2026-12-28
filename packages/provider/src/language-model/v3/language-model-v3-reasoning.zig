@@ -41,10 +41,13 @@ pub const LanguageModelV3Reasoning = struct {
 
     /// Clone the reasoning content
     pub fn clone(self: Self, allocator: std.mem.Allocator) !Self {
+        const text = try allocator.dupe(u8, self.text);
+        errdefer allocator.free(text);
+        const provider_metadata: ?shared.SharedV3ProviderMetadata = if (self.provider_metadata) |pm| try shared.cloneProviderMetadata(allocator, pm) else null;
         return .{
             .type = self.type,
-            .text = try allocator.dupe(u8, self.text),
-            .provider_metadata = if (self.provider_metadata) |pm| try shared.cloneProviderMetadata(allocator, pm) else null,
+            .text = text,
+            .provider_metadata = provider_metadata,
         };
     }
 
@@ -56,6 +59,19 @@ pub const LanguageModelV3Reasoning = struct {
         }
     }
 };
+
+test "LanguageModelV3Reasoning clone frees text when metadata allocation fails" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var metadata = shared.SharedV3ProviderMetadata.init(arena.allocator());
+    var data = @import("../../json-value/index.zig").JsonObject.init(arena.allocator());
+    try data.put("key", .{ .string = "value" });
+    try shared.setProviderData(&metadata, "test", data);
+
+    const reasoning = LanguageModelV3Reasoning.initWithMetadata("thinking", metadata);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    try std.testing.expectError(error.OutOfMemory, reasoning.clone(failing.allocator()));
+}
 
 test "LanguageModelV3Reasoning basic" {
     const reasoning = LanguageModelV3Reasoning.init("Let me think about this...");

@@ -121,7 +121,10 @@ fn getApiKeyFromEnv() ?[]const u8 {
     return getenv("TOGETHER_AI_API_KEY");
 }
 
-/// Caller owns the returned HashMap and must call deinit() when done.
+/// Pass an arena allocator and release the result by freeing the arena.
+/// The Authorization value is allocated with `allocator`, while other values
+/// may be literals or borrowed from the config. The map's own deinit() does
+/// not free any values, so it is not sufficient cleanup on its own.
 fn getHeadersFn(config: *const openai_compat.OpenAICompatibleConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
@@ -371,12 +374,28 @@ test "getHeadersFn creates headers with Content-Type" {
         .base_url = "https://api.together.xyz/v1",
     };
 
-    var headers = try getHeadersFn(&config, std.testing.allocator);
-    defer headers.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const headers = try getHeadersFn(&config, arena.allocator());
 
     const content_type = headers.get("Content-Type");
     try std.testing.expect(content_type != null);
     try std.testing.expectEqualStrings("application/json", content_type.?);
+}
+
+test "getHeadersFn sets Authorization from the configured API key" {
+    const config = openai_compat.OpenAICompatibleConfig{
+        .base_url = "https://api.together.xyz/v1",
+        .api_key = "test-key",
+    };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const headers = try getHeadersFn(&config, arena.allocator());
+
+    const authorization = headers.get("Authorization");
+    try std.testing.expect(authorization != null);
+    try std.testing.expectEqualStrings("Bearer test-key", authorization.?);
 }
 
 test "togetherai providers have consistent values" {
@@ -494,7 +513,7 @@ test "TogetherAIProvider language model inherits base_url from provider" {
 
     const model = provider.languageModel("test-model");
     // The model should use the custom base_url from the provider
-    _ = model;
+    try std.testing.expectEqualStrings(custom_url, model.config.base_url);
 }
 
 test "TogetherAIProvider embedding model inherits base_url from provider" {
@@ -508,7 +527,7 @@ test "TogetherAIProvider embedding model inherits base_url from provider" {
 
     const model = provider.embeddingModel("test-embed-model");
     // The model should use the custom base_url from the provider
-    _ = model;
+    try std.testing.expectEqualStrings(custom_url, model.config.base_url);
 }
 
 test "TogetherAIProvider vtable pointer cast safety" {
