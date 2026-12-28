@@ -48,6 +48,8 @@ pub const AmazonBedrockProvider = struct {
     base_url: []const u8,
     owned_base_url: ?[]const u8 = null,
 
+    owned_models: provider_utils.OwnedModels = .{},
+
     pub const specification_version = "v3";
 
     /// Create a new Amazon Bedrock provider
@@ -70,6 +72,7 @@ pub const AmazonBedrockProvider = struct {
 
     /// Models borrow the provider's URL. Deinitialize the provider after its models.
     pub fn deinit(self: *Self) void {
+        self.owned_models.deinit();
         if (self.owned_base_url) |url| self.allocator.free(url);
         self.owned_base_url = null;
     }
@@ -131,7 +134,7 @@ pub const AmazonBedrockProvider = struct {
 
     // -- ProviderV3 Interface --
 
-    /// Convert to ProviderV3 interface
+    /// Generic model handles stay valid until provider deinit. Model IDs remain borrowed.
     pub fn asProvider(self: *Self) provider_v3.ProviderV3 {
         return .{
             .vtable = &vtable,
@@ -149,13 +152,13 @@ pub const AmazonBedrockProvider = struct {
 
     fn languageModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.LanguageModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.languageModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.languageModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asLanguageModel() };
     }
 
     fn embeddingModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.EmbeddingModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.embeddingModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.embeddingModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asEmbeddingModel() };
     }
 
@@ -280,4 +283,35 @@ test "AmazonBedrockProvider borrows a caller-provided base URL" {
     defer provider.deinit();
     try std.testing.expectEqualStrings(url, provider.base_url);
     try std.testing.expect(provider.owned_base_url == null);
+}
+
+test "Bedrock retains distinct V3 language and embedding handles until provider deinit" {
+    var provider = AmazonBedrockProvider.init(std.testing.allocator, .{ .region = "us-east-1", .base_url = "https://example.invalid" });
+    defer provider.deinit();
+    const api = provider.asProvider();
+    const first = api.languageModel("first").success;
+    const second = api.languageModel("second").success;
+    const embedding = api.embeddingModel("embedding").success;
+    const other = api.embeddingModel("other").success;
+    try std.testing.expect(first.impl != second.impl);
+    try std.testing.expect(embedding.impl != other.impl);
+    try std.testing.expectEqualStrings("first", first.getModelId());
+    try std.testing.expectEqualStrings("second", second.getModelId());
+    try std.testing.expectEqualStrings("embedding", embedding.getModelId());
+    try std.testing.expectEqualStrings("other", other.getModelId());
+}
+
+test "Bedrock reports unsupported V3 generation without producing an empty answer" {
+    const Capture = struct {
+        fn done(ptr: ?*anyopaque, result: lm.LanguageModelV3.GenerateResult) void {
+            const failure: *?anyerror = @ptrCast(@alignCast(ptr.?));
+            if (result == .failure) failure.* = result.failure;
+        }
+    };
+    var provider = AmazonBedrockProvider.init(std.testing.allocator, .{ .region = "us-east-1", .base_url = "https://example.invalid" });
+    defer provider.deinit();
+    const model = provider.asProvider().languageModel("chat").success;
+    var failure: ?anyerror = null;
+    model.doGenerate(.{ .prompt = &.{} }, std.testing.allocator, Capture.done, &failure);
+    try std.testing.expectEqual(error.UnsupportedGeneration, failure.?);
 }

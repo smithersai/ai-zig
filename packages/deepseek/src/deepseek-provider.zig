@@ -28,6 +28,8 @@ pub const DeepSeekProvider = struct {
     settings: DeepSeekProviderSettings,
     base_url: []const u8,
 
+    owned_models: provider_utils.OwnedModels = .{},
+
     pub const specification_version = "v3";
 
     /// Create a new DeepSeek provider
@@ -43,7 +45,7 @@ pub const DeepSeekProvider = struct {
 
     /// Deinitialize the provider
     pub fn deinit(self: *Self) void {
-        _ = self;
+        self.owned_models.deinit();
     }
 
     /// Get the provider name
@@ -76,7 +78,7 @@ pub const DeepSeekProvider = struct {
         };
     }
 
-    /// Convert to ProviderV3 interface
+    /// Generic model handles stay valid until provider deinit. Model IDs remain borrowed.
     pub fn asProvider(self: *Self) provider_v3.ProviderV3 {
         return .{
             .vtable = &vtable,
@@ -94,7 +96,7 @@ pub const DeepSeekProvider = struct {
 
     fn languageModelVtable(impl: *anyopaque, model_id: []const u8) provider_v3.LanguageModelResult {
         const self: *Self = @ptrCast(@alignCast(impl));
-        var model = self.languageModel(model_id);
+        const model = self.owned_models.add(self.allocator, self.languageModel(model_id)) catch |err| return .{ .failure = err };
         return .{ .success = model.asLanguageModel() };
     }
 
@@ -174,3 +176,49 @@ test "DeepSeekProvider language model" {
 }
 
 const getenv = @import("provider").getenv;
+
+test "DeepSeek retains distinct V3 language handles until provider deinit" {
+    var provider = DeepSeekProvider.init(std.testing.allocator, .{ .base_url = "https://example.invalid" });
+    defer provider.deinit();
+    const api = provider.asProvider();
+    const first = api.languageModel("first").success;
+    const second = api.languageModel("second").success;
+    try std.testing.expect(first.impl != second.impl);
+    try std.testing.expectEqualStrings("first", first.getModelId());
+    try std.testing.expectEqualStrings("second", second.getModelId());
+}
+
+test "DeepSeek reports unsupported streaming without finish or completion" {
+    const Probe = struct {
+        const Self = @This();
+        events: usize = 0,
+        failure: ?anyerror = null,
+
+        fn part(ptr: ?*anyopaque, _: @import("provider").LanguageModelV3StreamPart) void {
+            const self: *Self = @ptrCast(@alignCast(ptr.?));
+            self.events += 1;
+        }
+
+        fn fail(ptr: ?*anyopaque, err: anyerror) void {
+            const self: *Self = @ptrCast(@alignCast(ptr.?));
+            self.failure = err;
+        }
+
+        fn complete(ptr: ?*anyopaque, _: ?@import("provider").LanguageModelV3.StreamCompleteInfo) void {
+            const self: *Self = @ptrCast(@alignCast(ptr.?));
+            self.events += 1;
+        }
+    };
+    var provider = DeepSeekProvider.init(std.testing.allocator, .{ .base_url = "https://example.invalid" });
+    defer provider.deinit();
+    const model = provider.asProvider().languageModel("chat").success;
+    var probe = Probe{};
+    model.doStream(.{ .prompt = &.{} }, std.testing.allocator, .{
+        .on_part = Probe.part,
+        .on_error = Probe.fail,
+        .on_complete = Probe.complete,
+        .ctx = &probe,
+    });
+    try std.testing.expectEqual(error.UnsupportedStreaming, probe.failure.?);
+    try std.testing.expectEqual(0, probe.events);
+}

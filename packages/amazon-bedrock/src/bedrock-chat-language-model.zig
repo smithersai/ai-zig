@@ -1,6 +1,5 @@
 const std = @import("std");
 const lm = @import("provider").language_model;
-const shared = @import("provider").shared;
 const provider_utils = @import("provider-utils");
 
 const config_mod = @import("bedrock-config.zig");
@@ -38,114 +37,24 @@ pub const BedrockChatLanguageModel = struct {
         return self.config.provider;
     }
 
-    /// Generate content (non-streaming)
+    /// This adapter has no generation transport. Never report a fabricated completion.
     pub fn doGenerate(
-        self: *Self,
-        call_options: lm.LanguageModelV3CallOptions,
-        result_allocator: std.mem.Allocator,
+        _: *Self,
+        _: lm.LanguageModelV3CallOptions,
+        _: std.mem.Allocator,
         callback: *const fn (?lm.LanguageModelV3.GenerateResult, ?anyerror, ?*anyopaque) void,
         callback_context: ?*anyopaque,
     ) void {
-        // Use arena for request processing
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        // Build the request body
-        const request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
-            callback(null, err, callback_context);
-            return;
-        };
-
-        // Build URL
-        const url = config_mod.buildConverseUrl(
-            request_allocator,
-            self.config.base_url,
-            self.model_id,
-        ) catch |err| {
-            callback(null, err, callback_context);
-            return;
-        };
-
-        // Get headers
-        if (self.config.headers_fn) |headers_fn| {
-            _ = headers_fn(&self.config, request_allocator) catch |err| {
-                callback(null, err, callback_context);
-                return;
-            };
-        }
-
-        // Serialize request body
-        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
-        std.json.Stringify.value(request_body, .{}, &body_buffer.writer) catch |err| {
-            callback(null, err, callback_context);
-            return;
-        };
-
-        _ = url;
-
-        // For now, return placeholder result
-        const result = lm.LanguageModelV3.GenerateResult{
-            .content = &[_]lm.LanguageModelV3Content{},
-            .finish_reason = .stop,
-            .usage = .{
-                .prompt_tokens = 0,
-                .completion_tokens = 0,
-            },
-            .warnings = &[_]shared.SharedV3Warning{},
-        };
-
-        _ = result_allocator;
-        callback(result, null, callback_context);
+        callback(null, error.UnsupportedGeneration, callback_context);
     }
 
-    /// Stream content
     pub fn doStream(
-        self: *Self,
-        call_options: lm.LanguageModelV3CallOptions,
-        result_allocator: std.mem.Allocator,
+        _: *Self,
+        _: lm.LanguageModelV3CallOptions,
+        _: std.mem.Allocator,
         callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) void {
-        // Use arena for request processing
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        // Build the request body
-        const request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
-            callbacks.on_error(err, callbacks.context);
-            return;
-        };
-
-        // Build URL
-        const url = config_mod.buildConverseStreamUrl(
-            request_allocator,
-            self.config.base_url,
-            self.model_id,
-        ) catch |err| {
-            callbacks.on_error(err, callbacks.context);
-            return;
-        };
-
-        _ = url;
-        _ = request_body;
-        _ = result_allocator;
-
-        // Emit stream start
-        callbacks.on_part(.{ .stream_start = .{} }, callbacks.context);
-
-        // For now, emit completion
-        callbacks.on_part(.{
-            .finish = .{
-                .finish_reason = .stop,
-                .usage = .{
-                    .prompt_tokens = 0,
-                    .completion_tokens = 0,
-                },
-            },
-        }, callbacks.context);
-
-        callbacks.on_complete(callbacks.context);
+        callbacks.on_error(callbacks.ctx, error.UnsupportedStreaming);
     }
 
     /// Build the request body for the Converse API
@@ -181,26 +90,17 @@ pub const BedrockChatLanguageModel = struct {
                                 try content.append(.{ .object = text_obj });
                             },
                             .file => |f| {
-                                if (f.media_type) |mt| {
-                                    if (std.mem.startsWith(u8, mt, "image/")) {
-                                        var image_obj = std.json.ObjectMap.empty;
-                                        var source = std.json.ObjectMap.empty;
+                                if (!std.mem.startsWith(u8, f.media_type, "image/")) return error.UnsupportedFileType;
+                                const bytes = (try f.data.getBase64(allocator)) orelse return error.UnsupportedImageUrl;
+                                var source = std.json.ObjectMap.empty;
+                                try source.put(allocator, "bytes", .{ .string = bytes });
+                                var image_obj = std.json.ObjectMap.empty;
+                                try image_obj.put(allocator, "format", .{ .string = f.media_type["image/".len..] });
+                                try image_obj.put(allocator, "source", .{ .object = source });
 
-                                        switch (f.data) {
-                                            .base64 => |data| {
-                                                try source.put(allocator, "bytes", .{ .string = data });
-                                            },
-                                            else => {},
-                                        }
-
-                                        try image_obj.put(allocator, "format", .{ .string = std.mem.trimLeft(u8, mt, "image/") });
-                                        try image_obj.put(allocator, "source", .{ .object = source });
-
-                                        var wrapper = std.json.ObjectMap.empty;
-                                        try wrapper.put(allocator, "image", .{ .object = image_obj });
-                                        try content.append(.{ .object = wrapper });
-                                    }
-                                }
+                                var wrapper = std.json.ObjectMap.empty;
+                                try wrapper.put(allocator, "image", .{ .object = image_obj });
+                                try content.append(.{ .object = wrapper });
                             },
                         }
                     }
@@ -225,8 +125,7 @@ pub const BedrockChatLanguageModel = struct {
                                 try tool_use.put(allocator, "toolUseId", .{ .string = tc.tool_call_id });
                                 try tool_use.put(allocator, "name", .{ .string = tc.tool_name });
 
-                                const parsed = try std.json.parseFromSlice(std.json.Value, allocator, tc.input, .{});
-                                try tool_use.put(allocator, "input", parsed.value);
+                                try tool_use.put(allocator, "input", try tc.input.toStdJson(allocator));
 
                                 var wrapper = std.json.ObjectMap.empty;
                                 try wrapper.put(allocator, "toolUse", .{ .object = tool_use });
@@ -330,7 +229,7 @@ pub const BedrockChatLanguageModel = struct {
                         if (func.description) |desc| {
                             try tool_spec.put(allocator, "description", .{ .string = desc });
                         }
-                        try tool_spec.put(allocator, "inputSchema", func.input_schema);
+                        try tool_spec.put(allocator, "inputSchema", try func.input_schema.toStdJson(allocator));
 
                         var tool_obj = std.json.ObjectMap.empty;
                         try tool_obj.put(allocator, "toolSpec", .{ .object = tool_spec });
@@ -360,17 +259,26 @@ pub const BedrockChatLanguageModel = struct {
         .doStream = doStreamVtable,
         .getModelId = getModelIdVtable,
         .getProvider = getProviderVtable,
+        .getSupportedUrls = getSupportedUrlsVtable,
     };
 
-    fn doGenerateVtable(
-        impl: *anyopaque,
-        call_options: lm.LanguageModelV3CallOptions,
-        result_allocator: std.mem.Allocator,
-        callback: *const fn (?lm.LanguageModelV3.GenerateResult, ?anyerror, ?*anyopaque) void,
-        callback_context: ?*anyopaque,
+    fn getSupportedUrlsVtable(
+        _: *anyopaque,
+        allocator: std.mem.Allocator,
+        callback: *const fn (?*anyopaque, lm.LanguageModelV3.SupportedUrlsResult) void,
+        ctx: ?*anyopaque,
     ) void {
-        const self: *Self = @ptrCast(@alignCast(impl));
-        self.doGenerate(call_options, result_allocator, callback, callback_context);
+        callback(ctx, .{ .success = std.StringHashMap([]const []const u8).init(allocator) });
+    }
+
+    fn doGenerateVtable(
+        _: *anyopaque,
+        _: lm.LanguageModelV3CallOptions,
+        _: std.mem.Allocator,
+        callback: *const fn (?*anyopaque, lm.LanguageModelV3.GenerateResult) void,
+        ctx: ?*anyopaque,
+    ) void {
+        callback(ctx, .{ .failure = error.UnsupportedGeneration });
     }
 
     fn doStreamVtable(
@@ -405,4 +313,20 @@ test "BedrockChatLanguageModel init" {
 
     try std.testing.expectEqualStrings("anthropic.claude-3-5-sonnet-20241022-v2:0", model.getModelId());
     try std.testing.expectEqualStrings("bedrock", model.getProvider());
+}
+
+test "Bedrock builds image content from V3 file data" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var model = BedrockChatLanguageModel.init(allocator, "chat", .{ .base_url = "https://example.invalid", .region = "us-east-1" });
+    const body = try model.buildRequestBody(allocator, .{
+        .prompt = &.{.{ .role = .user, .content = .{ .user = &.{
+            .{ .file = .{ .media_type = "image/gif", .data = .{ .binary = "abc" } } },
+        } } }},
+    });
+    const message = body.object.get("messages").?.array.items[0].object;
+    const image = message.get("content").?.array.items[0].object.get("image").?.object;
+    try std.testing.expectEqualStrings("gif", image.get("format").?.string);
+    try std.testing.expectEqualStrings("YWJj", image.get("source").?.object.get("bytes").?.string);
 }

@@ -1,6 +1,5 @@
 const std = @import("std");
 const lm = @import("provider").language_model;
-const shared = @import("provider").shared;
 const provider_utils = @import("provider-utils");
 
 const config_mod = @import("deepseek-config.zig");
@@ -39,83 +38,24 @@ pub const DeepSeekChatLanguageModel = struct {
         return self.config.provider;
     }
 
-    /// Generate content (non-streaming)
+    /// This adapter has no generation transport. Never report a fabricated completion.
     pub fn doGenerate(
-        self: *const Self,
-        call_options: lm.LanguageModelV3CallOptions,
-        result_allocator: std.mem.Allocator,
+        _: *const Self,
+        _: lm.LanguageModelV3CallOptions,
+        _: std.mem.Allocator,
         callback: *const fn (?*anyopaque, lm.LanguageModelV3.GenerateResult) void,
         callback_context: ?*anyopaque,
     ) void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        const request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        const url = config_mod.buildChatCompletionsUrl(
-            request_allocator,
-            self.config.base_url,
-        ) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        _ = url;
-        _ = request_body;
-
-        const result = lm.LanguageModelV3.GenerateSuccess{
-            .content = &[_]lm.LanguageModelV3Content{},
-            .finish_reason = .stop,
-            .usage = .{
-                .prompt_tokens = 0,
-                .completion_tokens = 0,
-            },
-            .warnings = &[_]shared.SharedV3Warning{},
-        };
-
-        _ = result_allocator;
-        callback(callback_context, .{ .success = result });
+        callback(callback_context, .{ .failure = error.UnsupportedGeneration });
     }
 
-    /// Stream content
     pub fn doStream(
-        self: *const Self,
-        call_options: lm.LanguageModelV3CallOptions,
-        result_allocator: std.mem.Allocator,
+        _: *const Self,
+        _: lm.LanguageModelV3CallOptions,
+        _: std.mem.Allocator,
         callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        var request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
-            callbacks.on_error(callbacks.ctx, err);
-            return;
-        };
-
-        if (request_body == .object) {
-            request_body.object.put("stream", .{ .bool = true }) catch |err| {
-                callbacks.on_error(callbacks.ctx, err);
-                return;
-            };
-        }
-
-        _ = result_allocator;
-
-        callbacks.on_part(callbacks.ctx, .{
-            .finish = .{
-                .finish_reason = .stop,
-                .usage = .{
-                    .prompt_tokens = 0,
-                    .completion_tokens = 0,
-                },
-            },
-        });
-        callbacks.on_complete(callbacks.ctx, null);
+        callbacks.on_error(callbacks.ctx, error.UnsupportedStreaming);
     }
 
     /// Build the request body (OpenAI format)
@@ -171,7 +111,7 @@ pub const DeepSeekChatLanguageModel = struct {
 
                                 var func = std.json.ObjectMap.empty;
                                 try func.put(allocator, "name", .{ .string = tc.tool_name });
-                                try func.put(allocator, "arguments", .{ .string = tc.input });
+                                try func.put(allocator, "arguments", .{ .string = try tc.input.stringify(allocator) });
                                 try tool_call.put(allocator, "function", .{ .object = func });
 
                                 try tool_calls.append(.{ .object = tool_call });
@@ -245,7 +185,7 @@ pub const DeepSeekChatLanguageModel = struct {
                         if (func.description) |desc| {
                             try func_obj.put(allocator, "description", .{ .string = desc });
                         }
-                        try func_obj.put(allocator, "parameters", func.input_schema);
+                        try func_obj.put(allocator, "parameters", try func.input_schema.toStdJson(allocator));
 
                         try tool_obj.put(allocator, "function", .{ .object = func_obj });
                         try tools_array.append(.{ .object = tool_obj });
@@ -287,4 +227,25 @@ test "DeepSeekChatLanguageModel init" {
 
     try std.testing.expectEqualStrings("deepseek-chat", model.getModelId());
     try std.testing.expectEqualStrings("deepseek", model.getProvider());
+}
+
+test "DeepSeek builds nested tool schemas and serializes structured tool arguments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const model = DeepSeekChatLanguageModel.init(allocator, "chat", .{ .base_url = "https://example.invalid" });
+    const schema = try @import("provider").JsonValue.parse(allocator, "{\"properties\":{\"x\":{\"type\":\"integer\"}}}");
+    const args = try @import("provider").JsonValue.parse(allocator, "{\"x\":7}");
+    const body = try model.buildRequestBody(allocator, .{
+        .prompt = &.{.{ .role = .assistant, .content = .{ .assistant = &.{
+            .{ .tool_call = .{ .tool_call_id = "id", .tool_name = "count", .input = args } },
+        } } }},
+        .tools = &.{.{ .function = .{ .name = "count", .input_schema = schema } }},
+    });
+    const tool = body.object.get("tools").?.array.items[0].object.get("function").?.object;
+    const properties = tool.get("parameters").?.object.get("properties").?.object;
+    try std.testing.expectEqualStrings("integer", properties.get("x").?.object.get("type").?.string);
+    const message = body.object.get("messages").?.array.items[0].object;
+    const call = message.get("tool_calls").?.array.items[0].object.get("function").?.object;
+    try std.testing.expectEqualStrings("{\"x\":7}", call.get("arguments").?.string);
 }
