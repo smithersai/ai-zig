@@ -84,6 +84,10 @@ pub const StreamObjectOptions = struct {
     /// Output mode
     mode: OutputMode = .auto,
 
+    /// Explicit metadata takes precedence over the schema defaults.
+    schema_name: ?[]const u8 = null,
+    schema_description: ?[]const u8 = null,
+
     /// Call settings
     settings: CallSettings = .{},
 
@@ -162,7 +166,7 @@ pub const StreamObjectResult = struct {
                 if (self._parsed) |parsed| parsed.deinit();
                 self._parsed = null;
                 self.partial_object = null;
-                self._parsed = generate_object.parseJsonOutput(self.allocator, self.raw_text.items) catch |err| switch (err) {
+                self._parsed = generate_object.parseOutput(self.allocator, self.options.mode, self.raw_text.items) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     // Not complete yet
                     else => return,
@@ -199,6 +203,7 @@ const ObjectBridge = struct {
     callbacks: ObjectStreamCallbacks,
     failed: bool = false,
     completed: bool = false,
+    received_tool: bool = false,
 
     fn emit(self: *ObjectBridge, part: ObjectStreamPart) void {
         self.result.processPart(part) catch |err| return self.fail(err);
@@ -210,14 +215,27 @@ const ObjectBridge = struct {
         self.callbacks.on_error(err, self.callbacks.context);
     }
 
+    fn appendText(self: *ObjectBridge, text: []const u8) void {
+        self.emit(.{ .partial = .{ .text = text } });
+        if (self.result.partial_object) |object| {
+            self.callbacks.on_part(.{ .object_update = .{ .partial_object = object } }, self.callbacks.context);
+        }
+    }
+
     fn onPart(ctx: ?*anyopaque, part: provider_types.LanguageModelV3StreamPart) void {
         const self: *ObjectBridge = @ptrCast(@alignCast(ctx.?));
+        if (self.failed) return;
+        const options = self.result.options;
         switch (part) {
-            .text_delta => |d| {
-                self.emit(.{ .partial = .{ .text = d.delta } });
-                if (self.result.partial_object) |object| {
-                    self.callbacks.on_part(.{ .object_update = .{ .partial_object = object } }, self.callbacks.context);
+            .text_delta => |d| if (options.mode != .tool) self.appendText(d.delta),
+            // Providers can send both input deltas and the completed call.
+            // Read only the completed arguments so they cannot be counted twice.
+            .tool_call => |call| if (options.mode == .tool) {
+                if (self.received_tool or !std.mem.eql(u8, call.tool_name, generate_object.toolName(options))) {
+                    return self.fail(error.ParseError);
                 }
+                self.received_tool = true;
+                self.appendText(call.input);
             },
             .finish => |finish| self.result.usage = model_call.mapUsage(finish.usage),
             .@"error" => |e| {

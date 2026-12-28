@@ -1101,3 +1101,84 @@ test "structured generation rejects invalid and unsupported schemas before dispa
     try testing.expectEqual(null, log.failure);
     try testing.expectEqualStrings("", log.text.items);
 }
+
+test "object generation uses JSON format and forwards schema metadata" {
+    const Check = struct {
+        fn check(_: usize, o: CallOptions) !void {
+            try testing.expect(o.response_format == .json);
+            const format = o.response_format.json;
+            try testing.expect(format.schema.? == .object);
+            try testing.expectEqualStrings("person", format.name.?);
+            try testing.expectEqualStrings("A user", format.description.?);
+            try testing.expect(o.tools == null);
+        }
+    };
+    var scripted = ScriptedModel{ .replies = &.{textReply("{}")}, .check = Check.check };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var result = try ai.generateObject(testing.allocator, .{
+        .model = &model,
+        .schema = .{ .json_schema = .{ .object = .empty }, .name = "person", .description = "A user" },
+        .prompt = "Go",
+        .mode = .json,
+    });
+    defer result.deinit();
+    try scripted.expectCalls(1);
+}
+
+test "tool mode requires exactly the requested call and reads its arguments instead of prose" {
+    const Check = struct {
+        fn check(_: usize, o: CallOptions) !void {
+            try testing.expect(o.tools != null);
+            try testing.expectEqual(1, o.tools.?.len);
+            const tool = o.tools.?[0].function;
+            try testing.expectEqualStrings("forecast", tool.name);
+            try testing.expectEqualStrings("City request", tool.description.?);
+            try testing.expect(tool.input_schema == .object);
+            try testing.expectEqualStrings("forecast", o.tool_choice.?.tool.tool_name);
+        }
+    };
+    const call: Content = .{ .tool_call = .{ .tool_call_id = "1", .tool_name = "forecast", .input = "{\"city\":\"Rome\"}" } };
+    const wrong: Content = .{ .tool_call = .{ .tool_call_id = "2", .tool_name = "other", .input = "{}" } };
+    const prose: Content = .{ .text = .{ .text = "{}" } };
+    var scripted = ScriptedModel{ .replies = &.{ &.{ prose, call }, &.{wrong}, &.{ call, call }, &.{prose}, &.{ prose, call }, &.{wrong} }, .check = Check.check };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    const options = ai.GenerateObjectOptions{
+        .model = &model,
+        .schema = .{ .json_schema = .{ .object = .empty }, .name = "original", .description = "old" },
+        .schema_name = "forecast",
+        .schema_description = "City request",
+        .prompt = "Go",
+        .mode = .tool,
+    };
+    var result = try ai.generateObject(testing.allocator, options);
+    defer result.deinit();
+    try testing.expect(result.object.object.contains("city"));
+    try testing.expectEqualStrings("Rome", result.object.object.get("city").?.string);
+    try testing.expectEqualStrings(call.tool_call.input, result.raw_text);
+    for (0..3) |_| try testing.expectError(error.ParseError, ai.generateObject(testing.allocator, options));
+    var log: StreamLog = .{};
+    defer log.deinit();
+    const streaming = ai.StreamObjectOptions{
+        .model = &model,
+        .schema = .{ .json_schema = .{ .object = .empty }, .name = "forecast", .description = "City request" },
+        .prompt = "Go",
+        .mode = .tool,
+        .callbacks = .{ .on_part = StreamLog.onObjectPart, .on_error = StreamLog.onError, .on_complete = StreamLog.onComplete, .context = &log },
+    };
+    const streamed = try ai.streamObject(testing.allocator, streaming);
+    defer {
+        streamed.deinit();
+        testing.allocator.destroy(streamed);
+    }
+    try testing.expect(streamed.getObject() != null and streamed.getObject().?.object.contains("city"));
+    try testing.expectEqualStrings("Rome", streamed.getObject().?.object.get("city").?.string);
+    try testing.expectEqualStrings(call.tool_call.input, streamed.raw_text.items);
+    const failed = try ai.streamObject(testing.allocator, streaming);
+    defer {
+        failed.deinit();
+        testing.allocator.destroy(failed);
+    }
+    try testing.expectEqual(error.ParseError, log.failure.?);
+    try testing.expect(failed.getObject() == null);
+    try scripted.expectCalls(6);
+}

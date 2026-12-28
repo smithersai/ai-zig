@@ -30,7 +30,7 @@ pub const OutputMode = enum {
     /// Use tool/function calling
     tool,
 
-    /// Auto-select based on model capabilities
+    /// Include the schema in the prompt for models without native structured output.
     auto,
 };
 
@@ -134,11 +134,22 @@ pub fn generateObject(
     call_options.error_diagnostic = options.error_diagnostic;
     const generated = try model_call.generate(options.model, call_options, arena_allocator);
 
-    const content = try model_call.copyContent(arena_allocator, generated.content);
-    const raw_text = try model_call.joinText(arena_allocator, content, .text);
+    const raw_text = if (options.mode == .tool) blk: {
+        var input: ?[]const u8 = null;
+        for (generated.content) |item| {
+            if (item != .tool_call) continue;
+            const call = item.tool_call;
+            if (input != null or !std.mem.eql(u8, call.tool_name, toolName(options))) return error.ParseError;
+            input = call.input;
+        }
+        break :blk input orelse return error.ParseError;
+    } else blk: {
+        const content = try model_call.copyContent(arena_allocator, generated.content);
+        break :blk try model_call.joinText(arena_allocator, content, .text);
+    };
 
     // Parse JSON from model output. The parsed value also owns the strings of the result
-    const parsed = parseJsonOutput(allocator, raw_text) catch |err| return switch (err) {
+    const parsed = parseOutput(allocator, options.mode, raw_text) catch |err| return switch (err) {
         error.OutOfMemory => GenerateObjectError.OutOfMemory,
         else => GenerateObjectError.ParseError,
     };
@@ -161,13 +172,46 @@ pub fn generateObject(
     };
 }
 
-/// Build the model call for `generateObject` or `streamObject` options, with the
-/// schema instructions appended to the system prompt.
+pub fn toolName(options: anytype) []const u8 {
+    return options.schema_name orelse options.schema.name orelse "response";
+}
+
+/// Tool arguments must be a single JSON value. Only textual answers can contain prose.
+pub fn parseOutput(allocator: std.mem.Allocator, mode: OutputMode, text: []const u8) !std.json.Parsed(std.json.Value) {
+    if (mode == .tool) return std.json.parseFromSlice(std.json.Value, allocator, text, .{ .allocate = .alloc_always });
+    return parseJsonOutput(allocator, text);
+}
+
+/// Use the same provider contract for streaming and buffered object generation.
 pub fn objectCallOptions(
     arena: std.mem.Allocator,
     options: anytype,
 ) (model_call.PromptError || error{InvalidSchema})!provider_types.LanguageModelV3CallOptions {
     try validation.checkSchema(arena, options.schema.json_schema);
+    if (options.mode != .auto) {
+        const messages = try model_call.initialMessages(arena, options.system, options.prompt, options.messages);
+        const description = options.schema_description orelse options.schema.description;
+        if (options.mode == .tool) {
+            const name = toolName(options);
+            if (name.len == 0) return error.InvalidSchema;
+            return model_call.buildCallOptions(arena, messages.items, .{
+                .settings = options.settings,
+                .tools = &.{.{ .name = name, .description = description, .parameters = options.schema.json_schema }},
+                .tool_choice = .{ .tool = name },
+            });
+        }
+        var call = try model_call.buildCallOptions(arena, messages.items, .{ .settings = options.settings });
+        const schema = provider_types.JsonValue.fromStdJson(arena, options.schema.json_schema) catch |err| switch (err) {
+            error.Overflow => return error.InvalidSchema,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        call.response_format = .{ .json = .{
+            .schema = schema,
+            .name = options.schema_name orelse options.schema.name,
+            .description = description,
+        } };
+        return call;
+    }
     const schema_json = try std.json.Stringify.valueAlloc(arena, options.schema.json_schema, .{});
     const system = try std.mem.concat(arena, u8, &.{
         options.system orelse "",
