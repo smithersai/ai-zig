@@ -232,7 +232,7 @@ test "stream ignores unknown blocks, deltas and events" {
 }
 
 test "recorded streams keep their text and mark tools that Anthropic ran" {
-    inline for (.{ "anthropic-mcp.1", "anthropic-web-search-tool.1", "anthropic-web-fetch-tool.1" }) |name| {
+    inline for (.{ "anthropic-mcp.1", "anthropic-web-search-tool.1", "anthropic-web-fetch-tool.1", "anthropic-code-execution-20250825.2" }) |name| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();

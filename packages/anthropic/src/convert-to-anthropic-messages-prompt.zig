@@ -58,6 +58,7 @@ pub fn convertToAnthropicMessagesPrompt(
                 for (msg.content.user) |part| {
                     switch (part) {
                         .text => |t| {
+                            if (t.text.len == 0) continue; // The API rejects empty text
                             try content_parts.append(allocator, .{
                                 .text = .{
                                     .type = "text",
@@ -95,6 +96,7 @@ pub fn convertToAnthropicMessagesPrompt(
                 for (msg.content.assistant) |part| {
                     switch (part) {
                         .text => |t| {
+                            if (t.text.len == 0) continue; // The API rejects empty text
                             try content_parts.append(allocator, .{
                                 .text = .{
                                     .type = "text",
@@ -121,7 +123,7 @@ pub fn convertToAnthropicMessagesPrompt(
                             });
                         },
                         .reasoning => |r| {
-                            if (options.send_reasoning) {
+                            if (options.send_reasoning and r.text.len > 0) {
                                 // Reasoning is sent as text with special handling
                                 try content_parts.append(allocator, .{
                                     .text = .{
@@ -131,7 +133,10 @@ pub fn convertToAnthropicMessagesPrompt(
                                 });
                             }
                         },
-                        else => {},
+                        else => try warnings.append(allocator, shared.SharedV3Warning.unsupportedFeature(
+                            @tagName(part),
+                            "left out of the request",
+                        )),
                     }
                 }
 
@@ -244,6 +249,56 @@ test "convertToAnthropicMessagesPrompt preserves multiple system messages and us
     try std.testing.expectEqual(@as(usize, 2), result.messages.len);
     try std.testing.expectEqualStrings("Question one.", result.messages[0].content[0].text.text);
     try std.testing.expectEqualStrings("Question two.", result.messages[1].content[0].text.text);
+}
+
+test "convertToAnthropicMessagesPrompt omits empty text" {
+    const allocator = std.testing.allocator;
+    const messages = [_]lm.LanguageModelV3Message{
+        .{ .role = .user, .content = .{ .user = &.{
+            .{ .text = .{ .text = "" } },
+            .{ .text = .{ .text = "Question." } },
+        } } },
+        .{ .role = .assistant, .content = .{ .assistant = &.{
+            .{ .text = .{ .text = "" } },
+        } } },
+        .{ .role = .assistant, .content = .{ .assistant = &.{
+            .{ .reasoning = .{ .text = "" } },
+            .{ .text = .{ .text = "" } },
+            .{ .tool_call = .{ .tool_call_id = "toolu_1", .tool_name = "lookup", .input = .{ .object = .init(allocator) } } },
+        } } },
+    };
+
+    var result = try convertToAnthropicMessagesPrompt(allocator, .{ .prompt = &messages });
+    defer freeConvertResult(allocator, &result);
+
+    try std.testing.expectEqual(2, result.messages.len);
+    try std.testing.expectEqual(1, result.messages[0].content.len);
+    try std.testing.expectEqualStrings("Question.", result.messages[0].content[0].text.text);
+    try std.testing.expectEqual(1, result.messages[1].content.len);
+    try std.testing.expectEqualStrings("toolu_1", result.messages[1].content[0].tool_use.id);
+    try std.testing.expectEqual(0, result.warnings.len);
+}
+
+test "convertToAnthropicMessagesPrompt warns about unsupported assistant parts" {
+    const allocator = std.testing.allocator;
+    const Content = @FieldType(lm.LanguageModelV3Message, "content");
+    const AssistantPart = std.meta.Elem(@FieldType(Content, "assistant"));
+    inline for (comptime std.meta.fieldNames(AssistantPart)) |name| {
+        const supported = comptime (std.mem.eql(u8, name, "text") or
+            std.mem.eql(u8, name, "tool_call") or
+            std.mem.eql(u8, name, "reasoning"));
+        if (supported) continue;
+
+        // Only the tag is read, so the payload can stay undefined
+        const parts = [_]AssistantPart{@unionInit(AssistantPart, name, undefined)};
+        const messages = [_]lm.LanguageModelV3Message{
+            .{ .role = .assistant, .content = .{ .assistant = &parts } },
+        };
+        var result = try convertToAnthropicMessagesPrompt(allocator, .{ .prompt = &messages });
+        defer freeConvertResult(allocator, &result);
+        try std.testing.expectEqual(1, result.warnings.len);
+        try std.testing.expectEqual(0, result.messages.len);
+    }
 }
 
 test "convertToAnthropicMessagesPrompt omits absent system content" {
