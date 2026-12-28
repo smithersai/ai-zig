@@ -74,7 +74,6 @@ pub fn main(init: std.process.Init) !void {
     {
         var provider = groq.createGroq(allocator);
         defer provider.deinit();
-        var model = provider.transcriptionModel("whisper-large-v3");
 
         std.debug.print("Basic transcription with options:\n", .{});
         std.debug.print("  const result = try ai.transcribe(allocator, .{{\n", .{});
@@ -116,7 +115,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("Segments with timestamps:\n", .{});
     std.debug.print("  if (result.segments) |segments| {{\n", .{});
     std.debug.print("      for (segments) |segment| {{\n", .{});
-    std.debug.print("          std.debug.print(\"[{{d:.2}s - {{d:.2}s}] {{s}}\\n\", .{{\n", .{});
+    std.debug.print("          std.debug.print(\"[{{d:.2}}s - {{d:.2}}s] {{s}}\\n\", .{{\n", .{});
     std.debug.print("              segment.start,\n", .{});
     std.debug.print("              segment.end,\n", .{});
     std.debug.print("              segment.text,\n", .{});
@@ -133,7 +132,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("Word-level timestamps:\n", .{});
     std.debug.print("  if (result.words) |words| {{\n", .{});
     std.debug.print("      for (words) |word| {{\n", .{});
-    std.debug.print("          std.debug.print(\"{{s}} [{{d:.2}s-{{d:.2}s}]\", .{{\n", .{});
+    std.debug.print("          std.debug.print(\"{{s}} [{{d:.2}}s-{{d:.2}}s]\", .{{\n", .{});
     std.debug.print("              word.word,\n", .{});
     std.debug.print("              word.start,\n", .{});
     std.debug.print("              word.end,\n", .{});

@@ -156,31 +156,50 @@ pub fn createParameterSchema(allocator: std.mem.Allocator, properties: anytype) 
     var props = std.json.ObjectMap.empty;
     var required = std.json.Array.init(allocator);
 
-    inline for (std.meta.fields(@TypeOf(properties))) |field| {
-        const value = @field(properties, field.name);
+    inline for (@typeInfo(@TypeOf(properties)).@"struct".field_names) |name| {
+        const value = @field(properties, name);
         var prop = std.json.ObjectMap.empty;
 
         if (@hasField(@TypeOf(value), "type")) {
             try prop.put(allocator, "type", std.json.Value{ .string = value.type });
         }
         if (@hasField(@TypeOf(value), "description")) {
-            if (value.description) |desc| {
+            // Coerce first, so a plain string and an optional both work.
+            const description: ?[]const u8 = value.description;
+            if (description) |desc| {
                 try prop.put(allocator, "description", std.json.Value{ .string = desc });
             }
         }
         if (@hasField(@TypeOf(value), "required")) {
             if (value.required) {
-                try required.append(std.json.Value{ .string = field.name });
+                try required.append(std.json.Value{ .string = name });
             }
         }
 
-        try props.put(allocator, field.name, std.json.Value{ .object = prop });
+        try props.put(allocator, name, std.json.Value{ .object = prop });
     }
 
     try schema.put(allocator, "properties", std.json.Value{ .object = props });
     try schema.put(allocator, "required", std.json.Value{ .array = required });
 
     return std.json.Value{ .object = schema };
+}
+
+test "createParameterSchema accepts plain and optional descriptions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const schema = try createParameterSchema(arena.allocator(), .{
+        .city = .{ .type = "string", .description = "City", .required = true },
+        .unit = .{ .type = "string", .description = @as(?[]const u8, null) },
+    });
+
+    const properties = schema.object.get("properties").?.object;
+    try std.testing.expectEqualStrings("City", properties.get("city").?.object.get("description").?.string);
+    try std.testing.expect(properties.get("unit").?.object.get("description") == null);
+    const required = schema.object.get("required").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), required.len);
+    try std.testing.expectEqualStrings("city", required[0].string);
 }
 
 test "Tool creation" {

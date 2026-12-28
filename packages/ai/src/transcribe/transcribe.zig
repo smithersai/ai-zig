@@ -353,7 +353,9 @@ pub fn parseSrt(
     }
     var text = std.ArrayList(u8).empty;
     defer text.deinit(allocator);
-    var lines = std.mem.splitScalar(u8, srt_content, '\n');
+    // A UTF-8 byte order mark would make the first cue index unparsable.
+    const content = std.mem.cutPrefix(u8, srt_content, "\xEF\xBB\xBF") orelse srt_content;
+    var lines = std.mem.splitScalar(u8, content, '\n');
     var current: TranscriptionSegment = undefined;
     var state: enum { index, timing, text, skip } = .index;
     while (true) {
@@ -485,6 +487,16 @@ test "transcribe returns text from mock provider" {
 
     // Should have model ID from provider
     try std.testing.expectEqualStrings("mock-transcribe", result.response.model_id);
+}
+
+test "parseSrt keeps the first cue after a UTF-8 byte order mark" {
+    const segments = try parseSrt(std.testing.allocator, "\xEF\xBB\xBF1\n00:00:00,000 --> 00:00:01,000\nHello\n");
+    defer {
+        for (segments) |segment| std.testing.allocator.free(segment.text);
+        std.testing.allocator.free(segments);
+    }
+    try std.testing.expectEqual(@as(usize, 1), segments.len);
+    try std.testing.expectEqualStrings("Hello", segments[0].text);
 }
 
 test "parseSrt parses SRT format correctly" {

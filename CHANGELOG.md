@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `parseSrt` keeps the first cue when the input starts with a UTF-8 byte order mark. `createParameterSchema` compiles on Zig 0.17.1 and accepts plain string descriptions as well as optional ones. The transcription example compiles again.
+
 - Text and object results, including streams, now populate `total_tokens` from the available input and output counts. Partial reports yield partial totals, missing reports stay `null`, and sums saturate at the maximum `u64` value.
 
 - `parseJson` returns `JsonParseError` and emits a fixed reason at debug level in the `provider_utils` scope. Applications can log the final failure once, after handling retries or fallback.
