@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 const ai = @import("ai");
+const LanguageModelV3 = @import("provider").LanguageModelV3;
 
 // Integration tests for streaming functionality
 
@@ -21,12 +22,10 @@ test "StreamTextResult accumulates text" {
     };
 
     // Initialize stream result with mock model
-    const provider = @import("provider");
-    const LanguageModelV3 = provider.language_model_v3.LanguageModelV3;
-    const model: LanguageModelV3 = undefined;
+    var model: LanguageModelV3 = undefined;
 
     var result = ai.StreamTextResult.init(allocator, .{
-        .model = @constCast(&model),
+        .model = &model,
         .prompt = "Test prompt",
         .callbacks = callbacks,
     });
@@ -56,12 +55,10 @@ test "StreamTextResult processes finish event" {
         }.f,
     };
 
-    const provider = @import("provider");
-    const LanguageModelV3 = provider.language_model_v3.LanguageModelV3;
-    const model: LanguageModelV3 = undefined;
+    var model: LanguageModelV3 = undefined;
 
     var result = ai.StreamTextResult.init(allocator, .{
-        .model = @constCast(&model),
+        .model = &model,
         .prompt = "Test prompt",
         .callbacks = callbacks,
     });
@@ -97,12 +94,10 @@ test "StreamTextResult accumulates reasoning" {
         }.f,
     };
 
-    const provider = @import("provider");
-    const LanguageModelV3 = provider.language_model_v3.LanguageModelV3;
-    const model: LanguageModelV3 = undefined;
+    var model: LanguageModelV3 = undefined;
 
     var result = ai.StreamTextResult.init(allocator, .{
-        .model = @constCast(&model),
+        .model = &model,
         .prompt = "Test prompt",
         .callbacks = callbacks,
     });

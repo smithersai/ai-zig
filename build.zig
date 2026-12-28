@@ -375,6 +375,10 @@ pub fn build(b: *std.Build) void {
         .{ .path = "tests/integration/similarity_test.zig", .imports = &.{
             .{ .name = "ai", .mod = ai_mod },
         } },
+        .{ .path = "tests/integration/streaming_test.zig", .imports = &.{
+            .{ .name = "provider", .mod = provider_mod },
+            .{ .name = "ai", .mod = ai_mod },
+        } },
         .{ .path = "tests/integration/tool_test.zig", .imports = &.{
             .{ .name = "ai", .mod = ai_mod },
         } },

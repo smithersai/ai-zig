@@ -836,10 +836,11 @@ test "transcribe reads files and returns segments" {
     try testing.expectError(error.UnsupportedFormat, ai.transcribe(testing.allocator, .{ .model = &model, .audio = .{ .url = "https://example.com/a.mp3" } }));
 }
 
-test "embedMany frees finished batches and rejects missing embeddings" {
+test "embeddings validate response counts, release partial batches and stop on cancellation" {
     const Mock = struct {
         calls: usize = 0,
-        missing: usize = 0,
+        response_count: ?usize = null,
+        cancel_on_call: ?*ai.RequestContext = null,
 
         const EmbeddingModelV3 = provider_types.EmbeddingModelV3;
         pub fn getProvider(_: *const @This()) []const u8 {
@@ -863,7 +864,8 @@ test "embedMany frees finished batches and rejects missing embeddings" {
         ) void {
             self.calls += 1;
             if (self.calls == 2) return callback(ctx, .{ .failure = error.Unavailable });
-            const embeddings = allocator.alloc([]const f32, options.values.len - self.missing) catch @panic("OOM in test");
+            if (self.cancel_on_call) |request| request.cancel();
+            const embeddings = allocator.alloc([]const f32, self.response_count orelse options.values.len) catch @panic("OOM in test");
             for (embeddings) |*embedding| embedding.* = allocator.dupe(f32, &.{ 1, 2 }) catch @panic("OOM in test");
             callback(ctx, .{ .success = .{ .embeddings = embeddings } });
         }
@@ -873,8 +875,23 @@ test "embedMany frees finished batches and rejects missing embeddings" {
     try testing.expectError(error.ModelError, ai.embedMany(testing.allocator, .{ .model = &model, .values = &.{ "a", "b", "c" } }));
     try testing.expectEqual(2, mock.calls);
 
-    mock = .{ .missing = 1 };
+    mock = .{ .response_count = 1 };
     try testing.expectError(error.ModelError, ai.embedMany(testing.allocator, .{ .model = &model, .values = &.{ "a", "b" } }));
+
+    for ([_]usize{ 0, 2 }) |count| {
+        mock = .{ .response_count = count };
+        try testing.expectError(error.ModelError, ai.embed(testing.allocator, .{ .model = &model, .value = "a" }));
+    }
+
+    var request = ai.RequestContext.init(testing.allocator);
+    defer request.deinit();
+    mock = .{ .cancel_on_call = &request };
+    try testing.expectError(error.Cancelled, ai.embedMany(testing.allocator, .{
+        .model = &model,
+        .values = &.{ "a", "b", "c" },
+        .request_context = &request,
+    }));
+    try testing.expectEqual(1, mock.calls);
 }
 
 test "nonfinite tool schemas are invalid prompts and never reach a provider" {

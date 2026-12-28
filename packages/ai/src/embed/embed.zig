@@ -180,20 +180,17 @@ pub fn embed(
         .failure => return EmbedError.ModelError,
     };
 
-    // Convert f32 embeddings to f64
-    if (embed_success.embeddings.len == 0) {
-        return EmbedError.ModelError;
+    defer {
+        for (embed_success.embeddings) |values_f32| allocator.free(values_f32);
+        allocator.free(embed_success.embeddings);
     }
+    if (embed_success.embeddings.len != 1) return EmbedError.ModelError;
 
     const f32_values = embed_success.embeddings[0];
     const f64_values = try allocator.alloc(f64, f32_values.len);
     for (f32_values, 0..) |v, i| {
         f64_values[i] = @as(f64, @floatCast(v));
     }
-
-    // Free provider-allocated data (providers allocate with our allocator per contract)
-    allocator.free(f32_values);
-    allocator.free(embed_success.embeddings);
 
     return EmbedResult{
         .embedding = .{
@@ -248,6 +245,9 @@ pub fn embedMany(
 
     var offset: usize = 0;
     while (offset < options.values.len) {
+        if (options.request_context) |ctx| {
+            if (ctx.isDone()) return EmbedError.Cancelled;
+        }
         const end = @min(offset + max_per_call, options.values.len);
         const batch = options.values[offset..end];
 
