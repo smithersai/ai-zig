@@ -140,4 +140,5 @@ pub const ProviderConfig = load_api_key.ProviderConfig;
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("event-stream-chunks.test.zig");
 }
