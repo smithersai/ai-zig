@@ -81,12 +81,11 @@ pub const EventSourceParser = struct {
             if (input[0] == '\n') input = input[1..];
         }
 
-        // Check projected buffer size before appending to avoid unnecessary allocation.
-        // Uses current + incoming to catch large chunks that would exceed the limit.
+        // Parsed fields stay buffered until a blank line dispatches the event.
         if (self.max_buffer_size) |max_size| {
-            if (self.buffer.items.len + input.len > max_size) {
-                return error.BufferLimitExceeded;
-            }
+            const type_len = if (self.event_type) |name| name.len else 0;
+            const available = max_size -| self.buffer.items.len -| self.data_buffer.items.len -| type_len;
+            if (input.len > available) return error.BufferLimitExceeded;
         }
         try self.buffer.appendSlice(self.allocator, input);
 
@@ -790,6 +789,25 @@ const RecordedEvents = struct {
         try std.testing.expectEqualStrings(expected, recorded.text.items);
     }
 };
+
+test "event stream limit counts multiline data, event type and partial lines until dispatch" {
+    var parser = EventSourceParser.initWithMaxBuffer(std.testing.allocator, 16);
+    defer parser.deinit();
+    var recorded: RecordedEvents = .{};
+    defer recorded.text.deinit(std.testing.allocator);
+
+    try parser.feed("event:x\n", RecordedEvents.onEvent, &recorded);
+    try parser.feed("data:abc\n", RecordedEvents.onEvent, &recorded);
+    try parser.feed("data:def\n", RecordedEvents.onEvent, &recorded);
+    try parser.feed("data:", RecordedEvents.onEvent, &recorded);
+    // One type byte, seven data bytes (including the newline), and five pending bytes.
+    try std.testing.expectError(error.BufferLimitExceeded, parser.feed("ghi\n", RecordedEvents.onEvent, &recorded));
+    try std.testing.expectEqual(0, recorded.text.items.len);
+    try parser.feed("gh\n", RecordedEvents.onEvent, &recorded);
+    try parser.feed("\n", RecordedEvents.onEvent, &recorded);
+    try parser.feed("data:123456789\n\n", RecordedEvents.onEvent, &recorded);
+    try std.testing.expectEqualStrings("<x|abc\ndef\ngh><|123456789>", recorded.text.items);
+}
 
 test "EventSourceParser keeps an event whole wherever a CRLF stream is split" {
     const stream = "event: a\r\ndata: 1\r\ndata: 2\r\n\r\ndata: 3\r\n\r\n";
