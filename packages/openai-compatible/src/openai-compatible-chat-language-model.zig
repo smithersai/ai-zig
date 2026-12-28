@@ -152,7 +152,7 @@ pub const OpenAICompatibleChatLanguageModel = struct {
                     for (msg.content.user) |part| {
                         switch (part) {
                             .text => |t| try text_parts.append(allocator, t.text),
-                            else => {},
+                            .file => return error.UnsupportedFileType,
                         }
                     }
                     const joined = try std.mem.join(allocator, "", text_parts.items);
@@ -184,7 +184,9 @@ pub const OpenAICompatibleChatLanguageModel = struct {
 
                                 try tool_calls.append(.{ .object = tool_call });
                             },
-                            else => {},
+                            .file => return error.UnsupportedFileType,
+                            .tool_result => return error.UnsupportedToolResultContent,
+                            .reasoning => {},
                         }
                     }
 
@@ -210,7 +212,14 @@ pub const OpenAICompatibleChatLanguageModel = struct {
                             .error_text => |e| e.value,
                             .error_json => |e| try e.value.stringify(allocator),
                             .execution_denied => |d| d.reason orelse "Execution denied",
-                            .content => "Content output not yet supported",
+                            .content => |items| blk: {
+                                var text = std.ArrayList(u8).empty;
+                                for (items) |item| switch (item) {
+                                    .text => |part_text| try text.appendSlice(allocator, part_text.text),
+                                    else => return error.UnsupportedToolResultContent,
+                                };
+                                break :blk text.items;
+                            },
                         };
                         try message.put(allocator, "content", .{ .string = output_text });
 

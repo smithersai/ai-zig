@@ -131,6 +131,10 @@ test "chat request encodes tool data as JSON strings and reports denied runs" {
             .{ .tool_call_id = "b", .tool_name = "run", .output = .{ .error_json = .{ .value = value } } },
             .{ .tool_call_id = "c", .tool_name = "run", .output = .{ .execution_denied = .{ .reason = "read only" } } },
             .{ .tool_call_id = "d", .tool_name = "run", .output = .{ .execution_denied = .{} } },
+            .{ .tool_call_id = "e", .tool_name = "run", .output = .{ .content = &.{
+                .{ .text = .{ .text = "line 1" } },
+                .{ .text = .{ .text = "\nline 2" } },
+            } } },
         } } },
     } });
     const messages = body.object.get("messages").?.array.items;
@@ -144,6 +148,37 @@ test "chat request encodes tool data as JSON strings and reports denied runs" {
     try testing.expectEqualStrings("read only", messages[3].object.get("content").?.string);
     // An empty result would read as success.
     try testing.expect(messages[4].object.get("content").?.string.len > 0);
+    try testing.expectEqualStrings("line 1\nline 2", messages[5].object.get("content").?.string);
+}
+
+test "chat rejects unsupported files and rich tool results before transport" {
+    var http: Recorder = .{};
+    defer http.arena.deinit();
+    try testing.expectError(error.UnsupportedFileType, http.request(.{ .prompt = &.{
+        .{ .role = .user, .content = .{ .user = &.{
+            .{ .text = .{ .text = "Describe this file" } },
+            .{ .file = .{ .media_type = "image/png", .data = .{ .binary = "file" } } },
+        } } },
+    } }));
+    try testing.expectError(error.UnsupportedFileType, http.request(.{ .prompt = &.{
+        .{ .role = .assistant, .content = .{ .assistant = &.{
+            .{ .file = .{ .media_type = "audio/wav", .data = .{ .binary = "file" } } },
+        } } },
+    } }));
+    try testing.expectError(error.UnsupportedToolResultContent, http.request(.{ .prompt = &.{
+        .{ .role = .tool, .content = .{ .tool = &.{
+            .{ .tool_call_id = "a", .tool_name = "run", .output = .{ .content = &.{
+                .{ .text = .{ .text = "See attachment" } },
+                .{ .file_url = .{ .url = "https://fixture.invalid/report" } },
+            } } },
+        } } },
+    } }));
+    try testing.expectError(error.UnsupportedToolResultContent, http.request(.{ .prompt = &.{
+        .{ .role = .assistant, .content = .{ .assistant = &.{
+            .{ .tool_result = .{ .tool_call_id = "a", .tool_name = "run", .output = .{ .text = .{ .value = "ok" } } } },
+        } } },
+    } }));
+    try testing.expectError(error.MissingRequest, http.body);
 }
 
 test "chat request sends only the settings that were set, including zero" {
