@@ -357,6 +357,8 @@ pub fn postJsonToApiStreaming(
         url: []const u8,
         body_string: []const u8,
         allocator: std.mem.Allocator,
+        remaining: ?usize,
+        exceeded: bool = false,
     };
 
     const ctx = allocator.create(CallbackContext) catch {
@@ -374,6 +376,7 @@ pub fn postJsonToApiStreaming(
         .url = options.url,
         .body_string = body,
         .allocator = allocator,
+        .remaining = options.max_response_size,
     };
 
     // Make the streaming request
@@ -384,6 +387,7 @@ pub fn postJsonToApiStreaming(
             .headers = headers_list.items,
             .body = body,
             .timeout_ms = options.timeout_ms,
+            .max_response_size = options.max_response_size,
         },
         allocator,
         .{
@@ -401,6 +405,16 @@ pub fn postJsonToApiStreaming(
             .on_chunk = struct {
                 fn onChunk(context: ?*anyopaque, chunk: []const u8) void {
                     const c: *CallbackContext = @ptrCast(@alignCast(context));
+                    // Custom transports may ignore the requested limit. Suppress all
+                    // later chunks and report one error when the transport terminates.
+                    if (c.exceeded) return;
+                    if (c.remaining) |*remaining| {
+                        if (chunk.len > remaining.*) {
+                            c.exceeded = true;
+                            return;
+                        }
+                        remaining.* -= chunk.len;
+                    }
                     c.original_callbacks.on_chunk(c.original_callbacks.ctx, chunk);
                 }
             }.onChunk,
@@ -410,6 +424,15 @@ pub fn postJsonToApiStreaming(
                     defer {
                         c.allocator.free(c.body_string);
                         c.allocator.destroy(c);
+                    }
+                    if (c.exceeded) {
+                        c.original_callbacks.on_error(c.original_callbacks.ctx, .{
+                            .info = errors.ApiCallError.init(.{
+                                .message = "Response body exceeds maximum allowed size",
+                                .url = c.url,
+                            }),
+                        });
+                        return;
                     }
                     c.original_callbacks.on_complete(c.original_callbacks.ctx);
                 }
@@ -528,5 +551,46 @@ test "a custom Content-Type replaces the JSON default" {
             try std.testing.expectEqual(case.count, sent.headers.len);
             try std.testing.expectEqualStrings(case.content_type, sent.header("Content-Type").?);
         }
+    }
+}
+
+test "streaming API enforces a cumulative size limit even when the transport ignores it" {
+    const Capture = struct {
+        bytes: usize = 0,
+        completed: usize = 0,
+        errors: usize = 0,
+
+        fn chunk(ctx: ?*anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.bytes += data.len;
+        }
+        fn complete(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.completed += 1;
+        }
+        fn fail(ctx: ?*anyopaque, err: ApiError) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(std.mem.indexOf(u8, err.info.message(), "exceeds maximum") != null);
+            self.errors += 1;
+        }
+    };
+    var mock = mock_client_mod.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+    mock.setStreamingChunks(&.{ "abc", "def", "g" });
+    for ([_]usize{ 3, 7 }) |limit| {
+        var capture: Capture = .{};
+        postJsonToApiStreaming(mock.asInterface(), .{
+            .url = "https://fixture.invalid",
+            .body = .{ .string = "x" },
+            .max_response_size = limit,
+        }, std.testing.allocator, .{
+            .ctx = &capture,
+            .on_chunk = Capture.chunk,
+            .on_complete = Capture.complete,
+            .on_error = Capture.fail,
+        });
+        try std.testing.expectEqual(limit, capture.bytes);
+        try std.testing.expectEqual(@as(usize, @intFromBool(limit == 7)), capture.completed);
+        try std.testing.expectEqual(@as(usize, @intFromBool(limit == 3)), capture.errors);
     }
 }

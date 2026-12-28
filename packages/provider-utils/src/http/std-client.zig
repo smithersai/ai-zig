@@ -130,46 +130,9 @@ pub const StdHttpClient = struct {
     ) void {
         const self: *Self = @ptrCast(@alignCast(impl));
 
-        // Create std.http.Client using the client's own allocator (not the arena)
-        var http_client: std.http.Client = .{ .allocator = self.allocator, .io = self.io };
-        defer http_client.deinit();
-
-        // Build extra headers (exclude standard ones handled by std.http.Client)
-        var extra_header_buf: [client_mod.HttpClient.max_header_count]std.http.Header = undefined;
-        const extra_headers = buildExtraHeaders(req.headers, &extra_header_buf);
-
-        // Create response body writer
-        var response_body: std.Io.Writer.Allocating = .init(allocator);
-        defer response_body.deinit();
-
-        // Perform the fetch
-        const result = http_client.fetch(.{
-            .location = .{ .url = req.url },
-            .method = mapMethod(req.method),
-            .payload = req.body,
-            .extra_headers = extra_headers,
-            .headers = .{
-                .content_type = getContentType(req.headers),
-                .authorization = getAuthorization(req.headers),
-                .user_agent = getUserAgent(req.headers),
-            },
-            .response_writer = &response_body.writer,
-        }) catch |err| {
-            on_error(ctx, .{
-                .kind = mapFetchError(err),
-                .message = @errorName(err),
-            });
-            return;
+        self.send(req, allocator, .{ .buffered = .{ .ctx = ctx, .on_response = on_response } }) catch |err| {
+            on_error(ctx, requestError(err));
         };
-
-        const status_code = @backingInt(result.status);
-        const body = response_body.written();
-
-        on_response(ctx, .{
-            .status_code = status_code,
-            .headers = &.{},
-            .body = body,
-        });
     }
 
     fn doRequestStreaming(
@@ -179,151 +142,124 @@ pub const StdHttpClient = struct {
         callbacks: client_mod.HttpClient.StreamCallbacks,
     ) void {
         const self: *Self = @ptrCast(@alignCast(impl));
-        _ = allocator;
+        self.send(req, allocator, .{ .streaming = callbacks }) catch |err| {
+            callbacks.on_error(callbacks.ctx, requestError(err));
+        };
+    }
 
-        // Create std.http.Client
+    const Delivery = union(enum) {
+        buffered: struct {
+            ctx: ?*anyopaque,
+            on_response: *const fn (?*anyopaque, client_mod.HttpClient.Response) void,
+        },
+        streaming: client_mod.HttpClient.StreamCallbacks,
+    };
+
+    fn send(self: *Self, req: client_mod.HttpClient.Request, allocator: std.mem.Allocator, delivery: Delivery) !void {
         var http_client: std.http.Client = .{ .allocator = self.allocator, .io = self.io };
         defer http_client.deinit();
 
-        // Parse URI
-        const uri = std.Uri.parse(req.url) catch {
-            callbacks.on_error(callbacks.ctx, .{
-                .kind = .invalid_response,
-                .message = "Failed to parse URL",
-            });
-            return;
-        };
-
-        // Build extra headers
+        const uri = std.Uri.parse(req.url) catch return error.InvalidUri;
         var extra_header_buf: [client_mod.HttpClient.max_header_count]std.http.Header = undefined;
-        const extra_headers = buildExtraHeaders(req.headers, &extra_header_buf);
-
-        // Open request
-        var http_req = http_client.request(mapMethod(req.method), uri, .{
-            .extra_headers = extra_headers,
+        var http_req = try http_client.request(mapMethod(req.method), uri, .{
+            .extra_headers = buildExtraHeaders(req.headers, &extra_header_buf),
             .headers = .{
                 .content_type = getContentType(req.headers),
                 .authorization = getAuthorization(req.headers),
                 .user_agent = getUserAgent(req.headers),
-                // Compression would hold server-sent events back until a block fills.
-                .accept_encoding = .{ .override = "identity" },
+                // Compression can hold server-sent events back until a block fills.
+                .accept_encoding = if (delivery == .streaming) .{ .override = "identity" } else .default,
             },
-            // A request body cannot be replayed, so report the redirect like `doRequest` does.
+            // A request body cannot be replayed, so report its redirect instead.
             .redirect_behavior = if (req.body == null) @fromBackingInt(@intCast(3)) else .unhandled,
             .keep_alive = false,
-        }) catch {
-            callbacks.on_error(callbacks.ctx, .{
-                .kind = .connection_failed,
-                .message = "Failed to open connection",
-            });
-            return;
-        };
+        });
         defer http_req.deinit();
 
-        // Send body if present
         if (req.body) |body| {
             http_req.transfer_encoding = .{ .content_length = body.len };
-            var bw = http_req.sendBodyUnflushed(&.{}) catch {
-                callbacks.on_error(callbacks.ctx, .{
-                    .kind = .connection_failed,
-                    .message = "Failed to send request head",
-                });
-                return;
-            };
-            bw.writer.writeAll(body) catch {
-                callbacks.on_error(callbacks.ctx, .{
-                    .kind = .connection_failed,
-                    .message = "Failed to write request body",
-                });
-                return;
-            };
-            bw.end() catch {
-                callbacks.on_error(callbacks.ctx, .{
-                    .kind = .connection_failed,
-                    .message = "Failed to end request body",
-                });
-                return;
-            };
-            http_req.connection.?.flush() catch {
-                callbacks.on_error(callbacks.ctx, .{
-                    .kind = .connection_failed,
-                    .message = "Failed to flush connection",
-                });
-                return;
-            };
+            var bw = try http_req.sendBodyUnflushed(&.{});
+            try bw.writer.writeAll(body);
+            try bw.end();
+            try http_req.connection.?.flush();
         } else {
-            http_req.sendBodiless() catch {
-                callbacks.on_error(callbacks.ctx, .{
-                    .kind = .connection_failed,
-                    .message = "Failed to send bodiless request",
-                });
-                return;
-            };
+            try http_req.sendBodiless();
         }
 
-        // Receive response head
         var redirect_buf: [8 * 1024]u8 = undefined;
-        var response = http_req.receiveHead(&redirect_buf) catch {
-            callbacks.on_error(callbacks.ctx, .{
-                .kind = .connection_failed,
-                .message = "Failed to receive response headers",
-            });
-            return;
-        };
-
-        const status_code = @backingInt(response.head.status);
-
-        // Report headers
-        if (callbacks.on_headers) |on_headers| {
-            var header_buf: [client_mod.HttpClient.max_header_count]client_mod.HttpClient.Header = undefined;
-            const resp_headers = collectHeaders(response.head, &header_buf);
-            on_headers(callbacks.ctx, status_code, resp_headers);
+        var response = try http_req.receiveHead(&redirect_buf);
+        // Reading the body invalidates the head. Buffered callbacks need a copy
+        // until both the headers and the decoded body can be delivered together.
+        var head = response.head;
+        if (delivery == .buffered) head.bytes = try allocator.dupe(u8, head.bytes);
+        defer if (delivery == .buffered) allocator.free(head.bytes);
+        var header_buf: [client_mod.HttpClient.max_header_count]client_mod.HttpClient.Header = undefined;
+        const headers = collectHeaders(head, &header_buf);
+        const status = @backingInt(head.status);
+        if (delivery == .streaming) {
+            const callbacks = delivery.streaming;
+            if (callbacks.on_headers) |notify| notify(callbacks.ctx, status, headers);
         }
 
-        // Servers may compress regardless of Accept-Encoding, so decode what was sent
-        const decompress_len: usize = switch (response.head.content_encoding) {
-            .identity, .compress => 0,
+        const decompress_len: usize = switch (head.content_encoding) {
+            .identity => 0,
+            .compress => return error.UnsupportedCompressionMethod,
             .zstd => std.compress.zstd.default_window_len,
             .deflate, .gzip => std.compress.flate.max_window_len,
         };
-        const decompress_buf = self.allocator.alloc(u8, decompress_len) catch {
-            callbacks.on_error(callbacks.ctx, .{
-                .kind = .unknown,
-                .message = "Out of memory",
-            });
-            return;
-        };
+        const decompress_buf = try self.allocator.alloc(u8, decompress_len);
         defer self.allocator.free(decompress_buf);
-
         var transfer_buf: [8192]u8 = undefined;
         var decompress: std.http.Decompress = undefined;
-        deliverBody(response.readerDecompressing(&transfer_buf, &decompress, decompress_buf), callbacks);
+        const reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+        try deliverBody(reader, allocator, req.max_response_size, status, headers, delivery);
     }
 
-    /// Pass the body to `on_chunk` as it arrives, then report completion.
-    fn deliverBody(body: *std.Io.Reader, callbacks: client_mod.HttpClient.StreamCallbacks) void {
+    fn deliverBody(
+        body: *std.Io.Reader,
+        allocator: std.mem.Allocator,
+        max_size: ?usize,
+        status: u16,
+        headers: []const client_mod.HttpClient.Header,
+        delivery: Delivery,
+    ) !void {
+        if (delivery == .buffered) {
+            const bytes = try body.allocRemaining(allocator, if (max_size) |limit| .limited(limit) else .unlimited);
+            defer allocator.free(bytes);
+            delivery.buffered.on_response(delivery.buffered.ctx, .{
+                .status_code = status,
+                .headers = headers,
+                .body = bytes,
+            });
+            return;
+        }
+
+        const callbacks = delivery.streaming;
+        var remaining = max_size orelse std.math.maxInt(usize);
         var read_buf: [8192]u8 = undefined;
         while (true) {
             var target = std.Io.Writer.fixed(&read_buf);
-            // Without the limit, more buffered data than `read_buf` holds fails the read
-            // without consuming anything, and the same bytes are delivered forever.
-            const n = body.stream(&target, .limited(read_buf.len)) catch |err| switch (err) {
+            // At the limit, probe one byte to distinguish an exact fit from an overrun.
+            const n = body.stream(&target, .limited(@max(1, @min(read_buf.len, remaining)))) catch |err| switch (err) {
                 error.EndOfStream => break,
-                error.ReadFailed, error.WriteFailed => {
-                    callbacks.on_error(callbacks.ctx, .{
-                        .kind = .connection_failed,
-                        .message = "Failed to read response body",
-                    });
-                    return;
-                },
+                else => return err,
             };
-            if (n > 0) callbacks.on_chunk(callbacks.ctx, read_buf[0..n]);
+            if (n > remaining) return error.StreamTooLong;
+            remaining -= n;
+            if (n != 0) callbacks.on_chunk(callbacks.ctx, read_buf[0..n]);
         }
         callbacks.on_complete(callbacks.ctx);
     }
 
+    fn requestError(err: anyerror) client_mod.HttpClient.HttpError {
+        return .{
+            .kind = mapFetchError(err),
+            .message = if (err == error.StreamTooLong) "Response body exceeds maximum allowed size" else @errorName(err),
+        };
+    }
+
     /// Map fetch errors to our error kinds
-    fn mapFetchError(err: std.http.Client.FetchError) client_mod.HttpClient.HttpError.ErrorKind {
+    fn mapFetchError(err: anyerror) client_mod.HttpClient.HttpError.ErrorKind {
         return switch (err) {
             error.ConnectionRefused,
             error.Timeout,
@@ -344,7 +280,7 @@ pub const StdHttpClient = struct {
 
             error.WriteFailed, error.ReadFailed => .connection_failed,
 
-            error.UnsupportedCompressionMethod => .invalid_response,
+            error.InvalidUri, error.UnsupportedCompressionMethod => .invalid_response,
 
             else => .unknown,
         };
@@ -395,13 +331,85 @@ test "deliverBody delivers more buffered data than one read holds exactly once" 
     }
     var reader = std.Io.Reader.fixed(&body);
     var received: Received = .{};
-    StdHttpClient.deliverBody(&reader, .{
+    try StdHttpClient.deliverBody(&reader, std.testing.allocator, null, 200, &.{}, .{ .streaming = .{
         .on_chunk = Received.onChunk,
         .on_complete = Received.onComplete,
         .on_error = Received.onError,
         .ctx = &received,
-    });
+    } });
     try std.testing.expectEqual(body.len, received.len);
     try std.testing.expectEqual(expected, received.sum);
     try std.testing.expectEqual(1, received.completed);
+}
+
+test "buffered responses deliver headers and stop at the first byte over the limit" {
+    const Http = client_mod.HttpClient;
+    const Capture = struct {
+        count: usize = 0,
+        matched: bool = false,
+
+        fn receive(ctx: ?*anyopaque, response: Http.Response) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+            self.matched = response.status_code == 200 and
+                std.mem.eql(u8, response.body, "abc") and
+                std.mem.eql(u8, response.getHeader("content-type") orelse "", "text/plain") and
+                std.mem.eql(u8, response.getHeader("X-REQUEST-ID") orelse "", "abc123") and
+                std.mem.eql(u8, response.getHeader("Retry-After") orelse "", "30");
+        }
+    };
+
+    const head = try std.http.Client.Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Request-Id: abc123\r\nretry-after: 30\r\n\r\n");
+    var header_buf: [Http.max_header_count]Http.Header = undefined;
+    const headers = StdHttpClient.collectHeaders(head, &header_buf);
+    var capture: Capture = .{};
+    const delivery: StdHttpClient.Delivery = .{ .buffered = .{ .ctx = &capture, .on_response = Capture.receive } };
+    var reader = std.Io.Reader.fixed("abc");
+    try StdHttpClient.deliverBody(&reader, std.testing.allocator, 3, 200, headers, delivery);
+    try std.testing.expect(capture.matched);
+    var oversized = std.Io.Reader.fixed("abcdef");
+    try std.testing.expectError(error.StreamTooLong, StdHttpClient.deliverBody(&oversized, std.testing.allocator, 3, 200, headers, delivery));
+    try std.testing.expectEqual(4, oversized.seek);
+    try std.testing.expectEqual(1, capture.count);
+    try std.testing.expectEqual(.response_too_large, StdHttpClient.requestError(error.StreamTooLong).kind);
+}
+
+test "streaming response limits count decoded bytes across reads including zero and exact fits" {
+    const Capture = struct {
+        bytes: usize = 0,
+        completed: usize = 0,
+
+        fn chunk(ctx: ?*anyopaque, bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.bytes += bytes.len;
+        }
+        fn complete(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.completed += 1;
+        }
+        fn fail(_: ?*anyopaque, _: client_mod.HttpClient.HttpError) void {
+            unreachable;
+        }
+    };
+    const bytes: [18_000]u8 = @splat('x');
+    for ([_]usize{ 0, 8192, 9000, bytes.len }) |limit| {
+        var capture: Capture = .{};
+        const delivery: StdHttpClient.Delivery = .{ .streaming = .{
+            .ctx = &capture,
+            .on_chunk = Capture.chunk,
+            .on_complete = Capture.complete,
+            .on_error = Capture.fail,
+        } };
+        var reader = std.Io.Reader.fixed(&bytes);
+        const result = StdHttpClient.deliverBody(&reader, std.testing.allocator, limit, 200, &.{}, delivery);
+        if (limit == bytes.len) {
+            try result;
+            try std.testing.expectEqual(1, capture.completed);
+        } else {
+            try std.testing.expectError(error.StreamTooLong, result);
+            try std.testing.expectEqual(limit + 1, reader.seek);
+            try std.testing.expectEqual(0, capture.completed);
+        }
+        try std.testing.expectEqual(limit, capture.bytes);
+    }
 }
