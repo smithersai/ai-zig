@@ -57,22 +57,30 @@ pub const EmbedBuilder = struct {
         return self;
     }
 
-    /// Build single embed options
+    /// Requires a model and value. Use tryBuildEmbed for incomplete builders.
     pub fn buildEmbed(self: *const EmbedBuilder) EmbedOptions {
+        return self.tryBuildEmbed() catch @panic("EmbedBuilder requires a model and value");
+    }
+
+    pub fn tryBuildEmbed(self: *const EmbedBuilder) error{ MissingModel, MissingValue }!EmbedOptions {
         return .{
-            .model = self._model.?,
-            .value = self._value.?,
+            .model = self._model orelse return error.MissingModel,
+            .value = self._value orelse return error.MissingValue,
             .max_retries = self._max_retries,
             .request_context = self._request_context,
             .retry_policy = self._retry_policy,
         };
     }
 
-    /// Build embed-many options
+    /// Requires a model and values. Use tryBuildEmbedMany for incomplete builders.
     pub fn buildEmbedMany(self: *const EmbedBuilder) EmbedManyOptions {
+        return self.tryBuildEmbedMany() catch @panic("EmbedBuilder requires a model and values");
+    }
+
+    pub fn tryBuildEmbedMany(self: *const EmbedBuilder) error{ MissingModel, MissingValues }!EmbedManyOptions {
         return .{
-            .model = self._model.?,
-            .values = self._values.?,
+            .model = self._model orelse return error.MissingModel,
+            .values = self._values orelse return error.MissingValues,
             .max_retries = self._max_retries,
             .request_context = self._request_context,
             .retry_policy = self._retry_policy,
@@ -80,14 +88,14 @@ pub const EmbedBuilder = struct {
     }
 
     /// Execute single embedding
-    pub fn embed(self: *const EmbedBuilder) EmbedError!EmbedResult {
-        const options = self.buildEmbed();
+    pub fn embed(self: *const EmbedBuilder) (EmbedError || error{ MissingModel, MissingValue })!EmbedResult {
+        const options = try self.tryBuildEmbed();
         return embed_mod.embed(self.allocator, options);
     }
 
     /// Execute batch embedding
-    pub fn embedMany(self: *const EmbedBuilder) EmbedError!EmbedManyResult {
-        const options = self.buildEmbedMany();
+    pub fn embedMany(self: *const EmbedBuilder) (EmbedError || error{ MissingModel, MissingValues })!EmbedManyResult {
+        const options = try self.tryBuildEmbedMany();
         return embed_mod.embedMany(self.allocator, options);
     }
 };
@@ -161,4 +169,19 @@ test "EmbedBuilder defaults" {
     try std.testing.expect(builder._value == null);
     try std.testing.expect(builder._request_context == null);
     try std.testing.expect(builder._retry_policy == null);
+}
+
+test "embedding builders reject missing models and inputs before dispatch" {
+    var model: EmbeddingModelV3 = undefined;
+    var without_model = EmbedBuilder.init(std.testing.allocator);
+    try std.testing.expectError(error.MissingModel, without_model.value("a").embed());
+    try std.testing.expectError(error.MissingModel, without_model.values(&.{"b"}).embedMany());
+
+    var without_input = EmbedBuilder.init(std.testing.allocator);
+    try std.testing.expectError(error.MissingValue, without_input.model(&model).embed());
+    try std.testing.expectError(error.MissingValues, without_input.embedMany());
+    const single = try without_input.value("a").tryBuildEmbed();
+    const many = try without_input.values(&.{"b"}).tryBuildEmbedMany();
+    try std.testing.expectEqualStrings("a", single.value);
+    try std.testing.expectEqualStrings("b", many.values[0]);
 }

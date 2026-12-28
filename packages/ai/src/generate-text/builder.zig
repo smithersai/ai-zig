@@ -90,10 +90,17 @@ pub const TextGenerationBuilder = struct {
         return self;
     }
 
-    /// Build the options struct without executing
+    /// Requires a configured model. Use tryBuild for incomplete builders.
     pub fn build(self: *const TextGenerationBuilder) GenerateTextOptions {
+        return self.tryBuild() catch @panic("TextGenerationBuilder requires a model");
+    }
+
+    pub const BuildError = error{MissingModel};
+
+    /// Check required builder fields without dispatching the request.
+    pub fn tryBuild(self: *const TextGenerationBuilder) BuildError!GenerateTextOptions {
         return .{
-            .model = self._model.?,
+            .model = self._model orelse return error.MissingModel,
             .system = self._system,
             .prompt = self._prompt,
             .messages = self._messages,
@@ -106,8 +113,8 @@ pub const TextGenerationBuilder = struct {
     }
 
     /// Build and execute the text generation request
-    pub fn execute(self: *const TextGenerationBuilder) GenerateTextError!GenerateTextResult {
-        const options = self.build();
+    pub fn execute(self: *const TextGenerationBuilder) (GenerateTextError || BuildError)!GenerateTextResult {
+        const options = try self.tryBuild();
         return generate_text.generateText(self.allocator, options);
     }
 };
@@ -175,25 +182,32 @@ pub const StreamTextBuilder = struct {
         return self;
     }
 
-    /// Build the options struct without executing
+    /// Requires a configured model and callbacks. Use tryBuild for incomplete builders.
     pub fn build(self: *const StreamTextBuilder) StreamTextOptions {
+        return self.tryBuild() catch @panic("StreamTextBuilder requires a model and callbacks");
+    }
+
+    pub const BuildError = error{ MissingModel, MissingCallbacks };
+
+    /// Check required builder fields without dispatching the request.
+    pub fn tryBuild(self: *const StreamTextBuilder) BuildError!StreamTextOptions {
         return .{
-            .model = self._model.?,
+            .model = self._model orelse return error.MissingModel,
             .system = self._system,
             .prompt = self._prompt,
             .messages = self._messages,
             .settings = self._settings,
             .max_steps = self._max_steps,
             .max_retries = self._max_retries,
-            .callbacks = self._callbacks.?,
+            .callbacks = self._callbacks orelse return error.MissingCallbacks,
             .request_context = self._request_context,
             .retry_policy = self._retry_policy,
         };
     }
 
     /// Build and execute the streaming request
-    pub fn execute(self: *const StreamTextBuilder) StreamTextError!*StreamTextResult {
-        const options = self.build();
+    pub fn execute(self: *const StreamTextBuilder) (StreamTextError || BuildError)!*StreamTextResult {
+        const options = try self.tryBuild();
         return stream_text.streamText(self.allocator, options);
     }
 };
@@ -296,4 +310,35 @@ test "TextGenerationBuilder defaults" {
     try std.testing.expect(builder._system == null);
     try std.testing.expect(builder._request_context == null);
     try std.testing.expect(builder._retry_policy == null);
+}
+
+test "text builders reject missing models and callbacks before dispatch" {
+    var model: LanguageModelV3 = undefined;
+    var text = TextGenerationBuilder.init(std.testing.allocator);
+    try std.testing.expectError(error.MissingModel, text.prompt("Hi").execute());
+
+    var streaming = StreamTextBuilder.init(std.testing.allocator);
+    const callbacks = StreamCallbacks{
+        .on_part = struct {
+            fn f(_: stream_text.StreamPart, _: ?*anyopaque) void {
+                unreachable;
+            }
+        }.f,
+        .on_error = struct {
+            fn f(_: anyerror, _: ?*anyopaque) void {
+                unreachable;
+            }
+        }.f,
+        .on_complete = struct {
+            fn f(_: ?*anyopaque) void {
+                unreachable;
+            }
+        }.f,
+    };
+    try std.testing.expectError(error.MissingModel, streaming.prompt("Hi").callbacks(callbacks).execute());
+
+    var without_callbacks = StreamTextBuilder.init(std.testing.allocator);
+    try std.testing.expectError(error.MissingCallbacks, without_callbacks.model(&model).prompt("Hi").execute());
+    const options = try without_callbacks.callbacks(callbacks).tryBuild();
+    try std.testing.expectEqual(&model, options.model);
 }
