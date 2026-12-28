@@ -247,10 +247,10 @@ zig build
 # Run tests
 zig build test
 
-# Run the offline streaming and tool checks with leak detection
+# Run the offline text generation, streaming and tool checks with leak detection
 zig build test-examples
 
-# Run example
+# Generate text offline and demonstrate the SDK helpers
 zig build run-example
 ```
 

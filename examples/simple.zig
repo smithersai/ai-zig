@@ -1,23 +1,16 @@
 const std = @import("std");
 const ai = @import("ai");
 const openai = @import("openai");
+const utils = @import("provider-utils");
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
-    // Example 1: Create an OpenAI provider
+    // Example 1: Generate text with an offline OpenAI response
     std.debug.print("Zig AI SDK Example\n", .{});
     std.debug.print("==================\n\n", .{});
 
-    // Create provider with default settings
-    var provider = openai.createOpenAI(allocator);
-    defer provider.deinit();
-
-    std.debug.print("Created OpenAI provider: {s}\n", .{provider.getProvider()});
-
-    // Get a language model
-    var model = provider.languageModel("gpt-4o");
-    std.debug.print("Created language model: {s}\n", .{model.getModelId()});
+    try generateGreeting(allocator);
 
     // Example 2: Using similarity functions
     std.debug.print("\nSimilarity Functions Example\n", .{});
@@ -72,4 +65,31 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("- And more...\n", .{});
 
     std.debug.print("\nExample complete!\n", .{});
+}
+
+test "the simple example generates a greeting offline" {
+    try generateGreeting(std.testing.allocator);
+}
+
+fn generateGreeting(allocator: std.mem.Allocator) !void {
+    var mock = utils.MockHttpClient.init(allocator);
+    defer mock.deinit();
+    mock.setResponse(.{ .body =
+        \\{"id":"demo","object":"chat.completion","created":1,"model":"gpt-4o","choices":[
+        \\  {"index":0,"message":{"role":"assistant","content":"Hello, Zig!"},"finish_reason":"stop"}]}
+    });
+
+    var provider = openai.createOpenAIWithSettings(allocator, .{
+        .api_key = "mock",
+        .http_client = mock.asInterface(),
+    });
+    defer provider.deinit();
+    var chat = provider.languageModel("gpt-4o");
+    var model = chat.asLanguageModel();
+    var result = try ai.generateText(allocator, .{ .model = &model, .prompt = "Greet Zig" });
+    defer result.deinit(allocator);
+
+    if (mock.requestCount() != 1 or !result.isComplete() or
+        !std.mem.eql(u8, result.text, "Hello, Zig!")) return error.UnexpectedGeneration;
+    if (!@import("builtin").is_test) std.debug.print("Offline response from {s}: {s}\n", .{ chat.getModelId(), result.text });
 }

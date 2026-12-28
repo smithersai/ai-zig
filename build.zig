@@ -459,9 +459,12 @@ pub fn build(b: *std.Build) void {
     });
     example.root_module.addImport("ai", ai_mod);
     example.root_module.addImport("openai", openai_mod);
+    example.root_module.addImport("provider-utils", provider_utils_mod);
+    const simple_test = b.addTest(.{ .root_module = example.root_module });
+    example_tests.dependOn(&b.addRunArtifact(simple_test).step);
 
     const run_example = b.addRunArtifact(example);
-    const run_step = b.step("run-example", "Run the example");
+    const run_step = b.step("run-example", "Run the simple offline example");
     run_step.dependOn(&run_example.step);
 
     b.installArtifact(example);
