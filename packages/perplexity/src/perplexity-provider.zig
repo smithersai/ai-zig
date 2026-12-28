@@ -217,23 +217,24 @@ test "PerplexityProvider specification version" {
     try std.testing.expectEqualStrings("v3", PerplexityProvider.specification_version);
 }
 
-test "PerplexityProvider asProvider vtable" {
-    const allocator = std.testing.allocator;
-    var provider = createPerplexity(allocator);
+test "PerplexityProvider retains earlier model handles across vtable lookups" {
+    var provider = createPerplexity(std.testing.allocator);
     defer provider.deinit();
-
-    var as_provider = provider.asProvider();
-
-    // Test that language model works through vtable
-    const result = as_provider.vtable.languageModel(as_provider.impl, "test-model");
-    switch (result) {
-        .success => |model| {
-            try std.testing.expectEqualStrings("test-model", model.getModelId());
-        },
-        .failure => |err| {
-            return err;
-        },
-        .no_such_model => {},
+    const api = provider.asProvider();
+    var models: [32]@import("provider").LanguageModelV3 = undefined;
+    var names: [models.len][16]u8 = undefined;
+    for (&models, &names, 0..) |*model, *name, i| {
+        const id = try std.fmt.bufPrint(name, "model-{d}", .{i});
+        model.* = switch (api.vtable.languageModel(api.impl, id)) {
+            .success => |handle| handle,
+            .failure => |err| return err,
+            .no_such_model => return error.TestExpectedModel,
+        };
+    }
+    for (models, 0..) |model, i| {
+        var buffer: [16]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&buffer, "model-{d}", .{i});
+        try std.testing.expectEqualStrings(expected, model.getModelId());
     }
 }
 

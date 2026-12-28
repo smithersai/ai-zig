@@ -83,6 +83,24 @@ test "chat fails on invalid data, transport and HTTP errors" {
     try testing.expectEqualStrings("slow down", diag.message().?);
 }
 
+test "empty embedding batches return no vectors or usage without transport" {
+    var mock = utils.MockHttpClient.init(testing.allocator);
+    defer mock.deinit();
+    var model = compatible.OpenAICompatibleEmbeddingModel.init(testing.allocator, "vec", .{
+        .base_url = "https://fixture.invalid",
+        .http_client = mock.asInterface(),
+    });
+    var result: ?Embed.EmbedResult = null;
+    model.asEmbeddingModel().doEmbed(.{ .values = &.{} }, testing.allocator, capture(Embed.EmbedResult), &result);
+    const reply = switch (result.?) {
+        .success => |r| r,
+        .failure => |err| return err,
+    };
+    try testing.expectEqual(0, mock.requestCount());
+    try testing.expectEqual(0, reply.embeddings.len);
+    try testing.expect(reply.usage == null);
+}
+
 test "embeddings preserve input order, actual dimensions and token count" {
     var mock = utils.MockHttpClient.init(testing.allocator);
     defer mock.deinit();
