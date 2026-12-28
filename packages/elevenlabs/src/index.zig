@@ -1,9 +1,9 @@
 // ElevenLabs Provider for Zig AI SDK
 //
-// This module provides ElevenLabs API integration including:
-// - Speech synthesis (text-to-speech)
-// - Voice cloning
-// - Transcription (Scribe)
+// This module currently provides provider configuration, request headers, and
+// speech and transcription model identifiers. Speech synthesis, voice cloning,
+// and transcription requests are not implemented yet, so
+// `ElevenLabsProviderSettings.http_client` is currently unused.
 
 pub const provider = @import("elevenlabs-provider.zig");
 pub const ElevenLabsProvider = provider.ElevenLabsProvider;

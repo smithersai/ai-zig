@@ -58,12 +58,15 @@ pub const BlackForestLabsImageModel = struct {
     }
 
     /// Build request body for image generation
+    /// Caller owns the returned object map and must deinit it with the model's allocator.
+    /// String values are borrowed from `prompt` and `options`.
     pub fn buildRequestBody(
         self: *const Self,
         prompt: []const u8,
         options: ImageGenerationOptions,
     ) !std.json.Value {
         var obj = std.json.ObjectMap.empty;
+        errdefer obj.deinit(self.allocator);
 
         try obj.put(self.allocator, "prompt", std.json.Value{ .string = prompt });
 
@@ -193,14 +196,33 @@ fn getApiKeyFromEnv() ?[]const u8 {
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
+/// Only the environment is consulted; use `getHeadersWithSettings` to apply provider settings.
 pub fn getHeaders(allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+    return getHeadersWithSettings(allocator, .{});
+}
+
+/// Get headers for API requests using provider settings. Caller owns the returned HashMap.
+/// `settings.api_key` takes precedence over `BFL_API_KEY`. Entries in `settings.headers` are
+/// applied last and replace defaults with the same exact (case-sensitive) name.
+/// Header names and values are borrowed and must outlive the returned map.
+pub fn getHeadersWithSettings(
+    allocator: std.mem.Allocator,
+    settings: BlackForestLabsProviderSettings,
+) error{OutOfMemory}!std.StringHashMap([]const u8) {
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
 
     try headers.put("Content-Type", "application/json");
 
-    if (getApiKeyFromEnv()) |api_key| {
+    if (settings.api_key orelse getApiKeyFromEnv()) |api_key| {
         try headers.put("x-key", api_key);
+    }
+
+    if (settings.headers) |custom_headers| {
+        var it = custom_headers.iterator();
+        while (it.next()) |entry| {
+            try headers.put(entry.key_ptr.*, entry.value_ptr.*);
+        }
     }
 
     return headers;
@@ -483,6 +505,36 @@ test "BlackForestLabsImageModel buildRequestBody with all options" {
     try std.testing.expectEqualStrings("16:9", obj.get("aspect_ratio").?.string);
 }
 
+test "BlackForestLabsImageModel buildRequestBody frees partial map on conversion error" {
+    const allocator = std.testing.allocator;
+    const model = BlackForestLabsImageModel.init(allocator, "flux-dev", "https://api.bfl.ml", .{});
+    if (model.buildRequestBody("A dog", .{ .seed = std.math.maxInt(u64) })) |body| {
+        var unexpected = body;
+        unexpected.object.deinit(allocator);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
+
+fn buildRequestBodyWithAllOptions(allocator: std.mem.Allocator) !void {
+    const model = BlackForestLabsImageModel.init(allocator, "flux-pro-1.1", "https://api.bfl.ml", .{});
+    var body = try model.buildRequestBody("A detailed scene", .{
+        .width = 1920,
+        .height = 1080,
+        .seed = 12345,
+        .steps = 50,
+        .guidance = 8.0,
+        .safety_tolerance = 3,
+        .output_format = "jpeg",
+        .raw = false,
+        .aspect_ratio = "16:9",
+    });
+    defer body.object.deinit(allocator);
+}
+
+test "BlackForestLabsImageModel buildRequestBody frees partial map on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, buildRequestBodyWithAllOptions, .{});
+}
+
 // -- ImageGenerationOptions default values --
 
 test "ImageGenerationOptions defaults to all null" {
@@ -506,6 +558,33 @@ test "getHeaders includes Content-Type" {
     defer headers.deinit();
 
     try std.testing.expectEqualStrings("application/json", headers.get("Content-Type").?);
+}
+
+test "getHeadersWithSettings uses configured api_key" {
+    const allocator = std.testing.allocator;
+    var headers = try getHeadersWithSettings(allocator, .{ .api_key = "test-key" });
+    defer headers.deinit();
+
+    try std.testing.expectEqualStrings("test-key", headers.get("x-key").?);
+    try std.testing.expectEqualStrings("application/json", headers.get("Content-Type").?);
+}
+
+test "getHeadersWithSettings merges custom headers" {
+    const allocator = std.testing.allocator;
+    var custom = std.StringHashMap([]const u8).init(allocator);
+    defer custom.deinit();
+    try custom.put("X-Custom", "custom-value");
+    try custom.put("Content-Type", "application/custom+json");
+
+    var headers = try getHeadersWithSettings(allocator, .{
+        .api_key = "test-key",
+        .headers = custom,
+    });
+    defer headers.deinit();
+
+    try std.testing.expectEqualStrings("test-key", headers.get("x-key").?);
+    try std.testing.expectEqualStrings("custom-value", headers.get("X-Custom").?);
+    try std.testing.expectEqualStrings("application/custom+json", headers.get("Content-Type").?);
 }
 
 // -- BlackForestLabsProviderSettings defaults --

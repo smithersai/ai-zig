@@ -97,7 +97,9 @@ fn getApiKeyFromEnv() ?[]const u8 {
     return getenv("CEREBRAS_API_KEY");
 }
 
-/// Caller owns the returned HashMap and must call deinit() when done.
+/// `allocator` must outlive the returned headers and reclaim their values, so
+/// pass an arena. Calling `deinit()` on the map frees its table but not the
+/// allocated Authorization value.
 fn getHeadersFn(config: *const openai_compat.OpenAICompatibleConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
@@ -377,12 +379,15 @@ test "CerebrasProviderSettings with partial configuration" {
 }
 
 test "getHeadersFn creates correct headers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
     const config = openai_compat.OpenAICompatibleConfig{
         .base_url = "https://api.cerebras.ai/v1",
         .provider = "cerebras.chat",
     };
 
-    var headers = try getHeadersFn(&config, std.testing.allocator);
+    var headers = try getHeadersFn(&config, arena.allocator());
     defer headers.deinit();
 
     const content_type = headers.get("Content-Type");
@@ -390,15 +395,34 @@ test "getHeadersFn creates correct headers" {
     try std.testing.expectEqualStrings("application/json", content_type.?);
 }
 
+test "getHeadersFn formats explicit API key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const config = openai_compat.OpenAICompatibleConfig{
+        .base_url = "https://api.cerebras.ai/v1",
+        .provider = "cerebras.chat",
+        .api_key = "explicit-key",
+    };
+
+    var headers = try getHeadersFn(&config, arena.allocator());
+    defer headers.deinit();
+
+    try std.testing.expectEqualStrings("Bearer explicit-key", headers.get("Authorization").?);
+}
+
 test "getHeadersFn includes authorization when env var is set" {
     // Note: This test depends on CEREBRAS_API_KEY environment variable
     // If not set, it will still pass but won't test authorization header
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
     const config = openai_compat.OpenAICompatibleConfig{
         .base_url = "https://api.cerebras.ai/v1",
         .provider = "cerebras.chat",
     };
 
-    var headers = try getHeadersFn(&config, std.testing.allocator);
+    var headers = try getHeadersFn(&config, arena.allocator());
     defer headers.deinit();
 
     if (getApiKeyFromEnv()) |_| {
@@ -507,6 +531,7 @@ test "CerebrasProvider languageModel passes correct provider name" {
     const model = provider.languageModel("llama3.1-8b");
 
     // The model should be using "cerebras.chat" as provider
+    try std.testing.expectEqualStrings("cerebras.chat", model.getProvider());
     try std.testing.expectEqualStrings("llama3.1-8b", model.getModelId());
 }
 

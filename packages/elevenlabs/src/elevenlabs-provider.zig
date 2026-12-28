@@ -87,6 +87,14 @@ pub const ElevenLabsProvider = struct {
         return "elevenlabs";
     }
 
+    /// Build request headers from this provider's settings. An explicit
+    /// `api_key` takes precedence over `ELEVENLABS_API_KEY`, and custom headers
+    /// override the defaults. Caller owns the returned map; its keys and values
+    /// are borrowed from the settings and environment.
+    pub fn getHeaders(self: *const Self, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+        return buildHeaders(allocator, self.settings.api_key orelse getApiKeyFromEnv(), self.settings.headers);
+    }
+
     pub fn speechModel(self: *Self, model_id: []const u8) ElevenLabsSpeechModel {
         return ElevenLabsSpeechModel.init(self.allocator, model_id, self.base_url);
     }
@@ -150,15 +158,36 @@ fn getApiKeyFromEnv() ?[]const u8 {
     return getenv("ELEVENLABS_API_KEY");
 }
 
-/// Get headers for API requests. Caller owns the returned HashMap.
+/// Get headers for API requests using only `ELEVENLABS_API_KEY`. Use
+/// `ElevenLabsProvider.getHeaders` to apply provider settings.
+/// Caller owns the returned HashMap.
 pub fn getHeaders(allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+    return buildHeaders(allocator, getApiKeyFromEnv(), null);
+}
+
+fn buildHeaders(
+    allocator: std.mem.Allocator,
+    api_key: ?[]const u8,
+    custom_headers: ?std.StringHashMap([]const u8),
+) error{OutOfMemory}!std.StringHashMap([]const u8) {
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
 
     try headers.put("Content-Type", "application/json");
 
-    if (getApiKeyFromEnv()) |api_key| {
-        try headers.put("xi-api-key", api_key);
+    if (api_key) |key| {
+        try headers.put("xi-api-key", key);
+    }
+
+    if (custom_headers) |custom| {
+        // Header names are case-insensitive, so drop a default that is overridden.
+        var it = custom.iterator();
+        while (it.next()) |entry| {
+            for ([_][]const u8{ "Content-Type", "xi-api-key" }) |default_name| {
+                if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, default_name)) _ = headers.remove(default_name);
+            }
+            try headers.put(entry.key_ptr.*, entry.value_ptr.*);
+        }
     }
 
     return headers;
@@ -214,6 +243,60 @@ test "ElevenLabsProvider with custom api_key" {
 
     try std.testing.expect(provider.settings.api_key != null);
     try std.testing.expectEqualStrings("test_api_key_123", provider.settings.api_key.?);
+}
+
+test "ElevenLabsProvider getHeaders applies explicit api_key and custom headers" {
+    const allocator = std.testing.allocator;
+    var custom = std.StringHashMap([]const u8).init(allocator);
+    defer custom.deinit();
+    try custom.put("X-Custom", "custom-value");
+
+    var provider = createElevenLabsWithSettings(allocator, .{
+        .api_key = "test_api_key_123",
+        .headers = custom,
+    });
+    defer provider.deinit();
+
+    var headers = try provider.getHeaders(allocator);
+    defer headers.deinit();
+
+    try std.testing.expectEqualStrings("test_api_key_123", headers.get("xi-api-key").?);
+    try std.testing.expectEqualStrings("custom-value", headers.get("X-Custom").?);
+    try std.testing.expectEqualStrings("application/json", headers.get("Content-Type").?);
+}
+
+test "ElevenLabsProvider getHeaders lets custom headers replace defaults" {
+    const allocator = std.testing.allocator;
+    var custom = std.StringHashMap([]const u8).init(allocator);
+    defer custom.deinit();
+    try custom.put("content-type", "audio/mpeg");
+
+    var provider = createElevenLabsWithSettings(allocator, .{
+        .api_key = "test_api_key_123",
+        .headers = custom,
+    });
+    defer provider.deinit();
+
+    var headers = try provider.getHeaders(allocator);
+    defer headers.deinit();
+
+    try std.testing.expectEqual(@as(u32, 2), headers.count());
+    try std.testing.expectEqualStrings("audio/mpeg", headers.get("content-type").?);
+}
+
+test "ElevenLabsProvider getHeaders falls back to the environment key" {
+    const allocator = std.testing.allocator;
+    var provider = createElevenLabs(allocator);
+    defer provider.deinit();
+
+    var headers = try provider.getHeaders(allocator);
+    defer headers.deinit();
+
+    if (getApiKeyFromEnv()) |env_key| {
+        try std.testing.expectEqualStrings(env_key, headers.get("xi-api-key").?);
+    } else {
+        try std.testing.expect(headers.get("xi-api-key") == null);
+    }
 }
 
 test "ElevenLabsProvider base_url defaults when null" {

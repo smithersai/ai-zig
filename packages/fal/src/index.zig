@@ -1,6 +1,8 @@
 // Fal AI Provider for Zig AI SDK
 //
-// This module provides Fal AI API integration including:
+// This module currently provides configuration and model handles only. Requests
+// are not implemented, and lookups through `asProvider()` return
+// `error.NoSuchModel`. Handles are available for:
 // - Image generation models (FLUX, Stable Diffusion, etc.)
 // - Speech generation models
 // - Transcription models (Whisper)

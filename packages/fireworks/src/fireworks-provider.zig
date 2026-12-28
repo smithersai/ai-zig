@@ -121,7 +121,9 @@ fn getApiKeyFromEnv() ?[]const u8 {
     return getenv("FIREWORKS_API_KEY");
 }
 
-/// Caller owns the returned HashMap and must call deinit() when done.
+/// `allocator` must be an arena: the `Authorization` value is allocated from
+/// it, and calling `deinit()` on the returned map frees only the table. Other
+/// values may be literals or borrowed, so do not free values individually.
 fn getHeadersFn(config: *const openai_compat.OpenAICompatibleConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
@@ -430,27 +432,28 @@ test "getHeadersFn returns valid headers" {
         .base_url = "https://api.fireworks.ai/inference/v1",
     };
 
-    var headers = try getHeadersFn(&config, std.testing.allocator);
-    defer headers.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const headers = try getHeadersFn(&config, arena.allocator());
 
     const content_type = headers.get("Content-Type");
     try std.testing.expect(content_type != null);
     try std.testing.expectEqualStrings("application/json", content_type.?);
 }
 
-test "getHeadersFn includes auth header when API key available" {
-    // Note: This test only verifies the function runs without error
-    // We cannot test environment variable behavior directly in unit tests
+test "getHeadersFn includes auth header when API key configured" {
     const config = openai_compat.OpenAICompatibleConfig{
         .provider = "fireworks.chat",
         .base_url = "https://api.fireworks.ai/inference/v1",
+        .api_key = "fixture-key",
     };
 
-    var headers = try getHeadersFn(&config, std.testing.allocator);
-    defer headers.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const headers = try getHeadersFn(&config, arena.allocator());
 
-    // At minimum, Content-Type should always be present
-    try std.testing.expect(headers.count() >= 1);
+    const authorization = headers.get("Authorization") orelse return error.MissingAuthorization;
+    try std.testing.expectEqualStrings("Bearer fixture-key", authorization);
 }
 
 // ============================================================================

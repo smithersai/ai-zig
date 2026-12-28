@@ -2,6 +2,8 @@ const std = @import("std");
 const provider_utils = @import("provider-utils");
 const provider_v3 = @import("provider").provider;
 
+/// Only `base_url` is currently used. `api_key`, `headers` and `http_client` are
+/// stored but not applied, because this package does not send requests yet.
 pub const FalProviderSettings = struct {
     base_url: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
@@ -184,15 +186,29 @@ fn getApiKeyFromEnv() ?[]const u8 {
     return getenv("FAL_API_KEY") orelse getenv("FAL_KEY");
 }
 
-/// Get headers for API requests. Caller owns the returned HashMap.
+/// Get headers for API requests, using the API key from the environment if set.
+/// Caller owns the result and must release it with `deinitHeaders`; calling
+/// `deinit` on the map alone leaks the allocated `Authorization` value.
 pub fn getHeaders(allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+    return buildHeaders(allocator, getApiKeyFromEnv());
+}
+
+/// Release headers returned by `getHeaders`. The `Authorization` value must not
+/// have been replaced or freed by the caller.
+pub fn deinitHeaders(headers: *std.StringHashMap([]const u8)) void {
+    if (headers.get("Authorization")) |auth_header| headers.allocator.free(auth_header);
+    headers.deinit();
+}
+
+fn buildHeaders(allocator: std.mem.Allocator, api_key: ?[]const u8) error{OutOfMemory}!std.StringHashMap([]const u8) {
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
 
     try headers.put("Content-Type", "application/json");
 
-    if (getApiKeyFromEnv()) |api_key| {
-        const auth_header = try std.fmt.allocPrint(allocator, "Key {s}", .{api_key});
+    if (api_key) |key| {
+        const auth_header = try std.fmt.allocPrint(allocator, "Key {s}", .{key});
+        errdefer allocator.free(auth_header);
         try headers.put("Authorization", auth_header);
     }
 
@@ -373,8 +389,24 @@ test "FalTranscriptionModel direct init" {
 test "getHeaders includes Content-Type" {
     const allocator = std.testing.allocator;
     var headers = try getHeaders(allocator);
-    defer headers.deinit();
+    defer deinitHeaders(&headers);
 
+    try std.testing.expectEqualStrings("application/json", headers.get("Content-Type").?);
+}
+
+test "deinitHeaders releases the Authorization value" {
+    var headers = try buildHeaders(std.testing.allocator, "test-key");
+    defer deinitHeaders(&headers);
+
+    try std.testing.expectEqualStrings("Key test-key", headers.get("Authorization").?);
+    try std.testing.expectEqualStrings("application/json", headers.get("Content-Type").?);
+}
+
+test "deinitHeaders handles headers without an API key" {
+    var headers = try buildHeaders(std.testing.allocator, null);
+    defer deinitHeaders(&headers);
+
+    try std.testing.expect(headers.get("Authorization") == null);
     try std.testing.expectEqualStrings("application/json", headers.get("Content-Type").?);
 }
 

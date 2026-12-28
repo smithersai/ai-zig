@@ -42,12 +42,16 @@ pub const HumeSpeechModel = struct {
     }
 
     /// Build request body for speech synthesis
+    /// On success the caller owns the returned maps: free the nested `prosody`
+    /// map (if set) and then the root map, or use an arena. Strings are borrowed
+    /// from `text` and `options`.
     pub fn buildRequestBody(
         self: *const Self,
         text: []const u8,
         options: SpeechOptions,
     ) !std.json.Value {
         var obj = std.json.ObjectMap.empty;
+        errdefer obj.deinit(self.allocator);
 
         try obj.put(self.allocator, "text", std.json.Value{ .string = text });
 
@@ -64,6 +68,7 @@ pub const HumeSpeechModel = struct {
         // Prosody controls (emotion/expression)
         if (options.prosody) |p| {
             var prosody_obj = std.json.ObjectMap.empty;
+            errdefer prosody_obj.deinit(self.allocator);
             if (p.speed) |s| {
                 try prosody_obj.put(self.allocator, "speed", std.json.Value{ .float = s });
             }
@@ -212,14 +217,34 @@ fn getApiKeyFromEnv() ?[]const u8 {
 }
 
 /// Get headers for API requests. Caller owns the returned HashMap.
+/// Only the `HUME_API_KEY` environment variable is consulted; use
+/// `getHeadersWithSettings` to apply provider settings.
 pub fn getHeaders(allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
+    return getHeadersWithSettings(allocator, .{});
+}
+
+/// Get headers for API requests using provider settings. Caller owns the returned
+/// HashMap; keys and values are borrowed. `settings.api_key` takes precedence over
+/// `HUME_API_KEY`, and `settings.headers` entries replace defaults of the same name
+/// (names are matched case-sensitively).
+pub fn getHeadersWithSettings(
+    allocator: std.mem.Allocator,
+    settings: HumeProviderSettings,
+) error{OutOfMemory}!std.StringHashMap([]const u8) {
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
 
     try headers.put("Content-Type", "application/json");
 
-    if (getApiKeyFromEnv()) |api_key| {
+    if (settings.api_key orelse getApiKeyFromEnv()) |api_key| {
         try headers.put("X-Hume-Api-Key", api_key);
+    }
+
+    if (settings.headers) |custom| {
+        var it = custom.iterator();
+        while (it.next()) |entry| {
+            try headers.put(entry.key_ptr.*, entry.value_ptr.*);
+        }
     }
 
     return headers;
@@ -271,6 +296,45 @@ test "HumeProvider with custom api_key" {
     defer prov.deinit();
     try std.testing.expectEqualStrings("hume", prov.getProvider());
     try std.testing.expectEqualStrings("https://api.hume.ai", prov.base_url);
+}
+
+test "getHeadersWithSettings uses configured api_key" {
+    var headers = try getHeadersWithSettings(std.testing.allocator, .{ .api_key = "test-key" });
+    defer headers.deinit();
+    try std.testing.expectEqualStrings("application/json", headers.get("Content-Type").?);
+    try std.testing.expectEqualStrings("test-key", headers.get("X-Hume-Api-Key").?);
+}
+
+test "getHeadersWithSettings merges custom headers over defaults" {
+    var custom = std.StringHashMap([]const u8).init(std.testing.allocator);
+    defer custom.deinit();
+    try custom.put("X-Custom", "value");
+    try custom.put("Content-Type", "application/custom+json");
+
+    var headers = try getHeadersWithSettings(std.testing.allocator, .{
+        .api_key = "test-key",
+        .headers = custom,
+    });
+    defer headers.deinit();
+    try std.testing.expectEqualStrings("value", headers.get("X-Custom").?);
+    try std.testing.expectEqualStrings("application/custom+json", headers.get("Content-Type").?);
+    try std.testing.expectEqualStrings("test-key", headers.get("X-Hume-Api-Key").?);
+}
+
+fn buildAndFreeRequestBody(allocator: std.mem.Allocator) !void {
+    const model = HumeSpeechModel.init(allocator, "evi-2", "https://api.hume.ai", .{});
+    var body = try model.buildRequestBody("Hello", .{
+        .voice_id = "voice",
+        .instant_mode = true,
+        .description = "warm",
+        .prosody = .{ .speed = 1.1, .pitch = 1.3, .volume = 0.9 },
+    });
+    defer body.object.deinit(allocator);
+    body.object.getPtr("prosody").?.object.deinit(allocator);
+}
+
+test "HumeSpeechModel buildRequestBody frees partial allocations on failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, buildAndFreeRequestBody, .{});
 }
 
 test "HumeProvider with all custom settings" {

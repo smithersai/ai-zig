@@ -25,7 +25,7 @@ pub const HuggingFaceProvider = struct {
         return .{
             .allocator = allocator,
             .settings = settings,
-            .base_url = settings.base_url orelse "https://api-inference.huggingface.co",
+            .base_url = settings.base_url orelse "https://router.huggingface.co/v1",
         };
     }
 
@@ -101,7 +101,9 @@ fn getApiKeyFromEnv() ?[]const u8 {
     return getenv("HUGGINGFACE_API_KEY");
 }
 
-/// Caller owns the returned HashMap and must call deinit() when done.
+/// `allocator` must be an arena: the returned map mixes allocated, literal and
+/// borrowed values, so calling `deinit()` on the map alone does not free the
+/// Authorization value. Freeing the arena releases everything allocated here.
 fn getHeadersFn(config: *const openai_compat.OpenAICompatibleConfig, allocator: std.mem.Allocator) error{OutOfMemory}!std.StringHashMap([]const u8) {
     var headers = std.StringHashMap([]const u8).init(allocator);
     errdefer headers.deinit();
@@ -137,7 +139,7 @@ test "HuggingFaceProvider basic initialization" {
     defer provider.deinit();
 
     try std.testing.expectEqualStrings("huggingface", provider.getProvider());
-    try std.testing.expectEqualStrings("https://api-inference.huggingface.co", provider.base_url);
+    try std.testing.expectEqualStrings("https://router.huggingface.co/v1", provider.base_url);
 }
 
 test "HuggingFaceProvider with empty settings" {
@@ -146,7 +148,7 @@ test "HuggingFaceProvider with empty settings" {
     defer provider.deinit();
 
     try std.testing.expectEqualStrings("huggingface", provider.getProvider());
-    try std.testing.expectEqualStrings("https://api-inference.huggingface.co", provider.base_url);
+    try std.testing.expectEqualStrings("https://router.huggingface.co/v1", provider.base_url);
 }
 
 test "HuggingFaceProvider with custom base_url" {
@@ -284,8 +286,10 @@ test "getHeadersFn creates Content-Type header" {
         .base_url = "https://test.com",
     };
 
-    var headers = try getHeadersFn(&config, std.testing.allocator);
-    defer headers.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const headers = try getHeadersFn(&config, arena.allocator());
 
     const content_type = headers.get("Content-Type");
     try std.testing.expect(content_type != null);
@@ -297,14 +301,29 @@ test "getHeadersFn without API key in environment" {
         .base_url = "https://test.com",
     };
 
-    var headers = try getHeadersFn(&config, std.testing.allocator);
-    defer headers.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const headers = try getHeadersFn(&config, arena.allocator());
 
     // Should always have Content-Type
     try std.testing.expect(headers.get("Content-Type") != null);
 
     // Authorization header depends on environment variable
     // We can't reliably test this without mocking environment
+}
+
+test "getHeadersFn allocates the configured Authorization value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const config = openai_compat.OpenAICompatibleConfig{
+        .base_url = "https://test.com",
+        .api_key = "test",
+    };
+    const headers = try getHeadersFn(&config, arena.allocator());
+
+    try std.testing.expectEqualStrings("Bearer test", headers.get("Authorization").?);
 }
 
 test "HuggingFaceProviderSettings default values" {
