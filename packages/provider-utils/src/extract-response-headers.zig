@@ -101,9 +101,10 @@ pub fn hasContentType(
     content_type: []const u8,
 ) bool {
     if (getContentType(headers)) |ct| {
-        // Check if content type starts with the expected type
-        // This handles cases like "application/json; charset=utf-8"
-        return std.mem.startsWith(u8, ct, content_type);
+        // Parameters follow the media type and do not participate in type matching.
+        const end = std.mem.indexOfScalar(u8, ct, ';') orelse ct.len;
+        const media_type = std.mem.trim(u8, ct[0..end], " \t");
+        return std.ascii.eqlIgnoreCase(media_type, content_type);
     }
     return false;
 }
@@ -340,4 +341,17 @@ test "extractResponseHeaders duplicate keys" {
 
     // HashMap will only keep the last value for duplicate keys
     try std.testing.expectEqual(@as(usize, 1), extracted.count());
+}
+
+test "response media types ignore case and parameters but require a complete match" {
+    var headers = [_]http_client.HttpClient.Header{
+        .{ .name = "content-type", .value = " Application/JSON \t; charset=utf-8" },
+    };
+    try std.testing.expect(isJsonResponse(&headers));
+    headers[0].value = "application/jsonp";
+    try std.testing.expect(!isJsonResponse(&headers));
+    headers[0].value = "Text/Event-Stream; charset=utf-8";
+    try std.testing.expect(isEventStreamResponse(&headers));
+    headers[0].value = "text/event-streaming";
+    try std.testing.expect(!isEventStreamResponse(&headers));
 }

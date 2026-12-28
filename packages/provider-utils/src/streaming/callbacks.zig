@@ -200,9 +200,13 @@ pub const StreamAccumulator = struct {
 
     /// Start a new tool call
     pub fn startToolCall(self: *Self, id: []const u8, name: []const u8) !void {
+        const owned_id = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(owned_id);
+        const owned_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned_name);
         try self.tool_calls.append(self.allocator, .{
-            .id = try self.allocator.dupe(u8, id),
-            .name = try self.allocator.dupe(u8, name),
+            .id = owned_id,
+            .name = owned_name,
             .input = std.ArrayList(u8).empty,
         });
     }
@@ -472,4 +476,17 @@ test "LanguageModelStreamCallbacks init" {
     callbacks_with_ctx.on_complete(callbacks_with_ctx.ctx);
 
     try std.testing.expect(complete_called);
+}
+
+test "StreamAccumulator releases partial tool calls on allocation failure" {
+    const Check = struct {
+        fn start(allocator: std.mem.Allocator) !void {
+            var acc = StreamAccumulator.init(allocator);
+            defer acc.deinit();
+            try acc.startToolCall("call-1", "search");
+            try std.testing.expectEqualStrings("call-1", acc.getToolCalls()[0].id);
+            try std.testing.expectEqualStrings("search", acc.getToolCalls()[0].name);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.start, .{});
 }
