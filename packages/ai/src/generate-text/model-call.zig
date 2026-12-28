@@ -377,12 +377,32 @@ pub fn mapFinishReason(reason: provider_types.LanguageModelV3FinishReason) gener
 }
 
 pub fn mapUsage(usage: provider_types.LanguageModelV3Usage) generate_text.LanguageModelUsage {
-    return .{
+    var mapped = generate_text.LanguageModelUsage{
         .input_tokens = usage.input_tokens.total,
         .output_tokens = usage.output_tokens.total,
         .reasoning_tokens = usage.output_tokens.reasoning,
         .cached_input_tokens = usage.input_tokens.cache_read,
     };
+    mapped.total_tokens = mapped.knownTotal();
+    return mapped;
+}
+
+test "mapUsage sums only reported totals and distinguishes zero from missing usage" {
+    const Usage = provider_types.LanguageModelV3Usage;
+    const expectEqual = std.testing.expectEqual;
+    try expectEqual(null, mapUsage(Usage.init()).total_tokens);
+    try expectEqual(0, mapUsage(Usage.initWithTotals(0, null)).total_tokens.?);
+    try expectEqual(3, mapUsage(Usage.initWithTotals(3, null)).total_tokens.?);
+    try expectEqual(5, mapUsage(Usage.initWithTotals(null, 5)).total_tokens.?);
+    try expectEqual(std.math.maxInt(u64), mapUsage(Usage.initWithTotals(std.math.maxInt(u64), 1)).total_tokens.?);
+
+    const usage = mapUsage(.{
+        .input_tokens = .{ .total = 3, .cache_read = 2 },
+        .output_tokens = .{ .total = 5, .reasoning = 4 },
+    });
+    try expectEqual(8, usage.total_tokens.?);
+    try expectEqual(2, usage.cached_input_tokens.?);
+    try expectEqual(4, usage.reasoning_tokens.?);
 }
 
 pub fn describeWarnings(

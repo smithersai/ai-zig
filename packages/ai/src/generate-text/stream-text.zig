@@ -228,8 +228,7 @@ pub const StreamTextResult = struct {
 
     /// Get total token count (input + output)
     pub fn totalTokens(self: *const StreamTextResult) u64 {
-        return (self.total_usage.input_tokens orelse 0) +
-            (self.total_usage.output_tokens orelse 0);
+        return self.total_usage.knownTotal() orelse 0;
     }
 
     /// Check if there are any tool calls

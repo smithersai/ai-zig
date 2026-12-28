@@ -113,6 +113,29 @@ retry backoff and between stream callbacks. It cannot interrupt a blocked
 provider call. For cancellation during HTTP I/O, use the request controls
 described under [HTTP Client Interface](#http-client-interface).
 
+### Token usage
+
+Text and object results expose `usage.total_tokens` for the last model call.
+For text generation, `total_usage.total_tokens` sums all steps, including tool
+rounds. Both fields count only reported input and output totals. A missing
+count contributes nothing, so the sum can be incomplete. If neither count
+is available the field is `null`, while `totalTokens()` returns zero. Cached
+and reasoning tokens are breakdowns and never count twice. Sums saturate
+at the maximum `u64` value.
+
+### Streaming error diagnostics
+
+The OpenAI, Anthropic, Google and Mistral chat adapters use `postEventStream`.
+The helper resets the optional diagnostic before preparing each request.
+Use a separate diagnostic for each concurrent call. Log only the error kind,
+HTTP status and retry flag. Provider messages and response bodies can contain
+private data.
+
+For non-2xx streams, the helper discards the error body unless you request a
+diagnostic. It retains at most the first 2,048 bytes. After upgrading, an
+oversized JSON error may yield a generic HTTP message if the excerpt ends
+mid-document. Use the status and kind for error handling.
+
 ### Structured output
 
 `generateObject` and `streamObject` validate the final JSON object or array. A malformed or unsupported schema returns `error.InvalidSchema` before a model call. A mismatch returns `error.ValidationError` or triggers the stream’s `on_error` callback. Partial updates are provisional. Only a validated result triggers `.finish`.

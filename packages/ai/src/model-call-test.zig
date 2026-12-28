@@ -200,6 +200,9 @@ test "generateText runs tools and answers from their results" {
     try testing.expectEqualStrings("Checking. ", result.steps[0].text);
     try testing.expectEqualStrings("sunny in Oslo", result.steps[0].tool_results[0].output.string);
     try testing.expectEqual(6, result.total_usage.input_tokens.?);
+    try testing.expectEqual(8, result.steps[0].usage.total_tokens.?);
+    try testing.expectEqual(8, result.usage.total_tokens.?);
+    try testing.expectEqual(16, result.total_usage.total_tokens.?);
     try testing.expectEqual(16, result.totalTokens());
 }
 
@@ -605,6 +608,10 @@ test "streamText runs tools and streams the answer" {
         "Oslo and Rome are sunny.<finish 10><complete>", log.text.items);
     try testing.expectEqual(2, result.steps.items.len);
     try testing.expectEqual(10, result.total_usage.output_tokens.?);
+    try testing.expectEqual(8, result.steps.items[0].usage.total_tokens.?);
+    try testing.expectEqual(8, result.usage.total_tokens.?);
+    try testing.expectEqual(16, result.total_usage.total_tokens.?);
+    try testing.expectEqual(16, result.totalTokens());
     try testing.expectEqualStrings("Oslo", result.tool_calls.items[0].input.object.get("city").?.string);
     try testing.expectEqual(null, result.steps.items[1].reasoning_text);
     try testing.expectEqualStrings("first", result.steps.items[0].response.id);
@@ -720,6 +727,7 @@ test "generateObject uses messages and owns its text" {
     });
     defer result.deinit();
     try scripted.expectCalls(1);
+    try testing.expectEqual(8, result.usage.total_tokens.?);
     try testing.expectEqual(2, result.object.array.items.len);
     try testing.expectEqualStrings("]", result.object.array.items[0].object.get("n").?.string);
     try testing.expect(std.mem.startsWith(u8, result.raw_text, "Here: "));
@@ -753,6 +761,7 @@ test "streamObject streams the model output" {
     }
     try testing.expectEqualStrings("{\"a\":{}}<object><finish 5><complete>", log.text.items);
     try testing.expect(result.is_complete);
+    try testing.expectEqual(8, result.usage.total_tokens.?);
     try testing.expect(result.getObject().?.object.contains("a"));
 
     // Output without an object is a failure, not an empty object

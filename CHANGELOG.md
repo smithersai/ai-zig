@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Text and object results, including streams, now populate `total_tokens` from the available input and output counts. Partial reports yield partial totals, missing reports stay `null`, and sums saturate at the maximum `u64` value.
+
+- `parseJson` returns `JsonParseError` and emits a fixed reason at debug level in the `provider_utils` scope. Applications can log the final failure once, after handling retries or fallback.
+
+- Streaming POST requests keep at most 2 KiB of a failed response for diagnostics and skip body capture when diagnostics are off. This bounds memory usage even when a provider sends a large error body.
+
 - The request middleware chain now applies configured defaults and enforces a per-minute quota. Both callbacks remain optional. See the README for context setup and limiter lifetime.
 
 - Structured generation rejects malformed or unsupported schemas before calling a provider. Both generation paths now report a validation error if the final JSON fails the schema. See the README for the supported keywords and upgrade steps.

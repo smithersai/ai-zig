@@ -72,7 +72,7 @@ pub const LanguageModelV3Usage = struct {
 
     /// Get total token count (input + output)
     pub fn totalTokens(self: Self) u64 {
-        return self.input_tokens.totalOrZero() + self.output_tokens.totalOrZero();
+        return self.input_tokens.totalOrZero() +| self.output_tokens.totalOrZero();
     }
 
     /// Clone the usage info
@@ -97,6 +97,11 @@ test "LanguageModelV3Usage basic" {
     try std.testing.expectEqual(@as(u64, 100), usage.input_tokens.totalOrZero());
     try std.testing.expectEqual(@as(u64, 50), usage.output_tokens.totalOrZero());
     try std.testing.expectEqual(@as(u64, 150), usage.totalTokens());
+}
+
+test "LanguageModelV3Usage total saturates" {
+    const max = std.math.maxInt(u64);
+    try std.testing.expectEqual(max, LanguageModelV3Usage.initWithTotals(max, 1).totalTokens());
 }
 
 test "LanguageModelV3Usage empty" {

@@ -21,11 +21,16 @@ pub const LanguageModelUsage = struct {
     reasoning_tokens: ?u64 = null,
     cached_input_tokens: ?u64 = null,
 
+    /// Use an explicit total when present, otherwise sum the reported counts.
+    pub fn knownTotal(self: LanguageModelUsage) ?u64 {
+        return self.total_tokens orelse addOptional(self.input_tokens, self.output_tokens);
+    }
+
     pub fn add(self: LanguageModelUsage, other: LanguageModelUsage) LanguageModelUsage {
         return .{
             .input_tokens = addOptional(self.input_tokens, other.input_tokens),
             .output_tokens = addOptional(self.output_tokens, other.output_tokens),
-            .total_tokens = addOptional(self.total_tokens, other.total_tokens),
+            .total_tokens = addOptional(self.knownTotal(), other.knownTotal()),
             .reasoning_tokens = addOptional(self.reasoning_tokens, other.reasoning_tokens),
             .cached_input_tokens = addOptional(self.cached_input_tokens, other.cached_input_tokens),
         };
@@ -33,7 +38,7 @@ pub const LanguageModelUsage = struct {
 
     fn addOptional(a: ?u64, b: ?u64) ?u64 {
         if (a == null and b == null) return null;
-        return (a orelse 0) + (b orelse 0);
+        return (a orelse 0) +| (b orelse 0);
     }
 };
 
@@ -152,8 +157,7 @@ pub const GenerateTextResult = struct {
 
     /// Get the input and output token count across all steps.
     pub fn totalTokens(self: *const GenerateTextResult) u64 {
-        return (self.total_usage.input_tokens orelse 0) +
-            (self.total_usage.output_tokens orelse 0);
+        return self.total_usage.knownTotal() orelse 0;
     }
 
     /// Check if there are any tool calls
@@ -489,6 +493,20 @@ test "LanguageModelUsage add" {
     const total = usage1.add(usage2);
     try std.testing.expectEqual(@as(?u64, 300), total.input_tokens);
     try std.testing.expectEqual(@as(?u64, 150), total.output_tokens);
+    try std.testing.expectEqual(450, total.total_tokens.?);
+
+    const explicit = LanguageModelUsage{ .total_tokens = 10 };
+    try std.testing.expectEqual(160, explicit.add(usage1).total_tokens.?);
+}
+
+test "LanguageModelUsage add saturates and preserves missing counts" {
+    const max = std.math.maxInt(u64);
+    const usage = LanguageModelUsage{ .input_tokens = max, .cached_input_tokens = max };
+    const total = usage.add(.{ .input_tokens = 1, .cached_input_tokens = 1 });
+    try std.testing.expectEqual(max, total.input_tokens.?);
+    try std.testing.expectEqual(max, total.cached_input_tokens.?);
+    try std.testing.expectEqual(max, total.total_tokens.?);
+    try std.testing.expectEqual(null, total.output_tokens);
 }
 
 test "generateText multi-turn conversation" {

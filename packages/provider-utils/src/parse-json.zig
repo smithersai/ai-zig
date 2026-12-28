@@ -52,7 +52,8 @@ pub fn safeParseJson(
     return .{ .success = result };
 }
 
-/// Parse JSON and throw on error
+/// Return JsonParseError on invalid input. Use safeParseJson to inspect the reason.
+/// The provider_utils debug log reports a fixed reason without including input.
 pub fn parseJson(
     text: []const u8,
     allocator: std.mem.Allocator,
@@ -61,7 +62,7 @@ pub fn parseJson(
     switch (result) {
         .success => |value| return value,
         .failure => |err| {
-            std.log.err("JSON parse error: {s}", .{err.message});
+            std.log.scoped(.provider_utils).debug("JSON parse error: {s}", .{err.message});
             return error.JsonParseError;
         },
     }
