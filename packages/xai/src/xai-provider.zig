@@ -513,3 +513,38 @@ test "generic provider does not advertise unsupported audio models" {
     try std.testing.expect(iface.speechModel("unknown") == .failure);
     try std.testing.expect(iface.transcriptionModel("unknown") == .failure);
 }
+
+test "xAI streaming reports one unsupported error without dispatch or completion" {
+    const Probe = struct {
+        failures: usize = 0,
+        last: ?anyerror = null,
+
+        fn fail(ctx: ?*anyopaque, err: anyerror) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.failures += 1;
+            self.last = err;
+        }
+        fn part(_: ?*anyopaque, _: @import("provider").LanguageModelV3StreamPart) void {
+            @panic("unexpected stream part");
+        }
+        fn complete(_: ?*anyopaque, _: ?@import("provider").LanguageModelV3.StreamCompleteInfo) void {
+            @panic("unexpected stream completion");
+        }
+    };
+    const allocator = std.testing.allocator;
+    var mock = provider_utils.MockHttpClient.init(allocator);
+    defer mock.deinit();
+    var provider = createXaiWithSettings(allocator, .{ .http_client = mock.asInterface() });
+    defer provider.deinit();
+    const model = provider.asProvider().languageModel("grok-2").success;
+    var probe: Probe = .{};
+    model.doStream(.{ .prompt = &.{} }, allocator, .{
+        .ctx = &probe,
+        .on_part = Probe.part,
+        .on_error = Probe.fail,
+        .on_complete = Probe.complete,
+    });
+    try std.testing.expectEqual(1, probe.failures);
+    try std.testing.expectEqual(error.UnsupportedStreaming, probe.last.?);
+    try std.testing.expectEqual(0, mock.requestCount());
+}

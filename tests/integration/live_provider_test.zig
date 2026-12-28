@@ -304,45 +304,6 @@ test "live: xAI generateText" {
     try testing.expect(result.usage.output_tokens != null);
 }
 
-test "live: xAI streamText" {
-    const api_key = try requireEnv("XAI_API_KEY");
-    const allocator = testing.allocator;
-
-    var http_client = provider_utils.createStdHttpClient(allocator);
-    defer http_client.deinit();
-
-    var provider = xai.createXaiWithSettings(allocator, .{
-        .api_key = api_key,
-        .http_client = http_client.asInterface(),
-    });
-    defer provider.deinit();
-
-    var model = provider.languageModel("grok-2");
-    var lm = model.asLanguageModel();
-
-    var ctx = StreamTestCtx.init(allocator);
-    defer ctx.deinit(allocator);
-
-    var stream_result = try ai.streamText(allocator, .{
-        .model = &lm,
-        .prompt = "Say hello in one word.",
-        .callbacks = .{
-            .on_part = StreamTestCtx.onPart,
-            .on_error = StreamTestCtx.onError,
-            .on_complete = StreamTestCtx.onComplete,
-            .context = @ptrCast(&ctx),
-        },
-    });
-    defer {
-        stream_result.deinit();
-        allocator.destroy(stream_result);
-    }
-
-    try testing.expect(ctx.completed);
-    try testing.expect(ctx.text.items.len > 0);
-    try testing.expect(!ctx.had_error);
-}
-
 test "live: xAI error diagnostic on invalid key" {
     const allocator = testing.allocator;
     _ = try requireEnv("XAI_API_KEY");
