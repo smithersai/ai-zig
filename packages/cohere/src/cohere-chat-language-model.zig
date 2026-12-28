@@ -1,6 +1,5 @@
 const std = @import("std");
 const lm = @import("provider").language_model;
-const shared = @import("provider").shared;
 const provider_utils = @import("provider-utils");
 
 const config_mod = @import("cohere-config.zig");
@@ -38,123 +37,24 @@ pub const CohereChatLanguageModel = struct {
         return self.config.provider;
     }
 
-    /// Generate content (non-streaming)
+    /// Generation transport is unavailable. Report failure instead of empty content.
     pub fn doGenerate(
-        self: *Self,
-        call_options: lm.LanguageModelV3CallOptions,
-        result_allocator: std.mem.Allocator,
+        _: *Self,
+        _: lm.LanguageModelV3CallOptions,
+        _: std.mem.Allocator,
         callback: *const fn (?lm.LanguageModelV3.GenerateResult, ?anyerror, ?*anyopaque) void,
         callback_context: ?*anyopaque,
     ) void {
-        // Use arena for request processing
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        // Build the request body
-        const request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
-            callback(null, err, callback_context);
-            return;
-        };
-
-        // Build URL
-        const url = config_mod.buildChatUrl(
-            request_allocator,
-            self.config.base_url,
-        ) catch |err| {
-            callback(null, err, callback_context);
-            return;
-        };
-
-        // Get headers
-        var headers = std.StringHashMap([]const u8).init(request_allocator);
-        if (self.config.headers_fn) |headers_fn| {
-            headers = headers_fn(&self.config, request_allocator) catch |err| {
-                callback(null, err, callback_context);
-                return;
-            };
-        }
-
-        // Serialize request body
-        var body_buffer: std.Io.Writer.Allocating = .init(request_allocator);
-        std.json.Stringify.value(request_body, .{}, &body_buffer.writer) catch |err| {
-            callback(null, err, callback_context);
-            return;
-        };
-
-        // These are used in actual implementation for HTTP request
-        // but for now we just use placeholder result
-        _ = url;
-        _ = body_buffer.written();
-
-        // For now, return placeholder result
-        const result = lm.LanguageModelV3.GenerateResult{
-            .content = &[_]lm.LanguageModelV3Content{},
-            .finish_reason = .stop,
-            .usage = .{
-                .prompt_tokens = 0,
-                .completion_tokens = 0,
-            },
-            .warnings = &[_]shared.SharedV3Warning{},
-        };
-
-        _ = result_allocator;
-        callback(result, null, callback_context);
+        callback(null, error.UnsupportedGeneration, callback_context);
     }
 
-    /// Stream content
     pub fn doStream(
-        self: *Self,
-        call_options: lm.LanguageModelV3CallOptions,
-        result_allocator: std.mem.Allocator,
+        _: *Self,
+        _: lm.LanguageModelV3CallOptions,
+        _: std.mem.Allocator,
         callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) void {
-        // Use arena for request processing
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        // Build the request body with streaming enabled
-        var request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
-            callbacks.on_error(err, callbacks.context);
-            return;
-        };
-
-        // Add stream flag
-        if (request_body == .object) {
-            request_body.object.put("stream", .{ .bool = true }) catch |err| {
-                callbacks.on_error(err, callbacks.context);
-                return;
-            };
-        }
-
-        // Build URL
-        const url = config_mod.buildChatUrl(
-            request_allocator,
-            self.config.base_url,
-        ) catch |err| {
-            callbacks.on_error(err, callbacks.context);
-            return;
-        };
-
-        _ = url;
-        _ = result_allocator;
-
-        // Emit stream start
-        callbacks.on_part(.{ .stream_start = .{} }, callbacks.context);
-
-        // For now, emit completion
-        callbacks.on_part(.{
-            .finish = .{
-                .finish_reason = .stop,
-                .usage = .{
-                    .prompt_tokens = 0,
-                    .completion_tokens = 0,
-                },
-            },
-        }, callbacks.context);
-
-        callbacks.on_complete(callbacks.context);
+        callbacks.on_error(callbacks.ctx, error.UnsupportedStreaming);
     }
 
     /// Build the request body for the chat API
@@ -322,17 +222,26 @@ pub const CohereChatLanguageModel = struct {
         .doStream = doStreamVtable,
         .getModelId = getModelIdVtable,
         .getProvider = getProviderVtable,
+        .getSupportedUrls = getSupportedUrlsVtable,
     };
 
-    fn doGenerateVtable(
-        impl: *anyopaque,
-        call_options: lm.LanguageModelV3CallOptions,
-        result_allocator: std.mem.Allocator,
-        callback: *const fn (?lm.LanguageModelV3.GenerateResult, ?anyerror, ?*anyopaque) void,
-        callback_context: ?*anyopaque,
+    fn getSupportedUrlsVtable(
+        _: *anyopaque,
+        allocator: std.mem.Allocator,
+        callback: *const fn (?*anyopaque, lm.LanguageModelV3.SupportedUrlsResult) void,
+        ctx: ?*anyopaque,
     ) void {
-        const self: *Self = @ptrCast(@alignCast(impl));
-        self.doGenerate(call_options, result_allocator, callback, callback_context);
+        callback(ctx, .{ .success = std.StringHashMap([]const []const u8).init(allocator) });
+    }
+
+    fn doGenerateVtable(
+        _: *anyopaque,
+        _: lm.LanguageModelV3CallOptions,
+        _: std.mem.Allocator,
+        callback: *const fn (?*anyopaque, lm.LanguageModelV3.GenerateResult) void,
+        ctx: ?*anyopaque,
+    ) void {
+        callback(ctx, .{ .failure = error.UnsupportedGeneration });
     }
 
     fn doStreamVtable(
@@ -367,4 +276,52 @@ test "CohereChatLanguageModel init" {
 
     try std.testing.expectEqualStrings("command-r-plus", model.getModelId());
     try std.testing.expectEqualStrings("cohere", model.getProvider());
+}
+
+test "Cohere chat reports unsupported generation and streaming without fabricated completions" {
+    const Probe = struct {
+        errors: usize = 0,
+        last: ?anyerror = null,
+
+        fn concrete(result: ?lm.LanguageModelV3.GenerateResult, err: ?anyerror, ctx: ?*anyopaque) void {
+            if (result != null) @panic("unexpected generated content");
+            fail(ctx, err.?);
+        }
+        fn generate(ctx: ?*anyopaque, result: lm.LanguageModelV3.GenerateResult) void {
+            switch (result) {
+                .failure => |err| fail(ctx, err),
+                .success => @panic("unexpected generated content"),
+            }
+        }
+        fn fail(ctx: ?*anyopaque, err: anyerror) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.errors += 1;
+            self.last = err;
+        }
+        fn part(_: ?*anyopaque, _: lm.LanguageModelV3StreamPart) void {
+            @panic("unexpected stream part");
+        }
+        fn complete(_: ?*anyopaque, _: ?lm.LanguageModelV3.StreamCompleteInfo) void {
+            @panic("unexpected completion");
+        }
+    };
+    var mock = provider_utils.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+    var chat = CohereChatLanguageModel.init(std.testing.allocator, "chat", .{ .http_client = mock.asInterface() });
+    const model = chat.asLanguageModel();
+    var probe: Probe = .{};
+    chat.doGenerate(.{ .prompt = &.{} }, std.testing.allocator, Probe.concrete, &probe);
+    try std.testing.expectEqual(error.UnsupportedGeneration, probe.last.?);
+    probe = .{};
+    model.doGenerate(.{ .prompt = &.{} }, std.testing.allocator, Probe.generate, &probe);
+    try std.testing.expectEqual(error.UnsupportedGeneration, probe.last.?);
+    model.doStream(.{ .prompt = &.{} }, std.testing.allocator, .{
+        .ctx = &probe,
+        .on_part = Probe.part,
+        .on_error = Probe.fail,
+        .on_complete = Probe.complete,
+    });
+    try std.testing.expectEqual(error.UnsupportedStreaming, probe.last.?);
+    try std.testing.expectEqual(2, probe.errors);
+    try std.testing.expectEqual(0, mock.requestCount());
 }

@@ -1,7 +1,7 @@
 const std = @import("std");
 const lm = @import("provider").language_model;
-const shared = @import("provider").shared;
 const provider_utils = @import("provider-utils");
+const compatible = @import("openai-compatible");
 
 const config_mod = @import("groq-config.zig");
 const options_mod = @import("groq-options.zig");
@@ -52,7 +52,7 @@ pub const GroqChatLanguageModel = struct {
         callback(callback_context, .{ .success = urls });
     }
 
-    /// Generate content (non-streaming)
+    /// Groq uses the OpenAI chat completions protocol with its own endpoint and headers.
     pub fn doGenerate(
         self: *Self,
         call_options: lm.LanguageModelV3CallOptions,
@@ -60,107 +60,34 @@ pub const GroqChatLanguageModel = struct {
         callback: *const fn (?*anyopaque, lm.LanguageModelV3.GenerateResult) void,
         callback_context: ?*anyopaque,
     ) void {
-        // Use arena for request processing
+        const client = self.config.http_client orelse {
+            callback(callback_context, .{ .failure = error.NoHttpClient });
+            return;
+        };
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        // Build the request body (OpenAI format)
-        const request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
+        const headers = if (self.config.headers_fn) |get| get(&self.config, arena.allocator()) catch |err| {
             callback(callback_context, .{ .failure = err });
             return;
-        };
-
-        // Build URL
-        const url = config_mod.buildChatCompletionsUrl(
-            request_allocator,
-            self.config.base_url,
-        ) catch |err| {
-            callback(callback_context, .{ .failure = err });
-            return;
-        };
-
-        // Get headers
-        var headers = std.StringHashMap([]const u8).init(request_allocator);
-        if (self.config.headers_fn) |headers_fn| {
-            headers = headers_fn(&self.config, request_allocator) catch |err| {
-                callback(callback_context, .{ .failure = err });
-                return;
-            };
-        }
-
-        _ = url;
-        _ = request_body;
-        _ = result_allocator;
-        _ = headers.count();
-
-        // For now, return placeholder result
-        callback(callback_context, .{
-            .success = .{
-                .content = &[_]lm.LanguageModelV3Content{},
-                .finish_reason = .stop,
-                .usage = .{
-                    .input_tokens = .{ .total = 0 },
-                    .output_tokens = .{ .total = 0 },
-                },
-                .warnings = &[_]shared.SharedV3Warning{},
-            },
+        } else self.config.headers;
+        var model = compatible.OpenAICompatibleChatLanguageModel.init(self.allocator, self.model_id, .{
+            .provider = self.config.provider,
+            .base_url = self.config.base_url,
+            .http_client = client,
+            .headers = headers,
+            .api_key = if (self.config.headers_fn == null) self.config.api_key else null,
+            .generate_id = self.config.generate_id,
         });
+        model.doGenerate(call_options, result_allocator, callback, callback_context);
     }
 
-    /// Stream content
     pub fn doStream(
-        self: *Self,
-        call_options: lm.LanguageModelV3CallOptions,
-        result_allocator: std.mem.Allocator,
+        _: *Self,
+        _: lm.LanguageModelV3CallOptions,
+        _: std.mem.Allocator,
         callbacks: lm.LanguageModelV3.StreamCallbacks,
     ) void {
-        // Use arena for request processing
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const request_allocator = arena.allocator();
-
-        // Build the request body with streaming enabled
-        var request_body = self.buildRequestBody(request_allocator, call_options) catch |err| {
-            callbacks.on_error(callbacks.ctx, err);
-            return;
-        };
-
-        // Add stream flag
-        if (request_body == .object) {
-            request_body.object.put(request_allocator, "stream", .{ .bool = true }) catch |err| {
-                callbacks.on_error(callbacks.ctx, err);
-                return;
-            };
-        }
-
-        // Build URL
-        const url = config_mod.buildChatCompletionsUrl(
-            request_allocator,
-            self.config.base_url,
-        ) catch |err| {
-            callbacks.on_error(callbacks.ctx, err);
-            return;
-        };
-
-        _ = url;
-        _ = result_allocator;
-
-        // Emit stream start
-        callbacks.on_part(callbacks.ctx, .{ .stream_start = .{ .warnings = &[_]shared.SharedV3Warning{} } });
-
-        // For now, emit completion
-        callbacks.on_part(callbacks.ctx, .{
-            .finish = .{
-                .finish_reason = .stop,
-                .usage = .{
-                    .input_tokens = .{ .total = 0 },
-                    .output_tokens = .{ .total = 0 },
-                },
-            },
-        });
-
-        callbacks.on_complete(callbacks.ctx, null);
+        callbacks.on_error(callbacks.ctx, error.UnsupportedStreaming);
     }
 
     /// Build the request body (OpenAI format)
@@ -691,4 +618,80 @@ test "GroqChatLanguageModel buildRequestBody with system message" {
     try std.testing.expectEqualStrings("You are a helpful assistant", items[0].object.get("content").?.string);
     try std.testing.expectEqualStrings("user", items[1].object.get("role").?.string);
     try std.testing.expectEqualStrings("Hello, 世界", items[1].object.get("content").?.string);
+}
+
+test "Groq chat returns the configured transport response and reports failures" {
+    const Result = lm.LanguageModelV3.GenerateResult;
+    const Capture = struct {
+        fn save(ctx: ?*anyopaque, result: Result) void {
+            const out: *?Result = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(out.* == null);
+            out.* = result;
+        }
+    };
+    var mock = provider_utils.MockHttpClient.init(std.testing.allocator);
+    defer mock.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var headers = std.StringHashMap([]const u8).init(arena.allocator());
+    try headers.put("X-Test", "extra");
+    var provider = @import("groq-provider.zig").createGroqWithSettings(std.testing.allocator, .{
+        .base_url = "https://fixture.invalid/v1",
+        .api_key = "fixture",
+        .headers = headers,
+        .http_client = mock.asInterface(),
+    });
+    defer provider.deinit();
+    var chat = provider.languageModel("fixture-model");
+    const model = chat.asLanguageModel();
+    const options: lm.LanguageModelV3CallOptions = .{ .prompt = &.{lm.systemMessage("hello")} };
+    var result: ?Result = null;
+    mock.setResponse(.{ .body =
+        \\{"choices":[{"message":{"role":"assistant","content":"fixture reply"},"finish_reason":"stop"}]}
+    });
+    model.doGenerate(options, arena.allocator(), Capture.save, &result);
+    try std.testing.expectEqual(1, mock.requestCount());
+    const sent = mock.lastRequest().?;
+    try std.testing.expectEqualStrings("https://fixture.invalid/v1/chat/completions", sent.url);
+    try std.testing.expectEqualStrings("Bearer fixture", sent.header("Authorization").?);
+    try std.testing.expectEqualStrings("extra", sent.header("X-Test").?);
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), sent.body.?, .{});
+    try std.testing.expectEqualStrings("fixture-model", body.object.get("model").?.string);
+    try std.testing.expectEqualStrings("hello", body.object.get("messages").?.array.items[0].object.get("content").?.string);
+    try std.testing.expectEqualStrings("fixture reply", result.?.success.content[0].text.text);
+
+    result = null;
+    mock.setResponse(.{ .status_code = 429 });
+    model.doGenerate(options, arena.allocator(), Capture.save, &result);
+    try std.testing.expectEqual(error.ApiCallError, result.?.failure);
+    result = null;
+    chat.config.http_client = null;
+    model.doGenerate(options, arena.allocator(), Capture.save, &result);
+    try std.testing.expectEqual(error.NoHttpClient, result.?.failure);
+    try std.testing.expectEqual(2, mock.requestCount());
+}
+
+test "Groq chat rejects streaming without fabricated completions" {
+    const Probe = struct {
+        fn fail(ctx: ?*anyopaque, err: anyerror) void {
+            const out: *?anyerror = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(out.* == null);
+            out.* = err;
+        }
+        fn part(_: ?*anyopaque, _: lm.LanguageModelV3StreamPart) void {
+            @panic("unexpected stream part");
+        }
+        fn complete(_: ?*anyopaque, _: ?lm.LanguageModelV3.StreamCompleteInfo) void {
+            @panic("unexpected completion");
+        }
+    };
+    var chat = GroqChatLanguageModel.init(std.testing.allocator, "chat", .{});
+    var failure: ?anyerror = null;
+    chat.asLanguageModel().doStream(.{ .prompt = &.{} }, std.testing.allocator, .{
+        .ctx = &failure,
+        .on_part = Probe.part,
+        .on_error = Probe.fail,
+        .on_complete = Probe.complete,
+    });
+    try std.testing.expectEqual(error.UnsupportedStreaming, failure.?);
 }
