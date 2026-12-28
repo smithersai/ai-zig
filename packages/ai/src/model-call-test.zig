@@ -16,6 +16,7 @@ const ScriptedModel = struct {
     replies: []const []const Content,
     cancel_on_reply: ?*ai.RequestContext = null,
     emit_error: bool = false,
+    fail_stream: bool = false,
     stream_metadata: []const StreamMetadata = &.{},
     /// Inspects what the model was sent, given the index of the call
     check: *const fn (call: usize, options: CallOptions) anyerror!void = noCheck,
@@ -111,6 +112,9 @@ const ScriptedModel = struct {
         if (self.emit_error) callbacks.on_part(callbacks.ctx, .{
             .@"error" = .{ .err = error.Interrupted, .message = "interrupted" },
         });
+        if (self.fail_stream) callbacks.on_error(callbacks.ctx, error.Interrupted);
+        if (self.emit_error or self.fail_stream)
+            callbacks.on_part(callbacks.ctx, provider_types.language_model.textDelta("0", "late"));
         callbacks.on_part(callbacks.ctx, .{ .finish = .{
             .usage = LanguageModelV3Usage.initWithTotals(3, 5),
             .finish_reason = finishReason(reply),
@@ -189,6 +193,7 @@ test "generateText runs tools and answers from their results" {
     try testing.expectEqualStrings("Checking. ", result.steps[0].text);
     try testing.expectEqualStrings("sunny in Oslo", result.steps[0].tool_results[0].output.string);
     try testing.expectEqual(6, result.total_usage.input_tokens.?);
+    try testing.expectEqual(16, result.totalTokens());
 }
 
 const provider_weather_tool = ai.ToolDefinition{
@@ -352,6 +357,7 @@ test "generateText frees earlier steps when a later one fails" {
 }
 
 const StreamLog = struct {
+    cancel_on_text: ?*ai.RequestContext = null,
     cancel_on_call: ?*ai.RequestContext = null,
     text: std.ArrayList(u8) = .empty,
     failure: ?anyerror = null,
@@ -367,6 +373,9 @@ const StreamLog = struct {
 
     fn onPart(part: ai.StreamPart, ctx: ?*anyopaque) void {
         const self: *StreamLog = @ptrCast(@alignCast(ctx.?));
+        if (part == .text_delta) {
+            if (self.cancel_on_text) |request| request.cancel();
+        }
         if (part == .tool_call_complete) {
             if (self.cancel_on_call) |request| request.cancel();
         }
@@ -446,6 +455,59 @@ test "generateText stops before local tools on cancellation and between calls in
     }
 }
 
+test "zero steps rejects both text APIs before dispatch and one step makes one call" {
+    var scripted = ScriptedModel{ .replies = &.{ textReply("ok"), textReply("ok") } };
+    var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+    var log: StreamLog = .{};
+    defer log.deinit();
+    const callbacks = ai.StreamCallbacks{ .on_part = StreamLog.onPart, .on_error = StreamLog.onError, .on_complete = StreamLog.onComplete, .context = &log };
+
+    try testing.expectError(error.MaxStepsExceeded, ai.generateText(testing.allocator, .{ .model = &model, .prompt = "Hi", .max_steps = 0 }));
+    try testing.expectError(error.MaxStepsExceeded, ai.streamText(testing.allocator, .{ .model = &model, .prompt = "Hi", .max_steps = 0, .callbacks = callbacks }));
+    try scripted.expectCalls(0);
+    try testing.expectEqual(0, log.text.items.len);
+
+    var reply = try ai.generateText(testing.allocator, .{ .model = &model, .prompt = "Hi", .max_steps = 1 });
+    defer reply.deinit(testing.allocator);
+    try scripted.expectCalls(1);
+    const stream = try ai.streamText(testing.allocator, .{ .model = &model, .prompt = "Hi", .max_steps = 1, .callbacks = callbacks });
+    defer {
+        stream.deinit();
+        testing.allocator.destroy(stream);
+    }
+    try scripted.expectCalls(2);
+    try testing.expect(ai.generate_text.toGenerateTextResult(stream).isComplete());
+}
+
+test "streamText ignores trailing deltas and finish after cancellation or a provider failure" {
+    for ([_]bool{ true, false }) |cancel| {
+        var request = ai.RequestContext.init(testing.allocator);
+        defer request.deinit();
+        var scripted = ScriptedModel{ .replies = &.{textReply("ab")}, .fail_stream = !cancel };
+        var model = provider_types.asLanguageModel(ScriptedModel, &scripted);
+        var log: StreamLog = .{ .cancel_on_text = if (cancel) &request else null };
+        defer log.deinit();
+        const result = try ai.streamText(testing.allocator, .{
+            .model = &model,
+            .prompt = "Hi",
+            .request_context = &request,
+            .callbacks = .{ .on_part = StreamLog.onPart, .on_error = StreamLog.onError, .on_complete = StreamLog.onComplete, .context = &log },
+        });
+        defer {
+            result.deinit();
+            testing.allocator.destroy(result);
+        }
+        const expected: []const u8 = if (cancel) "a" else "ab";
+        try testing.expectEqualStrings(expected, result.getText());
+        try testing.expectEqualStrings(expected, log.text.items);
+        try testing.expectEqual(@as(?anyerror, if (cancel) error.Cancelled else error.Interrupted), log.failure);
+        try testing.expect(!result.is_complete);
+        try testing.expect(!ai.generate_text.toGenerateTextResult(result).isComplete());
+        try testing.expectEqual(0, result.steps.items.len);
+        try scripted.expectCalls(1);
+    }
+}
+
 test "streamText never dispatches after an error part even when followed by finish" {
     for ([_]u32{ 1, 3 }) |limit| {
         var scripted = ScriptedModel{ .replies = &weather_replies, .emit_error = true };
@@ -470,6 +532,7 @@ test "streamText never dispatches after an error part even when followed by fini
         try testing.expect(!result.is_complete);
         try testing.expectEqual(0, result.steps.items.len);
         try testing.expect(std.mem.endsWith(u8, log.text.items, "<error interrupted><complete>"));
+        try testing.expect(!ai.generate_text.toGenerateTextResult(result).isComplete());
     }
 }
 

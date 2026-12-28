@@ -284,21 +284,35 @@ const StepBridge = struct {
     callbacks: StreamCallbacks,
     finish: ?@FieldType(provider_types.LanguageModelV3StreamPart, "finish") = null,
     response: ?ResponseMetadata = null,
-    failed: bool = false,
+    state: enum { active, error_part, failed } = .active,
     completed: bool = false,
 
+    fn stopped(self: *StepBridge) bool {
+        if (self.state != .active) return true;
+        if (self.result.options.request_context) |request| {
+            if (request.isDone()) {
+                self.fail(error.Cancelled);
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn emit(self: *StepBridge, part: StreamPart) void {
+        if (self.stopped()) return;
         self.result.processPart(part) catch |err| return self.fail(err);
         self.callbacks.on_part(part, self.callbacks.context);
     }
 
     fn fail(self: *StepBridge, err: anyerror) void {
-        self.failed = true;
+        if (self.state != .active) return;
+        self.state = .failed;
         self.callbacks.on_error(err, self.callbacks.context);
     }
 
     fn onPart(ctx: ?*anyopaque, part: provider_types.LanguageModelV3StreamPart) void {
         const self: *StepBridge = @ptrCast(@alignCast(ctx.?));
+        if (self.stopped()) return;
         const owned = self.result.arena.allocator();
         switch (part) {
             .text_delta => |d| self.emit(.{ .text_delta = .{ .text = d.delta } }),
@@ -326,8 +340,8 @@ const StepBridge = struct {
             .finish => |finish| self.finish = finish,
             .@"error" => |e| {
                 // A provider may still send finish after an error event.
-                self.failed = true;
                 self.emit(.{ .@"error" = .{ .message = e.message orelse "Unknown error" } });
+                if (self.state == .active) self.state = .error_part;
             },
             else => {},
         }
@@ -355,7 +369,8 @@ const StepBridge = struct {
     }
 
     fn complete(self: *StepBridge) void {
-        if (self.completed) self.callbacks.on_complete(self.callbacks.context);
+        // A provider error part still ends the event stream. A failed callback does not.
+        if (self.completed and self.state != .failed) self.callbacks.on_complete(self.callbacks.context);
     }
 };
 
@@ -366,6 +381,8 @@ pub fn streamText(
     allocator: std.mem.Allocator,
     options: StreamTextOptions,
 ) StreamTextError!*StreamTextResult {
+    if (options.max_steps == 0) return error.MaxStepsExceeded;
+
     // Request-scoped data
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -408,14 +425,14 @@ pub fn streamText(
             .on_complete = StepBridge.onComplete,
             .ctx = &bridge,
         });
+        if (bridge.stopped()) {
+            bridge.complete();
+            return result;
+        }
         const finish = bridge.finish orelse {
             bridge.complete();
             return result;
         };
-        if (bridge.failed) {
-            bridge.complete();
-            return result;
-        }
 
         const owned = result.arena.allocator();
         // Only results emitted by the provider belong in assistant content.
@@ -425,6 +442,7 @@ pub fn streamText(
             return result;
         };
         for (round.results) |tool_result| bridge.emit(.{ .tool_result = tool_result });
+        if (bridge.stopped()) return result;
 
         const reasoning = result.reasoning_text.items[reasoning_start..];
         const step_reasoning: ?[]const u8 = if (reasoning.len == 0) null else try owned.dupe(u8, reasoning);
@@ -449,13 +467,6 @@ pub fn streamText(
             .response = bridge.response orelse .{ .id = "", .model_id = options.model.getModelId(), .timestamp = 0 },
         });
 
-        if (options.request_context) |ctx| {
-            if (ctx.isDone()) {
-                bridge.fail(error.Cancelled);
-                return result;
-            }
-        }
-
         if (!round.can_continue or result.steps.items.len >= options.max_steps) {
             bridge.emit(.{ .finish = .{
                 .finish_reason = finish_reason,
@@ -466,6 +477,7 @@ pub fn streamText(
             return result;
         }
         bridge.emit(.{ .step_finish = .{ .finish_reason = finish_reason, .usage = usage, .step_type = step_type } });
+        if (bridge.stopped()) return result;
         try model_call.appendToolRound(arena_allocator, &messages, content, round.results);
     }
 }
@@ -493,7 +505,7 @@ pub fn toGenerateTextResult(stream_result: *StreamTextResult) generate_text.Gene
         .content = &[_]ContentPart{},
         .tool_calls = stream_result.tool_calls.items,
         .tool_results = stream_result.tool_results.items,
-        .finish_reason = stream_result.finish_reason orelse .stop,
+        .finish_reason = stream_result.finish_reason orelse .other,
         .usage = stream_result.usage,
         .total_usage = stream_result.total_usage,
         .response = stream_result.response orelse .{

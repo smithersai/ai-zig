@@ -150,10 +150,10 @@ pub const GenerateTextResult = struct {
         return self.finish_reason == .stop or self.finish_reason == .tool_calls;
     }
 
-    /// Get total token count (input + output)
+    /// Get the input and output token count across all steps.
     pub fn totalTokens(self: *const GenerateTextResult) u64 {
-        return (self.usage.input_tokens orelse 0) +
-            (self.usage.output_tokens orelse 0);
+        return (self.total_usage.input_tokens orelse 0) +
+            (self.total_usage.output_tokens orelse 0);
     }
 
     /// Check if there are any tool calls
@@ -284,6 +284,8 @@ pub fn generateText(
     allocator: std.mem.Allocator,
     options: GenerateTextOptions,
 ) GenerateTextError!GenerateTextResult {
+    if (options.max_steps == 0) return error.MaxStepsExceeded;
+
     // Request-scoped data
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -349,19 +351,7 @@ pub fn generateText(
         try model_call.appendToolRound(arena_allocator, &messages, content, round.results);
     }
 
-    const final_step = if (steps.items.len > 0) steps.items[steps.items.len - 1] else StepResult{
-        .content = &[_]ContentPart{},
-        .text = "",
-        .finish_reason = .stop,
-        .usage = .{},
-        .tool_calls = &[_]ToolCall{},
-        .tool_results = &[_]ToolResult{},
-        .response = .{
-            .id = "",
-            .model_id = "",
-            .timestamp = 0,
-        },
-    };
+    const final_step = steps.items[steps.items.len - 1];
 
     return GenerateTextResult{
         .text = final_step.text,
@@ -835,8 +825,8 @@ test "GenerateTextResult.totalTokens" {
         .tool_calls = &.{},
         .tool_results = &.{},
         .finish_reason = .stop,
-        .usage = .{ .input_tokens = 100, .output_tokens = 50 },
-        .total_usage = .{},
+        .usage = .{ .input_tokens = 10, .output_tokens = 5 },
+        .total_usage = .{ .input_tokens = 100, .output_tokens = 50 },
         .response = .{ .id = "", .model_id = "", .timestamp = 0 },
         .steps = &.{},
     };
