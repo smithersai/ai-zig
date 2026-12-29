@@ -128,13 +128,17 @@ pub const DynamicTool = struct {
     provider_executed: bool = false,
 };
 
-/// Convert tool to language model format
+/// Convert a tool to function format. The two maps use allocator. The
+/// parameter tree and strings still belong to the caller. An arena can
+/// own both maps for the lifetime of the request.
 pub fn toLanguageModelTool(allocator: std.mem.Allocator, tool: Tool) !std.json.Value {
     var obj = std.json.ObjectMap.empty;
+    errdefer obj.deinit(allocator);
 
     try obj.put(allocator, "type", std.json.Value{ .string = "function" });
 
     var func = std.json.ObjectMap.empty;
+    errdefer func.deinit(allocator);
     try func.put(allocator, "name", std.json.Value{ .string = tool.name });
 
     if (tool.description) |desc| {
@@ -148,17 +152,26 @@ pub fn toLanguageModelTool(allocator: std.mem.Allocator, tool: Tool) !std.json.V
     return std.json.Value{ .object = obj };
 }
 
-/// Create a simple parameter schema
+/// Build a parameter schema. All maps and the required array use allocator.
+/// Type and description strings are borrowed. Use an arena for the schema
+/// and keep it alive until the last request using the tool completes.
 pub fn createParameterSchema(allocator: std.mem.Allocator, properties: anytype) !std.json.Value {
     var schema = std.json.ObjectMap.empty;
+    errdefer schema.deinit(allocator);
     try schema.put(allocator, "type", std.json.Value{ .string = "object" });
 
     var props = std.json.ObjectMap.empty;
+    errdefer {
+        for (props.values()) |*entry| entry.object.deinit(allocator);
+        props.deinit(allocator);
+    }
     var required = std.json.Array.init(allocator);
+    errdefer required.deinit();
 
     inline for (@typeInfo(@TypeOf(properties)).@"struct".field_names) |name| {
         const value = @field(properties, name);
         var prop = std.json.ObjectMap.empty;
+        errdefer prop.deinit(allocator);
 
         if (@hasField(@TypeOf(value), "type")) {
             try prop.put(allocator, "type", std.json.Value{ .string = value.type });
@@ -225,4 +238,31 @@ test "ApprovalRequirement variants" {
 
     const never = ApprovalRequirement.never;
     try std.testing.expect(never == .never);
+}
+
+fn checkToolSchema(allocator: std.mem.Allocator) !void {
+    var schema = try createParameterSchema(allocator, .{
+        .city = .{ .type = "string", .description = "City", .required = true },
+        .unit = .{ .type = "string", .description = @as(?[]const u8, null) },
+    });
+    defer {
+        var props = schema.object.get("properties").?.object;
+        for (props.values()) |*entry| entry.object.deinit(allocator);
+        props.deinit(allocator);
+        var required = schema.object.get("required").?.array;
+        required.deinit();
+        schema.object.deinit(allocator);
+    }
+    const tool = Tool.create(.{ .name = "weather", .description = "Forecast", .parameters = schema });
+    var encoded = try toLanguageModelTool(allocator, tool);
+    defer encoded.object.deinit(allocator);
+    var function = encoded.object.get("function").?.object;
+    defer function.deinit(allocator);
+    const params = function.get("parameters").?.object;
+    try std.testing.expectEqualStrings("city", params.get("required").?.array.items[0].string);
+    try std.testing.expectEqualStrings("Forecast", function.get("description").?.string);
+}
+
+test "tool schema and function builders clean up on every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkToolSchema, .{});
 }

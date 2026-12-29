@@ -46,6 +46,7 @@ pub fn convertToAnthropicMessagesPrompt(
     for (options.prompt) |msg| {
         switch (msg.role) {
             .system => {
+                if (msg.content.system.len == 0) continue;
                 try system_content.append(allocator, .{
                     .type = "text",
                     .text = msg.content.system,
@@ -84,6 +85,7 @@ pub fn convertToAnthropicMessagesPrompt(
                     }
                 }
 
+                if (content_parts.items.len == 0) continue;
                 try messages.append(allocator, .{
                     .role = "user",
                     .content = try content_parts.toOwnedSlice(allocator),
@@ -174,6 +176,7 @@ pub fn convertToAnthropicMessagesPrompt(
                     });
                 }
 
+                if (content_parts.items.len == 0) continue;
                 try messages.append(allocator, .{
                     .role = "user",
                     .content = try content_parts.toOwnedSlice(allocator),
@@ -346,4 +349,23 @@ test "Anthropic rejects unrepresentable URL images and documents without losing 
         const expected = if (part.file.data == .url) error.UnsupportedImageUrl else error.UnsupportedMediaType;
         try std.testing.expectError(expected, convertToAnthropicMessagesPrompt(std.testing.allocator, .{ .prompt = &messages }));
     }
+}
+
+test "Anthropic omits empty blocks and turns while preserving actual content" {
+    const allocator = std.testing.allocator;
+    const messages = [_]lm.LanguageModelV3Message{
+        .{ .role = .system, .content = .{ .system = "" } },
+        .{ .role = .user, .content = .{ .user = &.{} } },
+        .{ .role = .user, .content = .{ .user = &.{.{ .text = .{ .text = "" } }} } },
+        .{ .role = .system, .content = .{ .system = "Keep me." } },
+        .{ .role = .tool, .content = .{ .tool = &.{} } },
+        .{ .role = .user, .content = .{ .user = &.{.{ .text = .{ .text = "Question" } }} } },
+    };
+    var result = try convertToAnthropicMessagesPrompt(allocator, .{ .prompt = &messages });
+    defer freeConvertResult(allocator, &result);
+
+    try std.testing.expectEqual(1, result.messages.len);
+    try std.testing.expectEqualStrings("Question", result.messages[0].content[0].text.text);
+    try std.testing.expectEqual(1, result.system.?.len);
+    try std.testing.expectEqualStrings("Keep me.", result.system.?[0].text);
 }

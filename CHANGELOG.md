@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Anthropic prompt converter now drops empty system blocks and user and tool messages with no remaining content. Empty text inside a tool result still preserves the result and its call ID.
+- Tool schema and request builders free partially built maps and arrays when allocation fails. They continue to borrow the input schema and strings.
+
 - `parseSrt` keeps the first cue when the input starts with a UTF-8 byte order mark. `createParameterSchema` compiles on Zig 0.17.1 and accepts plain string descriptions as well as optional ones. The transcription example compiles again.
 
 - Text and object results, including streams, now populate `total_tokens` from the available input and output counts. Partial reports yield partial totals, missing reports stay `null`, and sums saturate at the maximum `u64` value.
