@@ -1,0 +1,8 @@
+.{
+    .name = .port_4171,
+    .fingerprint = 0xd55ff3fce14db03d,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .dependencies = .{ .zig_ai_sdk = .{ .path = "../.." } },
+}

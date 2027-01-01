@@ -1,0 +1,8 @@
+.{
+    .fingerprint = 0x9856b3d584b09251,
+    .name = .falq,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "bench" },
+    .dependencies = .{ .zig_ai_sdk = .{ .path = "../.." } },
+}

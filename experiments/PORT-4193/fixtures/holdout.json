@@ -1,0 +1,83 @@
+[
+{"id":"h1","q":"How is the Lake Orvane ferry doing?","sources":[
+ [1,"Orvane Ferry annual report","The Lake Orvane ferry carried 412,000 passengers in 2025, up from 371,500 in 2024. Two vessels operate the route between Marl and Tessick."],
+ [2,"Harbour notice","From 3 March the winter timetable ends and sailings increase to nine per day. Bicycles travel free of charge."]],
+ "claims":[
+ ["ok","The Lake Orvane ferry carried 412,000 passengers in 2025.[1]"],
+ ["ok","That compares with 371,500 passengers in 2024.[1]"],
+ ["number","The route is served by five vessels between Marl and Tessick.[1]"],
+ ["swap","Bicycles travel free of charge.[1]"],
+ ["ok","Sailings rise to nine per day from 3 March.[2]"],
+ ["dangling","A third vessel is on order for the route.[7]"]]},
+{"id":"h2","q":"Did the Brell council approve the tram?","sources":[
+ [1,"Council minutes","Brell council voted 14 to 9 to reject the proposed east tram extension. Councillors cited projected costs of $340 million."],
+ [2,"Local news","Supporters of the tram extension said they will submit a revised plan in autumn. The existing tram line carries 58,000 riders on weekdays."]],
+ "claims":[
+ ["polarity","Brell council voted to approve the proposed east tram extension.[1]"],
+ ["ok","The projected cost was $340 million.[1]"],
+ ["number","The existing line carries 85,000 riders on weekdays.[2]"],
+ ["ok","Backers plan to come back with a revised plan in autumn.[2]"],
+ ["fabricated","A referendum on the extension is scheduled for next spring.[2]"]]},
+{"id":"h3","q":"What is known about the Quillfin smelt?","sources":[
+ [4,"Field survey","Quillfin smelt spawn in gravel beds at water temperatures between 6 and 9 degrees Celsius. Adults reach 14 centimetres in length."],
+ [5,"Status review","The quillfin smelt population declined by 38% between 2010 and 2023, mainly because of silt runoff. The species is not listed as endangered."]],
+ "claims":[
+ ["ok","Quillfin smelt spawn in gravel beds when the water is between 6 and 9 degrees Celsius.[4]"],
+ ["polarity","The population increased by 38% between 2010 and 2023.[5]"],
+ ["polarity","The species is listed as endangered.[5]"],
+ ["ok","Adults grow to about 14 centimetres.[4]"],
+ ["ok","Silt runoff is the main driver of the decline.[5]"],
+ ["swap","Adults reach 14 centimetres in length.[5]"]]},
+{"id":"h4","q":"Which database release should I use?","sources":[
+ [1,"Kestrel DB 8.2 release notes","Kestrel DB 8.2 adds online index rebuilds and drops support for 32-bit builds. The default page size is now 16 KB."],
+ [2,"Benchmark post","In our tests Kestrel DB 8.2 was 1.7 times faster than 8.1 on range scans but slower on point lookups."]],
+ "claims":[
+ ["ok","Kestrel DB 8.2 adds online index rebuilds.[1]"],
+ ["ok","It no longer supports 32-bit builds.[1]"],
+ ["number","The default page size is now 32 KB.[1]"],
+ ["polarity","It was faster than 8.1 on point lookups.[2]"],
+ ["ok","Range scans were 1.7 times faster than in 8.1.[2]"],
+ ["entity","MerlinSQL 8.2 adds online index rebuilds.[1]"]]},
+{"id":"h5","q":"Summarise the Vantor earnings.","sources":[
+ [1,"Vantor press release","Vantor reported third-quarter revenue of $2.41 billion, a 12 percent increase from a year earlier. Net income fell to $198 million."],
+ [2,"Analyst note","Vantor expects fourth-quarter revenue between $2.5 billion and $2.6 billion. Chief executive Mira Solane will step down in January."]],
+ "claims":[
+ ["ok","Vantor's third-quarter revenue was $2.41 billion, up 12% on the year.[1]"],
+ ["polarity","Net income rose to $198 million.[1]"],
+ ["ok","Vantor guided fourth-quarter revenue to between $2.5 billion and $2.6 billion.[2]"],
+ ["entity","Chief executive Dorin Hale will step down in January.[2]"],
+ ["number","Revenue came to $2.14 billion in the third quarter.[1]"],
+ ["ok","Its CEO, Mira Solane, leaves in January.[2]"],
+ ["ok","Quarterly sales were roughly $2.4 billion.[1]"]]},
+{"id":"h6","q":"Is the Halden trail open?","sources":[
+ [1,"Park alert","The Halden trail is closed above the second footbridge until 15 June because of rockfall. Lower sections remain open to walkers."],
+ [2,"Visitor guide","The full Halden trail is 18.5 km long and climbs 940 metres. Dogs must be kept on a lead."]],
+ "claims":[
+ ["ok","The Halden trail is closed above the second footbridge until 15 June.[1]"],
+ ["ok","Rockfall is the reason for the closure.[1]"],
+ ["polarity","Lower sections are closed to walkers.[1]"],
+ ["ok","The whole route is 18.5 km with 940 metres of climbing.[2]"],
+ ["number","The closure lasts until 25 June.[1]"],
+ ["fabricated","Camping is permitted near the summit hut.[2]"],
+ ["swap","Dogs must be kept on a lead.[1]"]]},
+{"id":"h7","q":"How large is the Sorrel solar farm?","sources":[
+ [1,"Operator page","The Sorrel solar farm has a capacity of 120 megawatts and covers 1.2 million square metres. Construction finished in August 2024."],
+ [2,"Grid operator bulletin","Sorrel supplied enough electricity for 31,000 homes in its first year. A battery of 40 megawatt-hours will be added in 2027."]],
+ "claims":[
+ ["ok","Sorrel has a capacity of 120 megawatts.[1]"],
+ ["ok","The site covers 1,200,000 square metres.[1]"],
+ ["ok","It powered about 31,000 homes in its first year.[2]"],
+ ["number","A 40 megawatt-hour battery will be added in 2029.[2]"],
+ ["swap","Construction finished in August 2024.[2]"],
+ ["ok","The farm was completed in summer 2024.[1]"]]},
+{"id":"h8","q":"Who owns Pellworth Mills?","sources":[
+ [1,"Company register","Pellworth Mills was acquired by Tarn Holdings in 2019. Tarn Holdings owns 100% of the shares."],
+ [2,"Trade magazine","Pellworth Mills employs 640 people at three sites and plans to open a fourth."]],
+ "claims":[
+ ["ok","Tarn Holdings acquired Pellworth Mills in 2019.[1]"],
+ ["role","Pellworth Mills acquired Tarn Holdings in 2019.[1]"],
+ ["ok","The company has 640 employees across three sites.[2]"],
+ ["number","It employs 460 people.[2]"],
+ ["fabricated","The mill was founded by two brothers.[2]"],
+ ["ok","Tarn is the sole shareholder.[1]"]]}
+]

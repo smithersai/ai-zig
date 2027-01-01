@@ -1,0 +1,8 @@
+.{
+    .name = .hume_live_turn,
+    .version = "0.0.0",
+    .fingerprint = 0xfd08d8f3f5dadeb,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{ .sdk = .{ .path = "../.." } },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "bench", "README.md" },
+}

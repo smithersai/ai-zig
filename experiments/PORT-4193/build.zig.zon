@@ -1,0 +1,8 @@
+.{
+    .fingerprint = 0xa5d2bf5eb41c6e2e,
+    .name = .port_4193,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .dependencies = .{ .sdk = .{ .path = "../.." } },
+}
